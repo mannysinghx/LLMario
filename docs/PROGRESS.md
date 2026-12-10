@@ -16,8 +16,11 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
   The commit that carries this line is a record on top of 824ed24 on branch `desktop-monitor-speed`
   and is local only. Nothing is in flight. Open, owner decides: the Beta edition (0.3.0-beta.4) has
   none of the 0.2.4–0.2.6 changes, the security fix included; failed questions stay in what a chat
-  sends (`requestFor`, `apps/desktop/ui/app.js`); the remote branches `desktop-monitor-speed`,
-  `desktop-chat-context-fit`, `qwen4-catalog-0.2.4` and `qwen4-thinking-planner` can be deleted.
+  sends (`requestFor`, `apps/desktop/ui/app.js`). The remote branches `desktop-monitor-speed`,
+  `desktop-chat-context-fit`, `qwen4-catalog-0.2.4` and `qwen4-thinking-planner` were deleted from
+  origin at 13:28 PST (owner: "delete the old remote branches"; all were contained in `main`), so
+  the local branch `desktop-monitor-speed` now has no remote: its two record commits on top of
+  824ed24 exist only in this checkout until they are pushed to `main`.
   How it was prepared:
 - **Release 0.2.6 was prepared (2026-12-10, 13:05 PST)**
   (owner: "Yes, prepare 0.2.6", then "Yes, push and build"). Branch `desktop-monitor-speed`: bf8f845
