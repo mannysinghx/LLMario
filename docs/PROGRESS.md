@@ -19,8 +19,11 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
   sends (`requestFor`, `apps/desktop/ui/app.js`). The remote branches `desktop-monitor-speed`,
   `desktop-chat-context-fit`, `qwen4-catalog-0.2.4` and `qwen4-thinking-planner` were deleted from
   origin at 13:28 PST (owner: "delete the old remote branches"; all were contained in `main`), so
-  the local branch `desktop-monitor-speed` now has no remote: its two record commits on top of
-  824ed24 exist only in this checkout until they are pushed to `main`.
+  the local branch `desktop-monitor-speed` has no remote. Its record commits on top of 824ed24
+  (ops log and progress document only, this one included) go to `main` as one fast-forward push
+  (owner: "Yes, push") once `scripts/ci-local.sh` passes on the head; `git ls-remote origin
+  refs/heads/main` equal to the local head means that push happened. No site files change, so
+  llmario.com does not need a new deploy.
   How it was prepared:
 - **Release 0.2.6 was prepared (2026-12-10, 13:05 PST)**
   (owner: "Yes, prepare 0.2.6", then "Yes, push and build"). Branch `desktop-monitor-speed`: bf8f845
