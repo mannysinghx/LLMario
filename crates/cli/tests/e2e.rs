@@ -765,3 +765,44 @@ fn cli_model_refresh_records_kv_layout() {
     );
     assert!(run(&["model", "refresh", "swa"]).contains("unchanged"));
 }
+
+/// A chat request whose message content nests serde_json's private `RawValue` token `layers`
+/// deep, with 120 arrays inside each layer. This is the payload of RUSTSEC-2026-0650.
+fn raw_value_nesting(layers: usize) -> String {
+    let mut nested = "1".to_string();
+    for _ in 0..layers {
+        let text = format!("{}{nested}{}", "[".repeat(120), "]".repeat(120))
+            .replace('\\', "\\u005c")
+            .replace('"', "\\u0022");
+        nested = format!(r#"{{"$serde_json::private::RawValue":"{text}"}}"#);
+    }
+    format!(r#"{{"model":"mock-a","messages":[{{"role":"user","content":{nested}}}]}}"#)
+}
+
+/// RUSTSEC-2026-0650: with serde_json before 1.0.157 this body got past the parser's depth limit
+/// and overflowed the stack of the thread parsing it, which aborted the whole gateway process
+/// (0.2.3 and earlier; any program on the machine could send it). The gateway runs inside this
+/// test process, so a regression shows as the test binary aborting, not as a failed assertion.
+#[tokio::test(flavor = "multi_thread")]
+async fn nested_raw_value_body_is_refused_not_fatal() {
+    let env = Env::new(&["mock-a"], |_| {}).await;
+    // 80 layers (85 KB) crashed 0.2.3. 400 layers (1.7 MB) is the size in the advisory, and it
+    // still fits under the 2 MB body limit, so it reaches the parser too.
+    for layers in [80, 400] {
+        let r = env
+            .http
+            .post(format!("{}/v1/chat/completions", env.base))
+            .header("content-type", "application/json")
+            .body(raw_value_nesting(layers))
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("{layers} layers: no answer from the gateway: {e}"));
+        assert_eq!(r.status(), 400, "{layers} layers");
+        let body: Value = r.json().await.unwrap();
+        assert_eq!(body["error"]["code"], "invalid_request", "{layers} layers");
+    }
+    let r = env
+        .chat(json!({"model": "mock-a", "messages": user("still there?"), "max_tokens": 1}))
+        .await;
+    assert_eq!(r.status(), 200, "the gateway still serves chats");
+}
