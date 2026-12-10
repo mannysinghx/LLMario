@@ -52,14 +52,31 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
     with MTP drafting at 2 tokens (one run), prompts read at 910–1,160 tok/s, load in 6–10 s.
   - Memory about 24 GiB (`footprint`, `--load-mode none`), RSS 28–30 GiB after a 31,013-token prompt.
     No swap growth.
-  - **The n-gram table stays on disk with LLMario's flags of today as well**, and those flags give the
-    same speed as `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU`. So the adapter change
-    proposed earlier (no `--load-mode none` for such models) is **not needed**.
+  - **The n-gram table stays on disk** with `--load-mode none` and with mapped loading alike, at the
+    same speed. So the adapter change proposed earlier (special loading flags for such models) is
+    **not needed**. (LLMario passes no `--load-mode` for this model; see the fourth step.)
   - 10 of 33 readings were slow (19–65 tok/s) with either flag set; cause not identified (other
     programs were busy during one of them). Open question, not a finding.
   - `--cache-reuse 256` is refused for this model ("not supported by this context", a warning).
-  Not measured: through LLMario's gateway, context above 40,960, thinking on, images, other
-  quantizations, answer quality.
+  Fourth step, 06:07–06:17 PST, at the owner's word ("Yes, run it"): **run through LLMario itself**, CLI
+  0.2.4 built from this branch, temporary home
+  `/Volumes/ARGUS5/AIPROJECTS/LLMario-bench/qwen4-35b-a3b-b13132/llmario-home` (the owner's `~/.llmario`
+  untouched). **It works as LLMario is today**: `model add`, `doctor`, `fit`, `serve`, `run`, streaming,
+  a second turn, MTP drafting on by itself (1 token); 90 tok/s on short prompts, 78 after 31,005 tokens,
+  62 after 103,217 tokens at `--context 131072` (that prompt is read in 183 s); engine resident memory
+  about 21 GiB at the default context and about 31 GiB at 103,473 tokens. Gaps, with evidence, in the
+  same SUMMARY ("Gaps found"); they are the open findings for this model:
+  1. Thinking cannot be switched off or tuned: the gateway drops `chat_template_kwargs` and
+     `reasoning_effort` silently (`crates/api/src/validate.rs:278`). Highest impact: short replies are
+     eaten by reasoning.
+  2. Tool calling and JSON mode are refused on llama.cpp (`unsupported_feature`); LLMario's own engine,
+     the only place they exist, has no Qwen4 support.
+  3. Planner: memory 38.72/41.30 GiB against about 21/31 GiB, speed "~13 tok/s" against 62–100, a false
+     "would be read from storage again for every token" warning, and 1,048,576 context refused.
+  4. Smaller: `--cache-reuse 256` has no effect on this model; MTP default of 1 draft token (2 measured
+     faster once); quantization shown as `Q4_K_M` for a UD-Q4_K_XL file; no `--mmproj` (no images).
+  Not measured: context above 131,072, images, other quantizations, several requests at once, the
+  desktop app, answer quality.
   Read from the file's header by `llmario model add` in a temporary home (no load): architecture
   `qwen4exp`, 41 layers of which 1 MTP, 10 attention layers with 2 KV heads × 256, fixed state 63 MiB
   (the engine log shows 63.1 MiB per context checkpoint), context 1,048,576. `llmario model fit` on it
@@ -69,13 +86,19 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
   `bytes_per_token` and `expert_bytes` are not filled in for this file). KV cache as planned: 20 KiB
   per token (2.56 GiB at 131,072; 20 GiB at 1M); not checked against a measurement.
   The adapter turns MTP drafting on by itself when `speculative` is `auto` and the header has MTP
-  layers (`crates/core/src/config.rs:238`, `crates/adapter_llamacpp/src/lib.rs:226`); not run.
-  Next, each only at the owner's word: (1) run the model through LLMario itself in a temporary home
-  (CLI built from this branch, `llmario model add` then a chat) to see what the gateway and supervisor
-  do with it as they are; (2) the LLMario changes: catalog entry pinned to revision 3260a77 or later,
-  the table's size left out of planned memory, `bytes_per_token`/`expert_bytes` for the speed estimate,
-  thinking-effort passthrough and per-model sampling defaults, a minimum llama.cpp build per catalog
-  entry; (3) the benchmark suites on build 13132 before raising `TESTED_BUILD`.
+  layers (`crates/core/src/config.rs:238`, `crates/adapter_llamacpp/src/lib.rs:226`); seen working in the
+  fourth step.
+  Next, each only at the owner's word (nothing below is started): (1) thinking control through the
+  gateway for llama.cpp models (pass `chat_template_kwargs` / map `reasoning_effort`), with per-model
+  sampling defaults; (2) planner: leave the table's bytes out of planned memory, fill
+  `bytes_per_token`/`expert_bytes`, drop the false warning; (3) catalog entry pinned to revision 3260a77
+  or later with a minimum llama.cpp build; (4) tool calling and JSON mode for llama.cpp models (pass
+  `tools`/`response_format` to llama-server) or Qwen4 in LLMario's own engine: a design decision for the
+  owner; (5) the benchmark suites on build 13132 before raising `TESTED_BUILD`.
+  To repeat the LLMario run: attach the build image, `CARGO_TARGET_DIR=/Volumes/LLMarioBuild/llmario-eval-architecture-0a102f/target
+  cargo build --release --locked -p llmario`, set `LLMARIO_HOME` to the temporary home above, then
+  `llmario serve --port <free port> [--context 131072]`; the request scripts (`gateway_tests.py <base url> <model id>` and
+  `gateway_prompts.py <base url> <model id> <corpus> think|<sizes>`) are in the results folder.
   To repeat the measurement: quit what holds memory, then
   `LLAMA_SERVER=/Volumes/ARGUS5/AIPROJECTS/llama.cpp-b13132/build/bin/llama-server
   MODEL=<the 00001-of-00002 file> CORPUS=<corpus> scripts/bench/llama_server_direct.py <label> 40960

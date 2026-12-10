@@ -20,8 +20,8 @@ First load of the model on this Mac, outside LLMario, to learn what it needs bef
 |---|---|
 | a | `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU` |
 | b | a plus `--spec-type draft-mtp --spec-draft-n-max N` |
-| c | LLMario's flags today: `--load-mode none --batch-size 2048 --ubatch-size 512 --flash-attn auto --cache-reuse 256 --cache-ram 1024 --ctx-checkpoints 2 --threads 12` |
-| d | a plus c's flags without `--load-mode none` |
+| c | LLMario's flags when it splits layers or sets GPU layers itself: `--load-mode none --batch-size 2048 --ubatch-size 512 --flash-attn auto --cache-reuse 256 --cache-ram 1024 --ctx-checkpoints 2 --threads 12` |
+| d | a plus c's flags without `--load-mode none` (close to what LLMario really passed for this model, see below) |
 | n | `--load-mode none` only |
 
 ## Speed
@@ -58,7 +58,7 @@ Generation, tokens per second, by prompt size (551 / 3,861 / 31,013 tokens):
 
 ## Memory
 
-| | `--load-mode none` (LLMario today) | `--load-mode mmap` |
+| | `--load-mode none` | `--load-mode mmap` |
 |---|---|---|
 | `/usr/bin/footprint` after load | about 24 GiB | 1.35 GiB (1.46 with MTP) |
 | footprint after the 31,013-token prompt | about 24 GiB | 1.6–2.5 GiB |
@@ -85,5 +85,57 @@ Generation, tokens per second, by prompt size (551 / 3,861 / 31,013 tokens):
 
 ## Not measured
 
-Through LLMario itself (gateway, supervisor, registry); context above 40,960; thinking on; images
+Context above 131,072; thinking effort levels (LLMario cannot set them, see below); images
 (`mmproj`); other quantizations; repeat runs of MTP; the model's answers for correctness.
+
+## Through LLMario itself (06:08–06:17 PST, same day)
+
+CLI built from branch `release-0.2.4` at 837fab4 (`llmario 0.2.4`), a temporary `LLMARIO_HOME` on the
+external drive holding only `[backends.llamacpp] server_path` for build 13132, the model registered with
+`llmario model add`, then `llmario serve` on a spare loopback port and `llmario run`. Docker Desktop was
+running again. Output: the `llmario-*.jsonl` files here, made by `gateway_tests.py` and
+`gateway_prompts.py` (also here).
+
+**It works as LLMario is today.** `model add`, `doctor`, `model fit`, `serve`, `run`, streaming, a second
+turn (prompt cache used), sampling settings, and a clean stop of the engine all behaved.
+
+LLMario launched the engine with: `--ctx-size 8192 --parallel 1 --batch-size 2048 --ubatch-size 512
+--n-gpu-layers 999 --flash-attn auto --jinja --cache-reuse 256 --cache-ram 1024 --ctx-checkpoints 2
+--threads 12 --no-webui --spec-type draft-mtp --spec-draft-n-max 1`. No `--load-mode`: the adapter adds
+`--load-mode none` only for split or explicitly set GPU layers (`crates/adapter_llamacpp/src/lib.rs:270`),
+so flag set c above was not what LLMario uses for this model. MTP drafting came on by itself.
+
+| Through the gateway | Context 8,192 (default) | Context 131,072 |
+|---|---|---|
+| Generation, prompt 543 / 3,853 tokens | 91.1 / 90.3 tok/s | 92.5 / 90.3 tok/s |
+| Generation, prompt 6,640 tokens | 90.0 tok/s | not run |
+| Generation, prompt 31,005 tokens | not run (a prompt of about 11,000 tokens was refused) | 78.3 tok/s |
+| Generation, prompt 103,217 tokens | not run | 62.0 tok/s |
+| Prompt reading | 860–1,010 tok/s | 1,030–1,060; 891 at 31,005; 563 at 103,217 (183 s) |
+| Engine `footprint` | 0.67 GiB after load, 1.57 GiB after the prompts | 4.9 GiB at 103,473 tokens (peak 5.1) |
+| Engine RSS | 18.6–20.8 GiB | 29.3 GiB at 103,473 tokens (highest sample 31.2) |
+| LLMario's estimate | 38.72 GiB | 41.30 GiB |
+| Load | 15.3 s first time | 2.9 s (files in the file cache) |
+
+- Short questions ran at 81–102 tok/s; one reading (second turn of a two-turn chat) was 47.7 tok/s.
+- Swap in use grew from 8.2 to 10.3 GB during the 131,072-context run and the internal disk went from
+  26 to 24 GB free. Docker's VM and other apps were running; the engine itself held about 31 GiB.
+- A prompt over the context is refused at once with a clear message (`context_length_exceeded`, "restart
+  with a larger --context").
+
+### Gaps found
+
+| Gap | Evidence |
+|---|---|
+| Thinking cannot be switched off or tuned | `chat_template_kwargs` and `reasoning_effort` are dropped without a word (`crates/api/src/validate.rs:278`); with seed 1 and temperature 0 the reply was identical with and without them. Thinking is always on: in the long-prompt tests all 256 tokens went to reasoning and the answer was empty. |
+| No tool calling, no JSON mode | HTTP 400 `unsupported_feature`: both exist only in LLMario's own engine, which has no Qwen4 support. |
+| Planned memory too high | 38.72 and 41.30 GiB planned against about 21 and 31 GiB resident. `model fit` says 482,304 tokens is the largest context that fits and refuses 1,048,576 (60.55 GiB). |
+| Predicted speed wrong | "~13 tok/s" against 62–100 measured. |
+| False warning | "only 16.81 GiB is available right now … the model would be read from storage again for every token and replies would be very slow": replies came at 87 tok/s in that same run. |
+| `--cache-reuse 256` has no effect | llama.cpp: "cache_reuse is not supported by this context, it will be disabled". |
+| MTP drafts one token | Default `--spec-draft-n-max 1`; two tokens measured faster in the direct runs above (one run). |
+| Wrong label | The file is UD-Q4_K_XL; LLMario shows `Q4_K_M`. Family is empty (no catalog entry). |
+| No images | LLMario passes no `--mmproj`; not tried. |
+
+Not checked through LLMario: the desktop app, `llmario bench`, several requests at once, the
+`balanced`/`throughput` profiles, long idle then reuse, answer quality.
