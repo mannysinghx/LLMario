@@ -7,41 +7,46 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
 
 ## Where it stopped (2026-12-10)
 
-- **Latest (2026-12-10, 15:30 PST): Beta 0.3.0-beta.5 is prepared locally and is waiting on the
-  owner** (owner: "update the Beta edition with the 0.2.6 changes"). Nothing is pushed or published.
-  - Done: local branch `beta-0.3.0-beta.5` = `main` 5db945b plus one commit, 2396145: the Beta
-    identity of `beta-0.3.0-beta.4` (dc709e6, 6236e7c) re-applied, version 0.3.0-beta.5, the key
-    variable of `top` renamed to `LLMARIO_BETA_TOP_API_KEY` (`crates/cli/src/top.rs`, new since
+- **Latest (2026-12-10, 16:00 PST): Beta 0.3.0-beta.5 is published** (owner: "update the Beta
+  edition with the 0.2.6 changes", then "Yes, finish and publish"). GitHub pre-release
+  `v0.3.0-beta.5` (tag at 2396145; 0.2.6 stays Latest) carries the macOS dmg, the Windows installer,
+  the Windows command-line zip and their checksums.
+  - The Beta is branch `beta-0.3.0-beta.5` on origin = `main` 5db945b plus one commit, 2396145: the
+    Beta identity of `beta-0.3.0-beta.4` (dc709e6, 6236e7c) re-applied, version 0.3.0-beta.5, the
+    key variable of `top` renamed to `LLMARIO_BETA_TOP_API_KEY` (`crates/cli/src/top.rs`, new since
     beta.4), and README.md and `scripts/install-macos.sh` naming this branch instead of the deleted
-    `beta`. Proved by `scripts/ci-local.sh 2396145`: PASS (493 Linux and 514 macOS tests, 4 + 4
-    engine end-to-end, 32 desktop UI tests, cargo-deny ok). The first run, on 80273cd, failed at
-    `cargo fmt --check` (one over-long line in `top.rs`); the commit was amended. The CLI built by
-    that run reports `llmario-beta 0.3.0-beta.5`, takes its home from `LLMARIO_BETA_HOME`, and
-    `top --help` names `LLMARIO_BETA_TOP_API_KEY`.
-  - Done: local branch `site-beta5` = `main` 5db945b plus the site commit (the Beta block of
-    `website/index.html` points at v0.3.0-beta.5) and this record. **Not for `main` before
-    pre-release v0.3.0-beta.5 exists.**
-  - **Interrupted: the macOS download.** `scripts/release-macos.sh` on 2396145 built, signed,
-    notarized (submission c0d82edc-82d9-4c38-8261-e8c3886f8357, "Accepted") and stapled
-    `LLMario Beta.app`, created and signed `dist/LLMario-Beta-0.3.0-beta.5-macos-universal.dmg`
-    (11,309,819 bytes), then failed at the DMG's notarization: "No Keychain password item found for
-    profile: llmario-notary" (exit 69). A retry of that step alone failed the same way. The Mac's
-    screen was locked at that time (`CGSSessionScreenIsLocked` true, no input for 31 minutes), and
-    the app's own upload, made before the lock, had worked: the likely cause is that the stored
-    notarization credential cannot be read while the screen is locked (not proven). The DMG in
-    `dist/` is signed but **not notarized, not stapled, and has no `.sha256`: do not publish it.**
-    Logs: `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/0.3.0-beta.5/release-macos.log` and
-    `release-macos-dmg-retry.log`; the draft notes `notes-0.3.0-beta.5.md` are in the same folder.
-    The build image is attached (`/Volumes/LLMarioBuild`); detach it when the DMG is done.
-  - Next, in order: (1) with the Mac unlocked, finish the DMG from the worktree root:
-    `xcrun notarytool submit dist/LLMario-Beta-0.3.0-beta.5-macos-universal.dmg --keychain-profile
-    llmario-notary --wait`, `xcrun stapler staple` and `validate` on it, `spctl --assess --type open
-    --context context:primary-signature -v` on it, then `(cd dist && shasum -a 256
-    LLMario-Beta-0.3.0-beta.5-macos-universal.dmg > LLMario-Beta-0.3.0-beta.5-macos-universal.dmg.sha256)`
-    and copy both to the releases folder. (2) At the owner's word: push `beta-0.3.0-beta.5`,
-    `gh workflow run windows.yml --ref beta-0.3.0-beta.5` (artifact `llmario-beta-windows-0.3.0-beta.5`),
-    `gh release create v0.3.0-beta.5 --prerelease --target <commit>` with the six files and the
-    notes, then `scripts/ci-local.sh` on `site-beta5` and fast-forward `main` to it.
+    `beta`. It is never merged into `main`. To make the next Beta: branch from `main`, cherry-pick
+    2396145, set the version, regenerate `Cargo.lock` (`cargo update --workspace --offline`), and
+    check what `main` added since for hard-coded production names.
+  - Proved by: `scripts/ci-local.sh 2396145` PASS (493 Linux and 514 macOS tests, 4 + 4 engine
+    end-to-end, 32 desktop UI tests, cargo-deny ok; the first run, on 80273cd, failed at
+    `cargo fmt --check` on one over-long line and the commit was amended). The CLI reports
+    `llmario-beta 0.3.0-beta.5` and takes its home from `LLMARIO_BETA_HOME`.
+  - macOS: `scripts/release-macos.sh` built, signed, notarized and stapled the app (submission
+    c0d82edc-82d9-4c38-8261-e8c3886f8357), then failed at the DMG's notarization with "No Keychain
+    password item found for profile: llmario-notary" while the Mac's screen was locked. The same
+    step, run by hand after the owner unlocked the Mac, was accepted (submission
+    cd0fd134-6447-4e36-ac7d-102a3d674961). **A release build needs the Mac unlocked until both
+    uploads are done.** Result: `LLMario-Beta-0.3.0-beta.5-macos-universal.dmg`, 11,311,530 bytes,
+    SHA-256 899a7d9c8803f07291f3c402e3a5133d92224b057d847f68b17ff59388d318e4; Gatekeeper accepts the
+    app and the DMG as "Notarized Developer ID"; the app inside the DMG has bundle id
+    `dev.llmario.desktop.beta`, version 0.3.0-beta.5, archs x86_64 arm64; it started with a
+    temporary `LLMARIO_BETA_HOME` and ran 20 seconds; `~/.llmario` and `~/.llmario-beta` untouched.
+  - Windows: `windows.yml` run 48676000357 on 2396145 succeeded (all steps); installer 3,728,066
+    bytes, SHA-256 7fa2cf9fc8827411f41e13e928c3a971cacf172b42c0171e4efd63e4a1254497; zip 4,052,326
+    bytes, SHA-256 f4703f4289fe5c5d496d66bae8034f0b43c4b11b8849f85268b29ead0cfd3b93.
+  - The three files fetched through the site's links return 200 and match those checksums (the
+    large files answered 404 for the first seconds after publishing).
+  - Files: `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/0.3.0-beta.5/` (downloads, checksums, logs,
+    `notes-0.3.0-beta.5.md`). The build image is detached.
+  - Site: the commit before this record points the Beta block of `website/index.html` at
+    v0.3.0-beta.5; it goes to `main` with this record as one fast-forward push once
+    `scripts/ci-local.sh` passes on the head. `git ls-remote origin refs/heads/main` equal to the
+    head of local branch `site-beta5` means that push happened.
+  - Not checked: the Beta app on screen with a real engine; Windows beyond the workflow's smoke
+    tests. Open, owner decides: branch `beta-0.3.0-beta.4` on origin is kept (tag v0.3.0-beta.4
+    points at the same commit, so it can be deleted without losing anything); failed questions stay
+    in what a chat sends (`requestFor`, `apps/desktop/ui/app.js`).
 - **Earlier (2026-12-10, 13:14 PST): release v0.2.6 is published** (owner: "Yes, push and build", then
   "Yes, publish"): branch `desktop-monitor-speed` pushed at 4c22bd1 (local CI PASS on it), Windows
   run 48648015586 succeeded on it, and tag `v0.2.6` at 4c22bd1 is marked Latest with the macOS dmg,
