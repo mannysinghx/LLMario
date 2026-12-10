@@ -9,10 +9,10 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
 
 - **Latest (2026-12-10, 09:20 PST): release v0.2.4 is published** (owner: "Yes, publish"): tag `v0.2.4`
   at edd8fb8, marked Latest, with the macOS dmg, the Windows installer, the Windows command-line zip
-  and their checksums; the download links answer and the files match their checksums. `main` is
-  fast-forwarded to this branch after `scripts/ci-local.sh` passes on the commit that carries this
-  line, which redeploys llmario.com; the push record is in OPS_LOG, and if `main` does not contain
-  this line, that step did not happen. How it was prepared:
+  and their checksums; the download links answer and the files match their checksums. `main` was
+  fast-forwarded to d8dc406 at 09:24 PST after `scripts/ci-local.sh` passed on it, and llmario.com
+  redeployed and shows 0.2.4 (checked 09:25). The commit that carries this line is a record on top
+  of d8dc406 on branch `qwen4-catalog-0.2.4` and is local only. How it was prepared:
 - **Release 0.2.4 was prepared on branch `qwen4-catalog-0.2.4`
   (on origin at edd8fb8), at the owner's word ("Now add the catalog entry for Qwen4 and fix the home
   page wordings and compile all new executable/downloadable files").** The branch is `main` (bd907bf)
