@@ -30,15 +30,15 @@
       <section class="hero">
         <img class="hero-icon" src="icon.png" alt="LLMario app icon" width="96" height="96" />
         <p class="announces">
-          <a class="announce" href="https://github.com/mannysinghx/LLMario/releases/tag/v0.2.3"><span class="pill new">New</span> 0.2.3: a live monitor of what your model is doing →</a>
+          <a class="announce" href="https://github.com/mannysinghx/LLMario/releases/tag/v0.2.4"><span class="pill new">New</span> 0.2.4: Qwen4, thinking you can switch off, and a security fix →</a>
           <a class="announce" href="#beta"><span class="pill beta">Beta</span> More models fit in 16 GB →</a>
         </p>
         <h1>Run open AI models privately on your Mac or PC</h1>
         <p class="lead">LLMario is a free, open-source app for chatting with open models like Qwen, Gemma, Llama and gpt-oss on your own computer. It picks the right engine for your hardware, checks the model fits in memory before loading it, and never sends your messages anywhere.</p>
         <div class="cta">
           <a class="btn primary" href="#start">Get started in 3 steps</a>
-          <a class="btn" data-download="mac" href="https://github.com/mannysinghx/LLMario/releases/download/v0.2.3/LLMario-0.2.3-macos-universal.dmg">Download for macOS</a>
-          <a class="btn" data-download="windows" href="https://github.com/mannysinghx/LLMario/releases/download/v0.2.3/LLMario-0.2.3-windows-x64-setup.exe">Download for Windows</a>
+          <a class="btn" data-download="mac" href="https://github.com/mannysinghx/LLMario/releases/download/v0.2.4/LLMario-0.2.4-macos-universal.dmg">Download for macOS</a>
+          <a class="btn" data-download="windows" href="https://github.com/mannysinghx/LLMario/releases/download/v0.2.4/LLMario-0.2.4-windows-x64-setup.exe">Download for Windows</a>
         </div>
         <p class="fine">Free · Apache-2.0 · macOS 13+ (Apple Silicon and Intel) · Windows 10/11 x64 (preview) · command line and local API included · <a href="https://github.com/mannysinghx/LLMario/releases/latest">all downloads and checksums</a></p>
         <div class="beta-cta" id="beta">
@@ -122,13 +122,13 @@
               </div>
               <div class="tab-panel" data-panel="dmg">
                 <p>Download <strong>LLMario for macOS</strong> (.dmg, Apple Silicon and Intel), open it, and drag LLMario into Applications. It is signed and notarized by Apple, so it opens without warnings.</p>
-                <a class="btn primary" href="https://github.com/mannysinghx/LLMario/releases/download/v0.2.3/LLMario-0.2.3-macos-universal.dmg">Download for macOS</a>
+                <a class="btn primary" href="https://github.com/mannysinghx/LLMario/releases/download/v0.2.4/LLMario-0.2.4-macos-universal.dmg">Download for macOS</a>
               </div>
               <div class="tab-panel" data-panel="exe" hidden>
                 <p>Download <strong>LLMario for Windows</strong> (10 and 11, 64-bit) and run the installer. It installs for your account only, with no admin rights needed. Windows 10 may also install Microsoft's WebView2 component; Windows 11 already has it.</p>
-                <a class="btn primary" href="https://github.com/mannysinghx/LLMario/releases/download/v0.2.3/LLMario-0.2.3-windows-x64-setup.exe">Download for Windows</a>
+                <a class="btn primary" href="https://github.com/mannysinghx/LLMario/releases/download/v0.2.4/LLMario-0.2.4-windows-x64-setup.exe">Download for Windows</a>
                 <p class="note"><strong>Preview:</strong> the installer isn't code-signed yet, so Windows may show "Windows protected your PC". Click <strong>More info</strong> → <strong>Run anyway</strong>.</p>
-                <p class="note">Just the command-line tool? Download <a href="https://github.com/mannysinghx/LLMario/releases/download/v0.2.3/llmario-0.2.3-windows-x64.zip">llmario for Windows (.zip)</a>, unzip it anywhere and run <code>llmario.exe</code>.</p>
+                <p class="note">Just the command-line tool? Download <a href="https://github.com/mannysinghx/LLMario/releases/download/v0.2.4/llmario-0.2.4-windows-x64.zip">llmario for Windows (.zip)</a>, unzip it anywhere and run <code>llmario.exe</code>.</p>
               </div>
               <div class="tab-panel" data-panel="source" hidden>
                 <p>Builds and installs <code>LLMario.app</code> and the <code>llmario</code> command. Needs <a href="https://rustup.rs">Rust</a> and Xcode Command Line Tools (<code>xcode-select --install</code>). The script checks both first.</p>
@@ -154,9 +154,9 @@
       <section class="section">
         <h2>What you get</h2>
         <div class="grid">
-          <div class="card"><h3>🧭 Model library</h3><p>37 current open-model families with exact Hugging Face names. Search by task (chat, reasoning, coding, agents, multilingual, long context, small) and see what fits <em>your</em> computer before downloading.</p></div>
+          <div class="card"><h3>🧭 Model library</h3><p>38 current open-model families with exact Hugging Face names. Search by task (chat, reasoning, coding, agents, multilingual, long context, small) and see what fits <em>your</em> computer before downloading.</p></div>
           <div class="card"><h3>🧠 Memory check first</h3><p>LLMario estimates weights plus conversation memory before loading and explains the limit, with a smaller setting that would fit.</p></div>
-          <div class="card"><h3>⚙️ Right engine, automatically</h3><p>MLX on Apple Silicon, llama.cpp on Intel Macs and Windows. LLMario also knows which model types your installed engine version can load.</p></div>
+          <div class="card"><h3>⚙️ Right engine, automatically</h3><p>MLX on Apple Silicon, llama.cpp on Intel Macs and Windows. LLMario also knows which models your installed engine version can load, and tells you before you download.</p></div>
           <div class="card"><h3>🔒 Private by default</h3><p>Runs offline once a model is downloaded. Local-only network access, no accounts, no telemetry, and messages are never written to logs.</p></div>
           <div class="card"><h3>✅ Verified downloads</h3><p>Every file is checked against Hugging Face checksums and pinned to an exact version. Models already on your computer are reused.</p></div>
           <div class="card"><h3>🔌 Works with your apps</h3><p>An OpenAI-compatible API on your own computer, so tools and scripts that speak OpenAI can use local models instead.</p></div>
@@ -169,7 +169,7 @@
         <div class="model-table">
           <div class="mrow head"><span>Good for</span><span>Try</span></div>
           <div class="mrow"><span>Everyday chat &amp; writing</span><span>Qwen3.5 9B · Gemma 4 12B / 26B-A4B · Mistral Small 3.2 · Llama 3.1 8B</span></div>
-          <div class="mrow"><span>Reasoning &amp; math</span><span>gpt-oss 20B · GLM-4.7 Flash · Qwen3.8 27B · Phi-4</span></div>
+          <div class="mrow"><span>Reasoning &amp; math</span><span>gpt-oss 20B · GLM-4.7 Flash · Qwen3.8 27B · Phi-4 · Qwen4 35B-A3B (needs about 27 GB of memory)</span></div>
           <div class="mrow"><span>Coding &amp; agents</span><span>Qwen3 Coder 30B-A3B · Devstral Small 2 · gpt-oss 20B</span></div>
           <div class="mrow"><span>Small &amp; fast (8 GB computers)</span><span>Qwen3.5 0.8B–4B · Gemma 4 E2B/E4B · LFM2.5 · SmolLM3 3B · Llama 3.2</span></div>
           <div class="mrow"><span>Long documents</span><span>Gemma 4 (256K) · Qwen3.x (256K) · Nemotron 3.5 Lightning (up to 1M)</span></div>
@@ -233,6 +233,7 @@ r = client.chat.completions.create(
     model="qwen3.5-9b",
     messages=[{"role": "user", "content": "Hello!"}])
 print(r.choices[0].message.content)</code></pre><button class="copy" type="button">Copy</button></div>
+            <p class="note">Models that think before they answer: add <code>reasoning_effort="none"</code> to a request for a short, fast reply without thinking, or <code>--reasoning-effort none</code> to <code>llmario run</code>.</p>
           </div>
         </div>
       </section>
@@ -241,7 +242,7 @@ print(r.choices[0].message.content)</code></pre><button class="copy" type="butto
         <h2>Questions</h2>
         <details><summary>Is it really private?</summary><p>Yes. Models run on your own computer. After a model is downloaded, LLMario works offline. The API listens only on your computer by default, messages are never logged, and there is no telemetry.</p></details>
         <details><summary>Which computers work?</summary><p><strong>Mac:</strong> macOS 13 or later. Apple Silicon (M1 and newer) is fastest and can use both engines; Intel Macs use llama.cpp. <strong>Windows (preview):</strong> Windows 10 or 11, 64-bit, with llama.cpp. LLMario uses an NVIDIA graphics card when it finds one; otherwise models run on the processor, which is slower. Memory decides model size: 8 GB suits small models (1–4B), 16 GB mid-size (up to ~9B), and 32 GB+ larger ones. The app shows exactly what fits.</p></details>
-        <details><summary>A model says "too large" or "needs a newer engine"</summary><p><strong>Too large</strong>: pick a smaller model, or lower the context length in Settings. <strong>Needs a newer engine</strong>: the model uses a new architecture your installed engine doesn't support yet. Update it with <code>brew upgrade llama.cpp</code> or <code>pip3 install -U mlx-lm</code> on a Mac, or <code>winget upgrade ggml.llamacpp</code> on Windows, or choose the model's other engine version.</p></details>
+        <details><summary>A model says "too large" or "needs a newer engine"</summary><p><strong>Too large</strong>: pick a smaller model, or lower the context length in Settings. <strong>Needs a newer engine</strong>: the model needs a newer version of the engine than the one installed; hover over the badge to see which. Update it with <code>brew upgrade llama.cpp</code> or <code>pip3 install -U mlx-lm</code> on a Mac, or <code>winget upgrade ggml.llamacpp</code> on Windows, or choose the model's other engine version.</p></details>
         <details><summary>"Engine not installed" / nothing happens when I chat</summary><p>Install an engine (step 1), then reopen LLMario. <strong>Models → Engines</strong> shows what LLMario found. <code>llmario doctor</code> gives full details.</p></details>
         <details><summary>Windows says "Windows protected your PC"</summary><p>The Windows preview isn't code-signed yet, so Microsoft SmartScreen shows this for new apps. Click <strong>More info</strong> → <strong>Run anyway</strong>. Only do this for the installer downloaded from this site or the <a href="https://github.com/mannysinghx/LLMario/releases">GitHub releases page</a>. You can check the download against its <code>.sha256</code> file with <code>Get-FileHash</code> in PowerShell.</p></details>
         <details><summary>macOS says the app can't be opened</summary><p>Official releases are notarized by Apple and open normally. If you received a build from someone else, prefer the GitHub release or install from source.</p></details>

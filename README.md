@@ -25,7 +25,7 @@ loading it, and gives you three ways to use it:
 
 🌐 **Website:** [llmario.com](https://llmario.com): how it works and a 3-step setup guide.
 
-⬇️ **Download:** [macOS (.dmg)](https://github.com/mannysinghx/LLMario/releases/download/v0.2.3/LLMario-0.2.3-macos-universal.dmg) · [Windows, preview (.exe)](https://github.com/mannysinghx/LLMario/releases/download/v0.2.3/LLMario-0.2.3-windows-x64-setup.exe) · [Windows command line (.zip)](https://github.com/mannysinghx/LLMario/releases/download/v0.2.3/llmario-0.2.3-windows-x64.zip), with checksums on the [releases page](https://github.com/mannysinghx/LLMario/releases/latest). The Windows files are not code-signed yet: if SmartScreen warns, click **More info → Run anyway**.
+⬇️ **Download:** [macOS (.dmg)](https://github.com/mannysinghx/LLMario/releases/download/v0.2.4/LLMario-0.2.4-macos-universal.dmg) · [Windows, preview (.exe)](https://github.com/mannysinghx/LLMario/releases/download/v0.2.4/LLMario-0.2.4-windows-x64-setup.exe) · [Windows command line (.zip)](https://github.com/mannysinghx/LLMario/releases/download/v0.2.4/llmario-0.2.4-windows-x64.zip), with checksums on the [releases page](https://github.com/mannysinghx/LLMario/releases/latest). The Windows files are not code-signed yet: if SmartScreen warns, click **More info → Run anyway**.
 
 Everything runs on your machine. Prompts and replies are never sent anywhere, and they never appear in logs.
 
@@ -74,9 +74,9 @@ app, so it needs no separate server and no Ollama.
   engine and system memory, swap, engine details (format, quantization, layers, context, batch,
   threads, prefill/decode speed, KV disk tier, memory pressure, paging) and the last requests with
   their timings. Nothing is measured while the panel is off.
-- **Model library** — 37 researched open-model families (Qwen3.8/3.6/3.5, Gemma 4, gpt-oss,
+- **Model library** — 38 researched open-model families (Qwen4, Qwen3.8/3.6/3.5, Gemma 4, gpt-oss,
   GLM-4.7, Nemotron 3.5, Mistral, Devstral, Phi-4, Llama, Granite 4.2, LFM2.5, Ornith, Olmo 3,
-  SmolLM3 …) with 69 verified downloads. Search and filter by task (chat, reasoning, coding,
+  SmolLM3 …) with 84 verified downloads. Search and filter by task (chat, reasoning, coding,
   agents, multilingual, long context, small), by *fits this computer* and by *runs on my engines*.
   Each model shows its publisher, release, size, license, what it is good at, the **exact Hugging
   Face repo and file** (copyable, pinned to a commit), the memory it needs **on your machine**, and
@@ -186,7 +186,7 @@ llmario config                          # effective settings and file locations
 | `model remove <id>` | Deletes files LLMario downloaded; only unregisters files you added |
 | `model verify <id>` | Re-hash files against the recorded SHA-256 |
 | `model fit <name> [--profile] [--context]` | Weights + KV cache + overhead vs. your memory budget |
-| `run <model> [prompt] [--system] [--max-tokens] [--temperature]` | Terminal chat through the same path as the API; prints TTFT and tok/s |
+| `run <model> [prompt] [--system] [--max-tokens] [--temperature] [--reasoning-effort]` | Terminal chat through the same path as the API; prints TTFT and tok/s. `--reasoning-effort none` switches a thinking model's thinking off |
 | `serve [--host] [--port] [--api-key] [--allow-remote] [--preload <model>]` | Start the API |
 | `bench -m <model> [--url <base>] [--concurrency] [--runs] [--cache cold\|warm]` | Reproducible benchmark → JSON + Markdown report |
 | `top [--url <base>] [--api-key] [--interval-ms] [--json]` (alias `monitor`) | Live terminal dashboard of a running server: model state, tok/s, GPU, VRAM/unified memory, CPU, engine disk reads, context fill, engine counters, recent requests. Start it any time to switch monitoring on; `q` switches it off (the models keep running). Views: `1` Overview, `2` Requests, `3` Engine, `4` Hardware; `Space` freezes; `PgUp`/`PgDn` page through more than three engines. `--json` prints one snapshot. Key: `--api-key` or `LLMARIO_TOP_API_KEY`; without `--url` the local server's own key is used, and it is never sent to a `--url` host |
@@ -233,11 +233,11 @@ connection cancels generation. Full details: [docs/API.md](docs/API.md).
 ### Model library
 
 **[docs/MODELS.md](docs/MODELS.md)** lists every model with exact Hugging Face names. As of
-2026-09-29 the library has 37 families and 69 downloads:
+2026-12-10 the library has 38 families and 84 downloads:
 
 | Good at | Examples |
 |---|---|
-| General chat and reasoning | Qwen3.8 27B, Qwen3.6 27B / 35B-A3B, Gemma 4 (E2B–31B), gpt-oss 20B/120B, GLM-4.7 Flash, Mistral Small 3.2, Ministral 3 14B, Phi-4, Llama 3.1/3.2, Olmo 3, Ornith 1.5 |
+| General chat and reasoning | Qwen4 35B-A3B, Qwen3.8 27B, Qwen3.6 27B / 35B-A3B, Gemma 4 (E2B–31B), gpt-oss 20B/120B, GLM-4.7 Flash, Mistral Small 3.2, Ministral 3 14B, Phi-4, Llama 3.1/3.2, Olmo 3, Ornith 1.5 |
 | Coding and agents | Qwen3 Coder 30B-A3B, Devstral Small 2, gpt-oss, Granite 4.2 |
 | Small and fast | Qwen3.5 0.8B–4B, Gemma 4 E2B/E4B, LFM2.5 (1.2B–8B-A1B), SmolLM3 3B, Phi-4 mini, Llama 3.2 1B/3B |
 | Long context | Gemma 4 (256K), Qwen3.x (256K), Nemotron 3.5 Lightning (up to 1M), Devstral Small 2 (384K) |
@@ -255,6 +255,8 @@ architecture, context length and attention shape from the GGUF header or `config
 app can compute memory needs and engine compatibility **before** you download. At startup LLMario
 reads which architectures your installed llama.cpp build and MLX-LM version support, and marks
 models they cannot load yet (for example, Gemma 4 12B's MLX build needs a newer MLX-LM than 0.31.3).
+Where the architecture name does not tell, the entry names the oldest llama.cpp build that runs the
+model: Qwen4 needs build 12977 (llama.cpp 1.1.1) or newer.
 Ask for a **family** and LLMario picks the best runnable variant; an **exact id** is never silently
 swapped. License labels come from the model cards; "open weights" does not mean unrestricted use.
 
@@ -532,7 +534,7 @@ or tested by any job.
 | `✗ mlx … not found` / `✗ llamacpp … not found` | Install the engine (see [Install](#install)), then run `llmario doctor` |
 | *Model does not fit* (507 / red badge) | Lower the context, use the `latency` profile, or choose a smaller or lower-bit model |
 | *Server busy* (503) | All slots busy; wait, or use the `balanced` profile |
-| Reasoning model gives an empty answer | Its thinking used up the reply budget. Raise max reply length, or turn thinking off (Qwen3: add `/no_think`) |
+| Reasoning model gives an empty answer | Its thinking used up the reply budget. Raise max reply length, or turn thinking off: `--reasoning-effort none` on the command line, `"reasoning_effort": "none"` in an API request (Qwen3 also accepts `/no_think` in the message) |
 | An engine fails to start | The error includes the engine's last log lines; the full log is in `~/.llmario/logs/` |
 | `doctor` lists orphaned engines | An LLMario process was killed hard. Run `kill <pid>` if you do not need the engine |
 
