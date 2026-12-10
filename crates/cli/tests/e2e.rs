@@ -157,7 +157,8 @@ async fn health_and_model_listing() {
 async fn non_streaming_rewrites_model_and_allowlists_fields() {
     let env = Env::new(&["mock-a"], |_| {}).await;
     let r = env
-        .chat(json!({"model": "mock-a", "messages": user("hi"), "max_tokens": 5, "draft_model": "evil/x", "user": "u1", "temperature": 0}))
+        .chat(json!({"model": "mock-a", "messages": user("hi"), "max_tokens": 5, "draft_model": "evil/x", "user": "u1", "temperature": 0,
+            "reasoning_effort": "low", "chat_template_kwargs": {"enable_thinking": false}}))
         .await;
     assert_eq!(r.status(), 200);
     assert_eq!(r.headers()["x-llmario-model"], "mock-a");
@@ -181,6 +182,10 @@ async fn non_streaming_rewrites_model_and_allowlists_fields() {
         "{keys:?}"
     );
     assert!(keys.contains(&"temperature".into()));
+    assert!(
+        keys.contains(&"reasoning_effort".into()) && keys.contains(&"chat_template_kwargs".into()),
+        "reasoning controls reach the engine: {keys:?}"
+    );
 }
 
 #[tokio::test]

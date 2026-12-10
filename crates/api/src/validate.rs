@@ -4,6 +4,10 @@
 //! clear 400 instead of being silently ignored; harmless client metadata (e.g. `user`,
 //! `metadata`, `store`) is dropped.
 //!
+//! Reasoning ("thinking") controls are forwarded to every backend: `reasoning_effort`,
+//! `enable_thinking` and `chat_template_kwargs` (see [`parse_thinking`] and
+//! [`ValidatedChat::upstream_body_for`]).
+//!
 //! Tool calling and constrained output (`tools`, `tool_choice`, `parallel_tool_calls`,
 //! `response_format` other than text, `tool` messages, assistant `tool_calls`) are implemented by
 //! LLMario's own engine only. [`parse_chat`] records them in [`ValidatedChat::native_only`] and
@@ -24,6 +28,38 @@ const PASS_THROUGH: &[&str] = &[
     "frequency_penalty",
     "repetition_penalty",
 ];
+
+/// Fields handled one by one in [`parse_chat`] (everything else outside [`PASS_THROUGH`] is
+/// dropped).
+const HANDLED: &[&str] = &[
+    "model",
+    "messages",
+    "stream",
+    "stream_options",
+    "max_tokens",
+    "max_completion_tokens",
+    "n",
+    "response_format",
+    "tools",
+    "tool_choice",
+    "parallel_tool_calls",
+    "reasoning_effort",
+    "enable_thinking",
+    "chat_template_kwargs",
+];
+
+/// Chat-template variables the engine fills in itself; a client may not set them.
+const RESERVED_TEMPLATE_VARS: &[&str] = &[
+    "messages",
+    "tools",
+    "add_generation_prompt",
+    "bos_token",
+    "eos_token",
+];
+/// Limits on `chat_template_kwargs`: entries, name length, string-value length.
+const MAX_TEMPLATE_VARS: usize = 16;
+const MAX_TEMPLATE_NAME: usize = 64;
+const MAX_TEMPLATE_STRING: usize = 256;
 
 /// Fields that request a feature this release does not implement.
 const UNSUPPORTED: &[(&str, &str)] = &[
@@ -74,6 +110,126 @@ impl ValidatedChat {
         }
         Value::Object(b)
     }
+
+    /// [`Self::upstream_body`] with the reasoning controls in the form `backend` takes.
+    /// llama-server reads the OpenAI `reasoning_effort` field itself (and answers 400 with the
+    /// levels the model's template knows when it is given another). MLX-LM and LLMario's engine
+    /// only take template variables, so the level goes into `chat_template_kwargs` for them;
+    /// LLMario's engine also reads `enable_thinking` at the top level (it decides from it where
+    /// constrained output starts) and refuses fields it does not know.
+    pub fn upstream_body_for(&self, upstream_model: &str, backend: BackendKind) -> Value {
+        let mut b = self.upstream_body(upstream_model);
+        if !matches!(backend, BackendKind::Mlx | BackendKind::Native) {
+            return b;
+        }
+        if let Value::Object(o) = &mut b {
+            if let Some(Value::String(effort)) = o.remove("reasoning_effort") {
+                if !effort_is_off(&effort) {
+                    let kw = o
+                        .entry("chat_template_kwargs")
+                        .or_insert_with(|| Value::Object(Map::new()));
+                    if let Some(kw) = kw.as_object_mut() {
+                        kw.entry("reasoning_effort")
+                            .or_insert(Value::String(effort));
+                    }
+                }
+            }
+            let thinking = o
+                .get("chat_template_kwargs")
+                .and_then(|kw| kw.get("enable_thinking"))
+                .and_then(Value::as_bool);
+            if let (BackendKind::Native, Some(t)) = (backend, thinking) {
+                o.insert("enable_thinking".into(), json!(t));
+            }
+        }
+        b
+    }
+}
+
+/// `reasoning_effort` values that switch reasoning off (OpenAI's "none"; Qwen's "off").
+fn effort_is_off(effort: &str) -> bool {
+    effort == "none" || effort == "off"
+}
+
+/// Reasoning ("thinking") controls. Accepted: `reasoning_effort` (OpenAI: a level name),
+/// `enable_thinking` (the Qwen-style switch, a boolean) and `chat_template_kwargs` (variables
+/// for the model's chat template, as llama.cpp, MLX-LM and LLMario's engine take them: up to
+/// 16 booleans, numbers or short strings). Returns the fields to forward: `reasoning_effort`
+/// as given, and one merged `chat_template_kwargs` in which a variable the client set wins over
+/// the top-level `enable_thinking`, which wins over `reasoning_effort` "none" / "off"
+/// (sent as `enable_thinking = false`, which every engine understands).
+fn parse_thinking(obj: &Map<String, Value>) -> Result<Map<String, Value>, RuntimeError> {
+    let mut kwargs = Map::new();
+    if let Some(v) = obj.get("chat_template_kwargs").filter(|v| !v.is_null()) {
+        let given = v
+            .as_object()
+            .ok_or_else(|| invalid("'chat_template_kwargs' must be an object"))?;
+        if given.len() > MAX_TEMPLATE_VARS {
+            return Err(invalid(format!(
+                "'chat_template_kwargs' may hold at most {MAX_TEMPLATE_VARS} variables"
+            )));
+        }
+        for (k, val) in given {
+            let name_ok = !k.is_empty()
+                && k.len() <= MAX_TEMPLATE_NAME
+                && k.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+            if !name_ok {
+                return Err(invalid(
+                    "chat_template_kwargs: variable names are 1 to 64 letters, digits or underscores",
+                ));
+            }
+            if RESERVED_TEMPLATE_VARS.contains(&k.as_str()) {
+                return Err(invalid(format!(
+                    "chat_template_kwargs.{k} is set by the engine and cannot be overridden"
+                )));
+            }
+            let value_ok = match val {
+                Value::Bool(_) | Value::Number(_) => true,
+                Value::String(s) => s.len() <= MAX_TEMPLATE_STRING,
+                _ => false,
+            };
+            if !value_ok {
+                return Err(invalid(format!(
+                    "chat_template_kwargs.{k} must be a boolean, a number or a string of at most {MAX_TEMPLATE_STRING} bytes"
+                )));
+            }
+            if k == "enable_thinking" && !val.is_boolean() {
+                return Err(invalid(
+                    "chat_template_kwargs.enable_thinking must be true or false",
+                ));
+            }
+            kwargs.insert(k.clone(), val.clone());
+        }
+    }
+    if let Some(v) = obj.get("enable_thinking").filter(|v| !v.is_null()) {
+        let on = v
+            .as_bool()
+            .ok_or_else(|| invalid("'enable_thinking' must be true or false"))?;
+        kwargs.entry("enable_thinking").or_insert(Value::Bool(on));
+    }
+    let mut out = Map::new();
+    if let Some(v) = obj.get("reasoning_effort").filter(|v| !v.is_null()) {
+        let effort = v
+            .as_str()
+            .filter(|s| {
+                !s.is_empty()
+                    && s.len() <= 16
+                    && s.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+            })
+            .ok_or_else(|| {
+                invalid("'reasoning_effort' must be a level name such as \"none\", \"low\", \"medium\" or \"high\"")
+            })?;
+        if effort_is_off(effort) {
+            kwargs
+                .entry("enable_thinking")
+                .or_insert(Value::Bool(false));
+        }
+        out.insert("reasoning_effort".into(), json!(effort));
+    }
+    if !kwargs.is_empty() {
+        out.insert("chat_template_kwargs".into(), Value::Object(kwargs));
+    }
+    Ok(out)
 }
 
 fn invalid(msg: impl Into<String>) -> RuntimeError {
@@ -273,20 +429,9 @@ pub fn parse_chat(v: &Value) -> Result<ValidatedChat, RuntimeError> {
             return Err(invalid("temperature must be between 0 and 2"));
         }
     }
+    body.extend(parse_thinking(obj)?);
     for k in obj.keys() {
-        if k != "model"
-            && k != "messages"
-            && k != "stream"
-            && k != "stream_options"
-            && k != "max_tokens"
-            && k != "max_completion_tokens"
-            && k != "n"
-            && k != "response_format"
-            && k != "tools"
-            && k != "tool_choice"
-            && k != "parallel_tool_calls"
-            && !PASS_THROUGH.contains(&k.as_str())
-        {
+        if !HANDLED.contains(&k.as_str()) && !PASS_THROUGH.contains(&k.as_str()) {
             tracing::debug!(field = %k, "dropping unrecognised request field");
         }
     }
@@ -526,5 +671,171 @@ mod tests {
             check_limits(&mut big, &p).unwrap_err().code(),
             "context_length_exceeded"
         );
+    }
+    fn chat(extra: Value) -> Value {
+        let mut v = json!({"model": "m", "messages": [{"role": "user", "content": "x"}]});
+        for (k, x) in extra.as_object().unwrap() {
+            v[k] = x.clone();
+        }
+        v
+    }
+
+    #[test]
+    fn reasoning_controls_are_forwarded() {
+        // Without them nothing is added.
+        let plain = ok(chat(json!({}))).upstream_body("e");
+        assert!(
+            plain.get("chat_template_kwargs").is_none() && plain.get("reasoning_effort").is_none()
+        );
+
+        // Template variables go through as given; llama-server also gets the effort as it is.
+        let v = ok(chat(json!({
+            "reasoning_effort": "low",
+            "chat_template_kwargs": {"enable_thinking": true, "preserve_thinking": false, "budget": 512, "style": "brief"}
+        })));
+        let up = v.upstream_body_for("e", BackendKind::LlamaCpp);
+        assert_eq!(up["reasoning_effort"], "low");
+        assert_eq!(
+            up["chat_template_kwargs"],
+            json!({"enable_thinking": true, "preserve_thinking": false, "budget": 512, "style": "brief"})
+        );
+        assert!(up.get("enable_thinking").is_none());
+
+        // "none" / "off" also switch thinking off through the template variable.
+        for off in ["none", "off"] {
+            let up = ok(chat(json!({"reasoning_effort": off})))
+                .upstream_body_for("e", BackendKind::LlamaCpp);
+            assert_eq!(up["reasoning_effort"], off);
+            assert_eq!(
+                up["chat_template_kwargs"],
+                json!({"enable_thinking": false})
+            );
+        }
+
+        // The Qwen-style top-level switch becomes a template variable.
+        let up = ok(chat(json!({"enable_thinking": false})))
+            .upstream_body_for("e", BackendKind::LlamaCpp);
+        assert_eq!(
+            up["chat_template_kwargs"],
+            json!({"enable_thinking": false})
+        );
+        assert!(up.get("enable_thinking").is_none());
+
+        // Precedence: an explicit variable, then the top-level switch, then the effort.
+        let up = ok(chat(json!({
+            "reasoning_effort": "none", "enable_thinking": false,
+            "chat_template_kwargs": {"enable_thinking": true}
+        })))
+        .upstream_body("e");
+        assert_eq!(up["chat_template_kwargs"]["enable_thinking"], true);
+        let up = ok(chat(
+            json!({"reasoning_effort": "none", "enable_thinking": true}),
+        ))
+        .upstream_body("e");
+        assert_eq!(up["chat_template_kwargs"]["enable_thinking"], true);
+
+        // null means "not given".
+        let up = ok(chat(json!({"reasoning_effort": null, "enable_thinking": null, "chat_template_kwargs": null})))
+            .upstream_body("e");
+        assert!(up.get("chat_template_kwargs").is_none() && up.get("reasoning_effort").is_none());
+    }
+
+    #[test]
+    fn reasoning_controls_per_backend() {
+        let v = ok(chat(
+            json!({"reasoning_effort": "high", "chat_template_kwargs": {"enable_thinking": true}}),
+        ));
+        // MLX-LM and LLMario's engine take the level as a template variable only.
+        for backend in [BackendKind::Mlx, BackendKind::Native] {
+            let up = v.upstream_body_for("e", backend);
+            assert!(up.get("reasoning_effort").is_none(), "{backend}");
+            assert_eq!(
+                up["chat_template_kwargs"],
+                json!({"enable_thinking": true, "reasoning_effort": "high"}),
+                "{backend}"
+            );
+        }
+        // LLMario's engine also reads the switch at the top level; MLX-LM does not get it there.
+        assert_eq!(
+            v.upstream_body_for("e", BackendKind::Native)["enable_thinking"],
+            true
+        );
+        assert!(v
+            .upstream_body_for("e", BackendKind::Mlx)
+            .get("enable_thinking")
+            .is_none());
+
+        // "none" is expressed by the switch alone; a variable the client set is kept.
+        let off = ok(chat(json!({"reasoning_effort": "none"})));
+        let up = off.upstream_body_for("e", BackendKind::Native);
+        assert!(up.get("reasoning_effort").is_none());
+        assert_eq!(
+            up["chat_template_kwargs"],
+            json!({"enable_thinking": false})
+        );
+        assert_eq!(up["enable_thinking"], false);
+        let own = ok(chat(
+            json!({"reasoning_effort": "high", "chat_template_kwargs": {"reasoning_effort": "low"}}),
+        ));
+        assert_eq!(
+            own.upstream_body_for("e", BackendKind::Mlx)["chat_template_kwargs"]
+                ["reasoning_effort"],
+            "low"
+        );
+
+        // The mock engine gets what llama-server gets; a request without controls is unchanged.
+        assert_eq!(
+            v.upstream_body_for("e", BackendKind::Mock),
+            v.upstream_body("e")
+        );
+        let plain = ok(chat(json!({"temperature": 0.5})));
+        for backend in [
+            BackendKind::LlamaCpp,
+            BackendKind::Mlx,
+            BackendKind::Native,
+            BackendKind::Mock,
+        ] {
+            assert_eq!(
+                plain.upstream_body_for("e", backend),
+                plain.upstream_body("e"),
+                "{backend}"
+            );
+        }
+    }
+
+    #[test]
+    fn reasoning_controls_are_checked() {
+        for bad in [
+            json!({"reasoning_effort": 3}),
+            json!({"reasoning_effort": ""}),
+            json!({"reasoning_effort": "High"}),
+            json!({"reasoning_effort": "a".repeat(17)}),
+            json!({"enable_thinking": "no"}),
+            json!({"chat_template_kwargs": "enable_thinking=false"}),
+            json!({"chat_template_kwargs": {"enable_thinking": "false"}}),
+            json!({"chat_template_kwargs": {"x": {"nested": 1}}}),
+            json!({"chat_template_kwargs": {"x": [1, 2]}}),
+            json!({"chat_template_kwargs": {"x": null}}),
+            json!({"chat_template_kwargs": {"x": "y".repeat(257)}}),
+            json!({"chat_template_kwargs": {"bad name": true}}),
+            json!({"chat_template_kwargs": {"": true}}),
+            json!({"chat_template_kwargs": {"n".repeat(65): true}}),
+            json!({"chat_template_kwargs": {"messages": "x"}}),
+            json!({"chat_template_kwargs": {"tools": "x"}}),
+            json!({"chat_template_kwargs": {"add_generation_prompt": false}}),
+        ] {
+            assert_eq!(code(chat(bad.clone())), "invalid_request", "{bad}");
+        }
+        let many: Map<String, Value> = (0..17).map(|i| (format!("v{i}"), json!(i))).collect();
+        assert_eq!(
+            code(chat(json!({"chat_template_kwargs": many}))),
+            "invalid_request"
+        );
+        let most: Map<String, Value> = (0..16).map(|i| (format!("v{i}"), json!(i))).collect();
+        ok(chat(json!({"chat_template_kwargs": most})));
+        ok(chat(
+            json!({"chat_template_kwargs": {"x": "y".repeat(256), "n".repeat(64): 1.5}}),
+        ));
+        ok(chat(json!({"chat_template_kwargs": {}})));
     }
 }

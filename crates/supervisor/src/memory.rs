@@ -396,6 +396,17 @@ pub fn kv_plan(
     }
 }
 
+/// Weight bytes `backend` keeps in memory: the weight files' size, less what llama.cpp reads
+/// from the file on demand and never loads (`ModelShape::on_demand_bytes`). The other engines
+/// load every tensor.
+pub fn resident_weight_bytes(model: &ModelEntry, backend: BackendKind) -> u64 {
+    let all = model.weight_bytes();
+    match (&model.shape, backend) {
+        (Some(s), BackendKind::LlamaCpp) => all.saturating_sub(s.on_demand_bytes),
+        _ => all,
+    }
+}
+
 /// Estimate memory for serving `model` with `profile` on `backend`. `reserved_by_others` is
 /// memory held by engines that will stay loaded; `backend_extra` comes from the adapter.
 pub fn estimate(
@@ -408,7 +419,14 @@ pub fn estimate(
     reserved_by_others: u64,
 ) -> MemoryPlan {
     let mut notes = Vec::new();
-    let weights = model.weight_bytes();
+    let weights = resident_weight_bytes(model, backend);
+    let on_demand = model.weight_bytes() - weights;
+    if on_demand > 0 {
+        notes.push(format!(
+            "{} of the model file is a lookup table that llama.cpp reads from storage when needed; it is not counted as memory (what has been read stays in the file cache, which the OS drops first)",
+            fmt_bytes(on_demand)
+        ));
+    }
     let ctx_total = profile.total_ctx();
     if model.shape.is_none() {
         notes.push(
@@ -631,11 +649,24 @@ pub fn estimate(
     }
     let available_now = hw.available_memory_bytes + reserved_by_others;
     let resident_weights = weights - streamed_expert_bytes;
-    if fits && available_now < resident_weights {
-        // Measured (2026-11-16, 64 GB Mac with about 5 GiB reclaimable): a 6.5 GiB model read
-        // 13 GiB from storage to answer one short question.
+    // "Available" (free and inactive pages) alone does not tell whether the weights will stay
+    // in memory: the OS can also compress or swap what other apps hold. Where the OS reports its
+    // own pressure level (macOS), "normal" means it still can, and only the milder warning below
+    // is given. Otherwise this warning names a risk, not a certainty. Measured on one 64 GB Mac:
+    // - 2026-11-16, level "warning", swap 40 of 42 GB used, about 5 GiB available: a 6.5 GiB
+    //   model read 13 GiB from storage to answer one short question (23 s).
+    // - 2026-12-10, level "normal", about 12 GiB available: a model that loads 23 GiB answered
+    //   at its usual 95 to 101 tokens/s; swap grew by 1.4 GB.
+    // - 2026-12-10, seconds after another engine exited, level not "normal", 0 MiB available:
+    //   the same model answered at 53 tokens/s, about half its usual speed.
+    let os_can_make_room = hw.memory_pressure.as_deref() == Some("normal");
+    if fits && available_now < resident_weights && !os_can_make_room {
+        let pressure = match hw.memory_pressure.as_deref() {
+            Some(level) => format!(", and the system reports memory pressure ({level})"),
+            None => String::new(),
+        };
         warnings.push(format!(
-            "only {} is available right now, less than the weights ({}): the model would be read from storage again for every token and replies would be very slow; close other apps first, or use a smaller model",
+            "only {} is available right now, less than the weights ({}){pressure}: the weights may not stay in memory; when they do not, the model is read from storage again for every token and replies are very slow; close other apps first, or use a smaller model",
             fmt_bytes(hw.available_memory_bytes),
             fmt_bytes(resident_weights)
         ));
@@ -688,6 +719,7 @@ pub(crate) mod tests {
             cpu_features: vec![],
             total_memory_bytes: total_gib * GIB,
             available_memory_bytes: total_gib * GIB / 2,
+            memory_pressure: None,
             apple_silicon: false,
             unified_memory: false,
             gpus: gpu.into_iter().collect(),
@@ -722,6 +754,7 @@ pub(crate) mod tests {
                 bytes_per_token: 0,
                 expert_bytes: 0,
                 active_expert_bytes: 0,
+                on_demand_bytes: 0,
             }),
             chat_template: true,
             files: vec![FileRecord {
@@ -1147,6 +1180,79 @@ pub(crate) mod tests {
         assert!(!odd.notes.iter().any(|n| n.contains("q8_0")));
     }
 
+    /// llama.cpp reads Qwen4's 10.7 GiB n-gram table from the file when needed and never loads
+    /// it: the plan leaves it out of the weights, the overhead and the "available right now"
+    /// warning. The other engines load every tensor, so their plan is unchanged.
+    #[test]
+    fn table_read_on_demand_is_not_planned_as_memory() {
+        let p = latency();
+        let cfg = Config::default();
+        let whole = model(33.75);
+        let mut split = whole.clone();
+        split.shape.as_mut().unwrap().on_demand_bytes = 10 * GIB + 3 * GIB / 4;
+        let h = hw(64, None);
+        let before = estimate(&whole, &p, BackendKind::LlamaCpp, &h, &cfg, 0, 0);
+        let after = estimate(&split, &p, BackendKind::LlamaCpp, &h, &cfg, 0, 0);
+        assert_eq!(before.weights_bytes, 33 * GIB + 3 * GIB / 4);
+        assert_eq!(after.weights_bytes, 23 * GIB);
+        assert_eq!(
+            resident_weight_bytes(&split, BackendKind::LlamaCpp),
+            23 * GIB
+        );
+        // Weights, and the share of them planned as overhead (1/12).
+        let table = 10 * GIB + 3 * GIB / 4;
+        assert_eq!(
+            before.total_bytes - after.total_bytes,
+            table + (whole.weight_bytes() / 12 - 23 * GIB / 12)
+        );
+        assert_eq!(after.kv_cache_bytes, before.kv_cache_bytes);
+        assert!(
+            after.max_ctx_per_slot_that_fits.unwrap() > before.max_ctx_per_slot_that_fits.unwrap()
+        );
+        assert!(after
+            .notes
+            .iter()
+            .any(|n| n.contains("reads from storage when needed")));
+        assert!(!before
+            .notes
+            .iter()
+            .any(|n| n.contains("reads from storage when needed")));
+
+        // 25 GiB available: enough for the 23 GiB llama.cpp loads, not for 33.75 GiB.
+        let mut busy = hw(64, None);
+        busy.available_memory_bytes = 25 * GIB;
+        let slow = "read from storage again for every token";
+        let b = estimate(&whole, &p, BackendKind::LlamaCpp, &busy, &cfg, 0, 0);
+        assert!(b.warnings.iter().any(|w| w.contains(slow)));
+        let a = estimate(&split, &p, BackendKind::LlamaCpp, &busy, &cfg, 0, 0);
+        assert!(
+            !a.warnings.iter().any(|w| w.contains(slow)),
+            "{:?}",
+            a.warnings
+        );
+        // Less than the loaded weights: the warning still stands, with the loaded size.
+        busy.available_memory_bytes = 20 * GIB;
+        let a = estimate(&split, &p, BackendKind::LlamaCpp, &busy, &cfg, 0, 0);
+        assert!(
+            a.warnings
+                .iter()
+                .any(|w| w.contains(slow) && w.contains("23.00 GiB")),
+            "{:?}",
+            a.warnings
+        );
+
+        // LLMario's own engine and MLX load the whole file.
+        for backend in [BackendKind::Native, BackendKind::Mlx] {
+            assert_eq!(resident_weight_bytes(&split, backend), whole.weight_bytes());
+            let e = estimate(&split, &p, backend, &h, &cfg, 0, 0);
+            assert_eq!(e.weights_bytes, whole.weight_bytes(), "{backend}");
+            assert!(!e
+                .notes
+                .iter()
+                .any(|n| n.contains("reads from storage when needed")));
+        }
+    }
+
     /// A plan that fits the machine but not what is free right now says which kind of trouble
     /// to expect: swapping, or reading the weights from storage for every token.
     #[test]
@@ -1170,6 +1276,29 @@ pub(crate) mod tests {
         h.available_memory_bytes = 32 * GIB;
         let plan = estimate(&m, &p, BackendKind::LlamaCpp, &h, &cfg, 0, 0);
         assert!(!plan.notes.iter().any(|n| n.contains("available")));
+        assert!(plan.warnings.is_empty());
+
+        // Where the OS reports its own pressure level: under "warning" or "critical" the
+        // weights are not expected to stay in memory; under "normal" the OS can still make
+        // room, and only the milder warning is given.
+        let slow = "read from storage again for every token";
+        h.available_memory_bytes = 5 * GIB;
+        for level in ["warning", "critical"] {
+            h.memory_pressure = Some(level.into());
+            let plan = estimate(&m, &p, BackendKind::LlamaCpp, &h, &cfg, 0, 0);
+            assert!(
+                plan.warnings
+                    .iter()
+                    .any(|w| w.contains(slow) && w.contains(&format!("memory pressure ({level})"))),
+                "{level}"
+            );
+        }
+        h.memory_pressure = Some("normal".into());
+        let plan = estimate(&m, &p, BackendKind::LlamaCpp, &h, &cfg, 0, 0);
+        assert_eq!(plan.warnings.len(), 1, "{:?}", plan.warnings);
+        assert!(plan.warnings[0].contains("compress or swap"));
+        h.available_memory_bytes = 32 * GIB;
+        let plan = estimate(&m, &p, BackendKind::LlamaCpp, &h, &cfg, 0, 0);
         assert!(plan.warnings.is_empty());
     }
 

@@ -37,6 +37,12 @@ pub struct ModelShape {
     /// Expert bytes read per token (experts used per token ÷ experts in total × `expert_bytes`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub active_expert_bytes: u64,
+    /// Bytes of tensors the engine reads row by row from the model file instead of loading
+    /// them: for llama.cpp a `per_layer_token_embd` table over 4 GiB, such as Qwen4's n-gram
+    /// table (`gguf::on_demand_bytes`). Part of the files' size but not of the memory llama.cpp
+    /// needs. 0 = none, or not a GGUF.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub on_demand_bytes: u64,
 }
 
 fn is_zero(v: &u64) -> bool {
@@ -315,6 +321,7 @@ mod tests {
             bytes_per_token: 0,
             expert_bytes: 0,
             active_expert_bytes: 0,
+            on_demand_bytes: 0,
         };
         assert_eq!(s.kv_bytes_per_token(2), 2 * 28 * 8 * 128 * 2);
         assert_eq!(

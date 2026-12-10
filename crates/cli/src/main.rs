@@ -65,6 +65,10 @@ enum Cmd {
         /// Hide reasoning/thinking output.
         #[arg(long)]
         hide_reasoning: bool,
+        /// How much the model thinks before answering: "none" switches thinking off; other
+        /// levels (such as low, medium, high) depend on the model.
+        #[arg(long, value_name = "LEVEL")]
+        reasoning_effort: Option<String>,
         #[command(flatten)]
         rt: RuntimeArgs,
     },
@@ -148,6 +152,7 @@ async fn main() {
             max_tokens,
             temperature,
             hide_reasoning,
+            reasoning_effort,
             rt,
         } => {
             run::run(run::RunOpts {
@@ -157,6 +162,7 @@ async fn main() {
                 max_tokens,
                 temperature,
                 hide_reasoning,
+                reasoning_effort,
                 rt,
             })
             .await

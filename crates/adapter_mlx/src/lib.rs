@@ -383,6 +383,7 @@ mod tests {
             cpu_features: vec![],
             total_memory_bytes: 16 * GIB,
             available_memory_bytes: 8 * GIB,
+            memory_pressure: None,
             apple_silicon: true,
             unified_memory: true,
             gpus: vec![GpuInfo {

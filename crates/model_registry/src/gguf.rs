@@ -92,46 +92,93 @@ impl GgufMetadata {
         Some(out)
     }
 
-    /// `(total, read per token)` bytes of MoE expert tensors (`*_exps`); `None` if the tensor
-    /// index is missing. Dense models give `(0, 0)`.
-    pub fn expert_bytes(&self, file_len: u64) -> Option<(u64, u64)> {
-        let total: u64 = self
-            .tensor_sizes(file_len)?
-            .iter()
-            .filter(|(n, _)| n.contains("_exps"))
-            .map(|(_, s)| s)
-            .sum();
-        let active = match (
+    /// `(experts used per token, experts in total)` of a mixture-of-experts model.
+    pub fn expert_counts(&self) -> (Option<u64>, Option<u64>) {
+        (
             self.arch_u64("expert_used_count"),
             self.arch_u64("expert_count"),
-        ) {
-            (Some(u), Some(c)) if c > 0 => (total as u128 * u.min(c) as u128 / c as u128) as u64,
-            _ => total,
-        };
-        Some((total, active))
+        )
     }
 
-    /// Weight bytes read to generate one token: every tensor, except that MoE expert tensors
-    /// (`*_exps`) count at the share of experts used per token, and the token-embedding table is
-    /// left out when a separate output head exists (only one row of it is read per token).
-    /// `None` if the tensor index is missing.
-    pub fn bytes_per_token(&self, file_len: u64) -> Option<u64> {
-        let sizes = self.tensor_sizes(file_len)?;
-        let has_output = sizes.iter().any(|(n, _)| *n == "output.weight");
-        let used = self.arch_u64("expert_used_count");
-        let count = self.arch_u64("expert_count").filter(|c| *c > 0);
-        let mut total = 0u64;
-        for (name, size) in sizes {
-            if has_output && name.starts_with("token_embd.") {
-                continue;
-            }
-            total += match (name.contains("_exps"), used, count) {
-                (true, Some(u), Some(c)) => (size as u128 * u.min(c) as u128 / c as u128) as u64,
-                _ => size,
-            };
-        }
-        Some(total)
+    /// [`expert_bytes`] for a model stored in this one file; `None` if the tensor index is
+    /// missing.
+    pub fn expert_bytes(&self, file_len: u64) -> Option<(u64, u64)> {
+        let (used, count) = self.expert_counts();
+        Some(expert_bytes(&self.tensor_sizes(file_len)?, used, count))
     }
+
+    /// [`bytes_per_token`] for a model stored in this one file; `None` if the tensor index is
+    /// missing.
+    pub fn bytes_per_token(&self, file_len: u64) -> Option<u64> {
+        let (used, count) = self.expert_counts();
+        Some(bytes_per_token(&self.tensor_sizes(file_len)?, used, count))
+    }
+}
+
+/// llama.cpp reads a per-layer token-embedding table (`per_layer_token_embd`, e.g. Qwen4's
+/// n-gram table) row by row from the mapped file, on the CPU, instead of loading it, when the
+/// table is larger than this: `lazy_read` in its `llama-model-loader.cpp` with the default
+/// `--lazy-mode auto` (read in the source of build 13132; build 11146 has the same option).
+/// Measured with Qwen4-35B-A3B on build 13132: the 10.7 GiB table stayed out of the engine's
+/// footprint with `--load-mode none` and with mapped loading alike.
+pub const ON_DEMAND_MIN_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+fn read_on_demand(name: &str, size: u64) -> bool {
+    name.starts_with("per_layer_token_embd.") && size > ON_DEMAND_MIN_BYTES
+}
+
+/// Bytes of the tensors in `sizes` (name, bytes) that llama.cpp reads from the file on demand
+/// and never loads whole (see [`ON_DEMAND_MIN_BYTES`]).
+pub fn on_demand_bytes<S: AsRef<str>>(sizes: &[(S, u64)]) -> u64 {
+    sizes
+        .iter()
+        .filter(|(n, s)| read_on_demand(n.as_ref(), *s))
+        .map(|(_, s)| s)
+        .sum()
+}
+
+/// `(total, read per token)` bytes of MoE expert tensors (`*_exps`) among `sizes`, given the
+/// experts used per token and in total. Dense models give `(0, 0)`.
+pub fn expert_bytes<S: AsRef<str>>(
+    sizes: &[(S, u64)],
+    used: Option<u64>,
+    count: Option<u64>,
+) -> (u64, u64) {
+    let total: u64 = sizes
+        .iter()
+        .filter(|(n, _)| n.as_ref().contains("_exps"))
+        .map(|(_, s)| s)
+        .sum();
+    let active = match (used, count) {
+        (Some(u), Some(c)) if c > 0 => (total as u128 * u.min(c) as u128 / c as u128) as u64,
+        _ => total,
+    };
+    (total, active)
+}
+
+/// Weight bytes read to generate one token: every tensor in `sizes`, except that MoE expert
+/// tensors (`*_exps`) count at the share of experts used per token, the token-embedding table
+/// is left out when a separate output head exists (only one row of it is read per token), and
+/// so is a table read on demand ([`on_demand_bytes`]: a few rows per token).
+pub fn bytes_per_token<S: AsRef<str>>(
+    sizes: &[(S, u64)],
+    used: Option<u64>,
+    count: Option<u64>,
+) -> u64 {
+    let has_output = sizes.iter().any(|(n, _)| n.as_ref() == "output.weight");
+    let count = count.filter(|c| *c > 0);
+    let mut total = 0u64;
+    for (name, size) in sizes {
+        let (name, size) = (name.as_ref(), *size);
+        if (has_output && name.starts_with("token_embd.")) || read_on_demand(name, size) {
+            continue;
+        }
+        total += match (name.contains("_exps"), used, count) {
+            (true, Some(u), Some(c)) => (size as u128 * u.min(c) as u128 / c as u128) as u64,
+            _ => size,
+        };
+    }
+    total
 }
 
 /// Counts bytes read, so the parser knows where the header ends.
@@ -373,6 +420,83 @@ pub(crate) mod tests {
             s(&mut b, n);
         }
         b
+    }
+
+    /// A GGUF file with u32 metadata `keys`, the named tensors (name, bytes) and zeroed data.
+    pub fn gguf_with_tensors(
+        arch: Option<&str>,
+        keys: &[(&str, u32)],
+        tensors: &[(&str, u64)],
+    ) -> Vec<u8> {
+        fn s(out: &mut Vec<u8>, v: &str) {
+            out.extend((v.len() as u64).to_le_bytes());
+            out.extend(v.as_bytes());
+        }
+        let mut b = b"GGUF".to_vec();
+        b.extend(3u32.to_le_bytes());
+        b.extend((tensors.len() as u64).to_le_bytes());
+        b.extend((keys.len() as u64 + arch.is_some() as u64).to_le_bytes());
+        if let Some(a) = arch {
+            s(&mut b, "general.architecture");
+            b.extend(8u32.to_le_bytes());
+            s(&mut b, a);
+        }
+        for (k, v) in keys {
+            s(&mut b, k);
+            b.extend(4u32.to_le_bytes());
+            b.extend(v.to_le_bytes());
+        }
+        let mut off = 0u64;
+        for (name, size) in tensors {
+            s(&mut b, name);
+            b.extend(1u32.to_le_bytes()); // 1 dimension
+            b.extend(size.to_le_bytes());
+            b.extend(0u32.to_le_bytes()); // f32
+            b.extend(off.to_le_bytes());
+            off += size;
+        }
+        if off > 0 {
+            let data_offset = b.len().div_ceil(32) * 32;
+            b.resize(data_offset + off as usize, 0);
+        }
+        b
+    }
+
+    /// llama.cpp reads a per-layer token-embedding table over 4 GiB from the file when needed:
+    /// it is reported apart and is not part of what one token reads. Sizes as in
+    /// Qwen4-35B-A3B (UD-Q4_K_XL), rounded.
+    #[test]
+    fn table_read_on_demand_is_reported_apart() {
+        const MIB: u64 = 1024 * 1024;
+        const GIB: u64 = 1024 * MIB;
+        let sizes = [
+            ("token_embd.weight", 272 * MIB),
+            ("blk.0.attn_q.weight", 1900 * MIB),
+            ("blk.0.ffn_up_exps.weight", 20 * GIB),
+            ("output.weight", 398 * MIB),
+            ("per_layer_token_embd.weight", 11 * GIB),
+        ];
+        assert_eq!(on_demand_bytes(&sizes), 11 * GIB);
+        assert_eq!(
+            expert_bytes(&sizes, Some(8), Some(256)),
+            (20 * GIB, 20 * GIB / 32)
+        );
+        assert_eq!(
+            bytes_per_token(&sizes, Some(8), Some(256)),
+            1900 * MIB + 20 * GIB / 32 + 398 * MIB
+        );
+        // At 4 GiB or less llama.cpp loads the table like any other tensor (Gemma 4's).
+        let mut small = sizes;
+        small[4].1 = 4 * GIB;
+        assert_eq!(on_demand_bytes(&small), 0);
+        assert_eq!(
+            bytes_per_token(&small, Some(8), Some(256)),
+            1900 * MIB + 20 * GIB / 32 + 398 * MIB + 4 * GIB
+        );
+        // Only that table: another tensor of the same size is loaded.
+        let other = [("blk.0.ffn_up.weight", 11 * GIB)];
+        assert_eq!(on_demand_bytes(&other), 0);
+        assert_eq!(bytes_per_token(&other, None, None), 11 * GIB);
     }
 
     #[test]

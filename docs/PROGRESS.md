@@ -7,6 +7,41 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
 
 ## Where it stopped (2026-12-10)
 
+- **Latest (2026-12-10 06:45 PST): thinking control and planner fixes are implemented on branch
+  `qwen4-thinking-planner`, committed locally, not pushed** (owner: "Yes, implement"). The branch is
+  `main` (0c241d8) plus the six documentation and benchmark commits made since (7a99eee, 4aef1cb,
+  4bb8455, 64f913e, 48e9b8d, 34826b2) plus the implementation commit. It does not contain the 0.2.4
+  release commits (branch `release-0.2.4`, below); the workspace version here is 0.2.3. This worktree
+  (`.claude/worktrees/llmario-eval-architecture-0a102f`) is on that branch.
+  - Gateway (`crates/api/src/validate.rs`, `chat.rs`): `reasoning_effort`, `enable_thinking` and
+    `chat_template_kwargs` are checked and forwarded to every backend instead of being dropped
+    (`parse_thinking`, `upstream_body_for`). Every other unknown field is still dropped.
+    `llmario run --reasoning-effort <level>` sends the field. Documented in `docs/API.md`.
+  - Planner: `llmario model add` / `model refresh` read the tensor index of every shard of a split
+    GGUF (`inspect.rs` `shard_tensor_sizes`), so bytes per token and expert sizes are known for split
+    files; a new shape field `on_demand_bytes` holds a `per_layer_token_embd` table over 4 GiB, which
+    llama.cpp reads from the file when needed; `memory::estimate` leaves it out of the weights for
+    llama.cpp only (`resident_weight_bytes`). The hardware report has a new field `memory_pressure`
+    (macOS); with it "normal", only the milder "may compress or swap" warning is given, and the
+    strong warning now states a risk.
+  - Proved by: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+    `cargo test --workspace` (all passed in the working tree), a live run with Qwen4-35B-A3B in the
+    temporary home (results in the benchmark SUMMARY, section "After the fixes"), and
+    `scripts/ci-local.sh` on the commit (result in OPS_LOG).
+  - A model registered before this change keeps its old shape until `llmario model refresh` is run
+    (nothing is migrated by itself; the old plan is what it was before).
+  - Open, each the owner's decision: `reasoning_effort: "medium"` is refused with HTTP 400 by
+    llama.cpp for Qwen4 (its template has low, high, xhigh); the speed formula does not model MTP
+    drafting; `model fit` names a largest context it then refuses (overhead grows with context); the
+    "available" memory figure on macOS is pessimistic. Details in the SUMMARY.
+  - Next, only at the owner's word: push this branch (one push; CI result in OPS_LOG); then the items
+    not done here (catalog entry with a minimum build, tool calling / JSON mode on llama.cpp,
+    benchmark suites on build 13132 before raising `TESTED_BUILD`, per-model sampling defaults).
+  - To repeat the live check: attach the build image, build as below, `LLMARIO_HOME=<temporary home>
+    llmario model refresh qwen4-35b-a3b-q4`, `llmario model fit qwen4-35b-a3b-q4`, `llmario serve
+    --port <free port>`, then `benchmarks/results/2026-12-10-apple-m4-max-64gb-qwen4-llamacpp-direct/thinking_control.py
+    <base url> qwen4-35b-a3b-q4`. The temporary home's `registry.toml` was refreshed in this run; the
+    record as it was before is beside it as `registry.before-refresh.toml`.
 - `main` is ahead of fa504c5 by the commits of branch `claude/llmario-eval-architecture-0a102f`
   (worktree `.claude/worktrees/llmario-eval-architecture-0a102f`), pushed and fast-forwarded on
   2026-12-09 at the owner's word after `scripts/ci-local.sh` passed on the head:

@@ -367,6 +367,7 @@ mod tests {
             cpu_features: vec![],
             total_memory_bytes: gib * GIB,
             available_memory_bytes: gib * GIB / 2,
+            memory_pressure: None,
             apple_silicon: true,
             unified_memory: true,
             gpus: vec![GpuInfo {
@@ -454,6 +455,7 @@ mod tests {
                 bytes_per_token: 0,
                 expert_bytes: 0,
                 active_expert_bytes: 0,
+                on_demand_bytes: 0,
             }),
             chat_template: true,
             files: vec![FileRecord {

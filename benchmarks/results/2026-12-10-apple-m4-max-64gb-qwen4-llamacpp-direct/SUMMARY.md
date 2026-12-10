@@ -137,5 +137,64 @@ so flag set c above was not what LLMario uses for this model. MTP drafting came 
 | Wrong label | The file is UD-Q4_K_XL; LLMario shows `Q4_K_M`. Family is empty (no catalog entry). |
 | No images | LLMario passes no `--mmproj`; not tried. |
 
+### After the fixes on branch `qwen4-thinking-planner` (06:36–06:42 PST)
+
+CLI 0.2.3 built from that branch (working tree, before the commit), the same temporary home,
+llama.cpp build 13132, default context 8,192, MTP drafting at 1 token. The machine was not quiet:
+Docker's VM was running, swap stood at 8.8 GB of 10 GB before the load, and another container was
+started by something else during the runs. One run of each; raw rows in
+`llmario-thinking-control.jsonl`, written by `thinking_control.py <base url> <model id>`.
+
+Thinking control, one fixed question, seed 1, temperature 0 (through `llmario serve`):
+
+| Sent | Result |
+|---|---|
+| nothing | 110 tokens, 161 characters of reasoning, 95 tok/s |
+| `chat_template_kwargs: {"enable_thinking": false}` | 13 tokens, no reasoning, 100 tok/s |
+| `enable_thinking: false` | 13 tokens, no reasoning, 101 tok/s |
+| `reasoning_effort: "none"` or `"off"` | 13 tokens, no reasoning, 100 and 101 tok/s |
+| `reasoning_effort: "low"` | 89 tokens, 102 characters of reasoning, 97 tok/s |
+| `reasoning_effort: "high"` | 110 tokens, the same reply as with nothing sent, 99 tok/s |
+| `reasoning_effort: "medium"` | HTTP 400 `invalid_request`: llama.cpp says the template supports low, high, xhigh |
+| `reasoning_effort: "none"` with `chat_template_kwargs: {"enable_thinking": true}` | 110 tokens with reasoning (the template variable wins) |
+| `enable_thinking: "no"`; `chat_template_kwargs: {"messages": …}` | HTTP 400 `invalid_request` from the gateway, engine not called |
+
+`llmario run --reasoning-effort none`: 13 tokens, 95.9 tok/s. Without the option: 110 tokens,
+53.4 tok/s (started seconds after the previous engine exited). `--reasoning-effort medium`: the
+engine's refusal above is shown.
+
+Planner, `llmario model fit` after `llmario model refresh` (which now reads both shards' headers
+and recorded 3.16 GB read per token, 21.94 GB of expert weights of which 0.69 GB per token, and
+11.52 GB read on demand):
+
+| | Before | After | Measured |
+|---|---|---|---|
+| Weights | 33.75 GiB | 23.02 GiB | 23.01 GiB of tensors in shard 1 |
+| Total at 8,192 tokens | 38.72 GiB | 27.10 GiB | `llmario run` reports 23.72 GiB for the engine after load |
+| Total at 131,072 tokens | 41.30 GiB | 29.68 GiB | about 31 GiB resident at 103,473 tokens (06:07 run) |
+| 1,048,576 tokens | refused (60.55 GiB) | refused (48.93 GiB of 48.00) | not run |
+| Speed | ~13 tok/s | ~89 tok/s | 70–75 without drafting (direct runs); 81–102 with MTP through LLMario |
+| Warning with 12 GiB "available" | "would be read from storage again for every token" | "the OS may compress or swap other apps while loading" | replies at 95–101 tok/s; swap grew 8.8 → 10.2 GB |
+
+Still open after the fixes:
+
+- The speed formula does not know about MTP drafting. Its ~89 tok/s is 19–27% above the plain
+  70–75 tok/s and inside the range measured with drafting; that it matches the drafting runs is not
+  a result of modelling them.
+- `model fit` at 131,072 tokens says the largest context that fits is 1,091,584 tokens, and then
+  refuses 1,048,576 by 0.93 GiB. The planned overhead grows with the context (4.09 → 5.84 GiB) and
+  the "largest context" figure does not seem to count that; cause not confirmed in the code.
+- The "available" figure on macOS is pessimistic (free + inactive + purgeable − compressor pages,
+  from the `sysinfo` library): it read 0 MiB seconds after an engine exited, while the kernel's own
+  free level was about 62% minutes later. In that state, with the system's pressure level not
+  "normal", the strong warning was given and the reply came at 53 tok/s: slower, not the collapse
+  the old wording promised. The warning now states a risk and names the pressure level.
+- After the model loaded, the system's pressure level went from "normal" to "warning" and back
+  between runs. A 64 GB Mac with Docker's VM running is short of memory for this model, although
+  replies stayed fast.
+- A client that sends `reasoning_effort: "medium"` (the OpenAI default level) gets HTTP 400 with
+  this model, where the field used to be dropped. Whether to pass that through as an error or map
+  it to a level the model has is the owner's decision.
+
 Not checked through LLMario: the desktop app, `llmario bench`, several requests at once, the
 `balanced`/`throughput` profiles, long idle then reuse, answer quality.

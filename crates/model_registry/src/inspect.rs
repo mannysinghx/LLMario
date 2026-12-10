@@ -164,17 +164,18 @@ fn inspect_gguf(path: &Path, hash: bool) -> anyhow::Result<Inspected> {
             bytes_per_token: 0,
             expert_bytes: 0,
             active_expert_bytes: 0,
+            on_demand_bytes: 0,
         })
     })()
     .map(|mut s| {
         (s.kv_groups, s.state_bytes_per_seq) =
             crate::layout::from_gguf(&md, s.n_layers, s.n_kv_heads, s.head_dim);
         s.mtp_layers = md.arch_u64("nextn_predict_layers").unwrap_or(0) as u32;
-        // Split GGUFs keep each shard's tensors in that shard's own header; only whole files.
-        if files.len() == 1 {
-            s.bytes_per_token = md.bytes_per_token(files[0].size).unwrap_or(0);
-            (s.expert_bytes, s.active_expert_bytes) =
-                md.expert_bytes(files[0].size).unwrap_or((0, 0));
+        if let Some(sizes) = shard_tensor_sizes(&md, &shard_paths, &files) {
+            let (used, count) = md.expert_counts();
+            s.bytes_per_token = gguf::bytes_per_token(&sizes, used, count);
+            (s.expert_bytes, s.active_expert_bytes) = gguf::expert_bytes(&sizes, used, count);
+            s.on_demand_bytes = gguf::on_demand_bytes(&sizes);
         }
         s
     });
@@ -199,6 +200,37 @@ fn inspect_gguf(path: &Path, hash: bool) -> anyhow::Result<Inspected> {
         size_bytes,
         notes,
     })
+}
+
+/// Name and size of every tensor of a GGUF model. A split GGUF lists each shard's tensors in
+/// that shard's own header (the first shard alone carries the model's metadata), so the
+/// headers of the later shards are read too; a shard without tensors (metadata only) adds
+/// nothing. `None` if a shard's tensor index cannot be read; the planner then falls back to the
+/// files' size.
+fn shard_tensor_sizes(
+    first: &gguf::GgufMetadata,
+    paths: &[PathBuf],
+    files: &[FileRecord],
+) -> Option<Vec<(String, u64)>> {
+    let mut out = Vec::new();
+    for (i, (path, file)) in paths.iter().zip(files).enumerate() {
+        let later;
+        let md = if i == 0 {
+            first
+        } else {
+            later = gguf::read_metadata(path).ok()?;
+            &later
+        };
+        if md.tensors.is_empty() {
+            continue;
+        }
+        out.extend(
+            md.tensor_sizes(file.size)?
+                .into_iter()
+                .map(|(name, size)| (name.to_string(), size)),
+        );
+    }
+    Some(out)
 }
 
 /// Largest safetensors header read (the JSON index at the start of each file).
@@ -342,6 +374,7 @@ fn inspect_mlx(dir: &Path, hash: bool) -> anyhow::Result<Inspected> {
             bytes_per_token: 0,
             expert_bytes: 0,
             active_expert_bytes: 0,
+            on_demand_bytes: 0,
         })
     })()
     .map(|mut s| {
@@ -523,6 +556,70 @@ mod tests {
             (28, 24, 8, 128)
         );
         assert!(i.chat_template);
+    }
+
+    /// A split GGUF lists each shard's tensors in that shard's own header: the per-token and
+    /// expert sizes are summed over all shards (they used to be left unknown, so the planner
+    /// took the whole file as read for every token).
+    #[test]
+    fn split_gguf_sums_tensors_of_every_shard() {
+        use crate::gguf::tests::gguf_with_tensors;
+        let keys = [
+            ("moe.block_count", 2),
+            ("moe.attention.head_count", 4),
+            ("moe.embedding_length", 64),
+            ("moe.expert_count", 8),
+            ("moe.expert_used_count", 2),
+        ];
+        let d = tempfile::tempdir().unwrap();
+        let first = d.path().join("m-00001-of-00003.gguf");
+        std::fs::write(
+            &first,
+            gguf_with_tensors(
+                Some("moe"),
+                &keys,
+                &[
+                    ("token_embd.weight", 1000),
+                    ("blk.0.ffn_up_exps.weight", 3200),
+                ],
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            d.path().join("m-00002-of-00003.gguf"),
+            gguf_with_tensors(
+                None,
+                &[],
+                &[
+                    ("blk.1.ffn_up_exps.weight", 1600),
+                    ("blk.1.attn_q.weight", 400),
+                    ("output.weight", 1000),
+                ],
+            ),
+        )
+        .unwrap();
+        // A shard that holds metadata only adds nothing.
+        std::fs::write(
+            d.path().join("m-00003-of-00003.gguf"),
+            gguf_with_tensors(None, &[], &[]),
+        )
+        .unwrap();
+        let i = inspect(&first, false).unwrap();
+        assert_eq!(i.files.len(), 3);
+        let s = i.shape.unwrap();
+        assert_eq!((s.expert_bytes, s.active_expert_bytes), (4800, 1200));
+        // 400 (attention) + 4800 × 2/8 (experts) + 1000 (output head; the embedding is skipped
+        // because another shard holds a separate output head).
+        assert_eq!(s.bytes_per_token, 400 + 1200 + 1000);
+        assert_eq!(s.on_demand_bytes, 0);
+
+        // A later shard whose header cannot be read leaves the sizes unknown, as before.
+        std::fs::write(d.path().join("m-00002-of-00003.gguf"), b"GGUF").unwrap();
+        let s = inspect(&first, false).unwrap().shape.unwrap();
+        assert_eq!(
+            (s.bytes_per_token, s.expert_bytes, s.active_expert_bytes),
+            (0, 0, 0)
+        );
     }
 
     #[test]

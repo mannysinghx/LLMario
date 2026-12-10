@@ -74,7 +74,7 @@ async fn handle(st: &AppState, v: Value, started: Instant) -> Result<Response, R
     validate::require_native(&req, engine.backend)?;
     validate::check_limits(&mut req, &engine.profile)?;
 
-    let mut body = req.upstream_body(&engine.upstream_model);
+    let mut body = req.upstream_body_for(&engine.upstream_model, engine.backend);
     if engine.backend == llmario_core::BackendKind::Mlx {
         mlx_keep_batchable(&mut body);
     }

@@ -13,6 +13,7 @@ pub struct RunOpts {
     pub max_tokens: Option<u32>,
     pub temperature: Option<f64>,
     pub hide_reasoning: bool,
+    pub reasoning_effort: Option<String>,
     pub rt: RuntimeArgs,
 }
 
@@ -101,6 +102,9 @@ async fn turn(
     }
     if let Some(t) = o.temperature {
         body["temperature"] = json!(t);
+    }
+    if let Some(e) = &o.reasoning_effort {
+        body["reasoning_effort"] = json!(e);
     }
     let start = Instant::now();
     let resp = http.post(url).json(&body).send().await?;

@@ -46,6 +46,11 @@ pub struct HardwareReport {
     pub cpu_features: Vec<String>,
     pub total_memory_bytes: u64,
     pub available_memory_bytes: u64,
+    /// The operating system's own memory-pressure level when the report was made: "normal",
+    /// "warning" or "critical". macOS only (`kern.memorystatus_vm_pressure_level`); `None`
+    /// elsewhere or when it cannot be read.
+    #[serde(default)]
+    pub memory_pressure: Option<String>,
     pub apple_silicon: bool,
     /// CPU and GPU share one memory pool (Apple Silicon).
     pub unified_memory: bool,
@@ -114,6 +119,11 @@ impl HardwareReport {
 
         let total_memory_bytes = sys.total_memory();
         let available_memory_bytes = sys.available_memory();
+        let memory_pressure = if os == "macos" {
+            sysctl_u64("kern.memorystatus_vm_pressure_level").and_then(macos_pressure_name)
+        } else {
+            None
+        };
 
         let mut gpus = Vec::new();
         if apple_silicon {
@@ -141,6 +151,7 @@ impl HardwareReport {
             cpu_features: cpu_features(),
             total_memory_bytes,
             available_memory_bytes,
+            memory_pressure,
             apple_silicon,
             unified_memory: apple_silicon,
             gpus,
@@ -315,6 +326,16 @@ fn detect_rocm(notes: &mut Vec<String>) -> Option<GpuInfo> {
     })
 }
 
+/// Name of a `kern.memorystatus_vm_pressure_level` value (xnu `kVMPressure*`).
+fn macos_pressure_name(level: u64) -> Option<String> {
+    match level {
+        1 => Some("normal".into()),
+        2 => Some("warning".into()),
+        4 => Some("critical".into()),
+        _ => None,
+    }
+}
+
 fn sysctl_u64(name: &str) -> Option<u64> {
     let out = command("sysctl").args(["-n", name]).output().ok()?;
     if !out.status.success() {
@@ -385,6 +406,15 @@ fn cpu_features() -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_pressure_levels() {
+        assert_eq!(macos_pressure_name(1).as_deref(), Some("normal"));
+        assert_eq!(macos_pressure_name(2).as_deref(), Some("warning"));
+        assert_eq!(macos_pressure_name(4).as_deref(), Some("critical"));
+        assert_eq!(macos_pressure_name(0), None);
+        assert_eq!(macos_pressure_name(3), None);
+    }
 
     #[test]
     fn apple_bandwidth_table() {
