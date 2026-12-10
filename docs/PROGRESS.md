@@ -8,9 +8,11 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
 ## Where it stopped (2026-12-09)
 
 - Branch `claude/llmario-eval-architecture-0a102f` (worktree
-  `.claude/worktrees/llmario-eval-architecture-0a102f`): one documentation-only commit on top of
-  fa504c5 that adds [engine/ROADMAP.md](engine/ROADMAP.md) and these lines. Not pushed, not merged
-  into `main`. No code changed and no benchmark was run.
+  `.claude/worktrees/llmario-eval-architecture-0a102f`): documentation-only commits on top of
+  fa504c5 that add [engine/ROADMAP.md](engine/ROADMAP.md) and these lines. **Not pushed, not
+  merged into `main`**, although the owner asked for both: `scripts/ci-local.sh` failed on the
+  head (five jobs pass; `licenses` fails on three new advisories against serde_json 1.0.151, see
+  the open findings). No code changed and no benchmark was run.
 - Everything else is as it was on 2026-11-23, below.
 
 ### Before that (2026-11-23, 21:27 PST)
@@ -57,6 +59,7 @@ Nothing half-done in the tree.
 | Item | Where | Severity | Who decides |
 |---|---|---|---|
 | The gateway sizes requests by characters / 4: for a code-heavy chat it estimated 2,581 prompt tokens where the engine counted 4,213, so it capped the reply at 1,515 tokens (4,096 − 2,581) and MLX ran past the planned 4K window. Replies can stop early, and memory use can exceed the plan | `crates/api/src/validate.rs:307` `check_limits` (estimate at line 300) | Medium | owner (fix: count with the model's tokenizer, or leave headroom) |
+| `cargo deny check advisories` fails since early December 2026: RUSTSEC-2026-0649, -0650 and -0659 against serde_json 1.0.151 (RawValue from a Map skips validation; parsing a deeply nested `Value` can overflow the stack; non-UTF-8 error message). Not caused by any change here (`Cargo.lock` is as at fa504c5, which passed on 2026-11-23). Fix: `cargo update -p serde_json` to 1.0.157 or later, then the full local CI. Until then no push passes the local CI rule | `Cargo.lock:409`; log `.git/ci-local/5d040ca….licenses.log` | Medium (the gateway and the engine parse request JSON) | owner: approve the update |
 | RUSTSEC-2026-0543: chrono 0.4.45 reported unmaintained (a notice, not a vulnerability; no upgrade available). Excepted in `deny.toml` on 2026-11-17 at the owner's word. Still to decide: whether to move the six workspace crates that use chrono to jiff or time. That alone does not let the exception go, because rmcp 3.10.0 and schemars 1.2.2 depend on chrono too | `deny.toml` `[advisories]`; `Cargo.lock:55` | Low | owner |
 | Web tools: the Rule-of-Two gate is not wired into the agent loop, so injected web text can make a model fetch a URL carrying conversation data | `crates/engine/server/src/agent.rs` `run_inner`; gate in `crates/engine/tools/src/policy.rs` | High, only with `web_access = true` (off by default) | owner: fix before promoting web access |
 | No per-launch secret between gateway and engine; port chosen before the engine binds it | `crates/supervisor/src/engine.rs` `free_port` | Low (another local user) | owner |
@@ -82,7 +85,10 @@ Nothing half-done in the tree.
    7–9 % on prompts.
 5. Wire the Rule-of-Two gate into the agent loop (first row above).
 6. Measure on a real 8 or 16 GB machine and on Linux x86-64 (nothing here was).
-7. The engine roadmap ([engine/ROADMAP.md](engine/ROADMAP.md) §3) is proposed, not started: its
+7. Update serde_json (open findings), run `scripts/ci-local.sh`, then push this branch and
+   fast-forward `main` (the owner said "Yes, push and merge" on 2026-12-09; ask again if the
+   pushed content changes beyond the lock file and this document).
+8. The engine roadmap ([engine/ROADMAP.md](engine/ROADMAP.md) §3) is proposed, not started: its
    Phase 1 begins with step 6 above and includes steps 3–4. Start a phase only when the owner asks.
 
 ## How to resume
