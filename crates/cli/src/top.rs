@@ -25,10 +25,10 @@ pub struct TopArgs {
     /// Base URL of a running LLMario server (default: the configured `[server]` address).
     #[arg(long)]
     pub url: Option<String>,
-    /// API key, when the server requires one (prefer the LLMARIO_TOP_API_KEY env var). Without
-    /// --url, the configured server's own key (`[server] api_key` or LLMARIO_API_KEY) is used; it
-    /// is never sent to a host named with --url.
-    #[arg(long, env = "LLMARIO_TOP_API_KEY", hide_env_values = true)]
+    /// API key, when the server requires one (prefer the LLMARIO_BETA_TOP_API_KEY env var).
+    /// Without --url, the configured server's own key (`[server] api_key` or
+    /// LLMARIO_BETA_API_KEY) is used; it is never sent to a host named with --url.
+    #[arg(long, env = "LLMARIO_BETA_TOP_API_KEY", hide_env_values = true)]
     pub api_key: Option<String>,
     /// Refresh interval in milliseconds (at least 250).
     #[arg(long, default_value_t = 1000)]
@@ -169,7 +169,9 @@ impl Fetcher {
             );
         }
         if status == reqwest::StatusCode::UNAUTHORIZED {
-            anyhow::bail!("the server needs an API key: set LLMARIO_TOP_API_KEY or pass --api-key");
+            anyhow::bail!(
+                "the server needs an API key: set LLMARIO_BETA_TOP_API_KEY or pass --api-key"
+            );
         }
         if !status.is_success() {
             anyhow::bail!("{} answered HTTP {status}", self.endpoint);
