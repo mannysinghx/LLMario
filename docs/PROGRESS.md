@@ -38,7 +38,13 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
   which redeploys the site). The Beta has the same bug and no fixed build is prepared for it.
 - A plan to run Qwen4-35B-A3B through LLMario on this Mac was given to the owner in chat on 2026-12-09
   (llama.cpp route first: a newer llama.cpp beside build 11146, a catalog entry, the n-gram table read
-  from disk, planner and gateway changes). Proposed only; nothing was installed, downloaded or changed.
+  from disk, planner and gateway changes). First step done 2026-12-09 22:25 PST at the owner's word:
+  llama.cpp build 13132 built at `/Volumes/ARGUS5/AIPROJECTS/llama.cpp-b13132` and set as
+  `backends.llamacpp.server_path` in `~/.llmario/config.toml` (see OPS_LOG for undo). Not started, each
+  needs the owner's word: download the model (unsloth/Qwen4-35B-A3B-GGUF, UD-Q4_K_XL, 24.7 + 11.5 GB),
+  measure it with `llama-server` directly, then the LLMario changes (catalog entry, on-disk table in
+  the planner, no `--load-mode none` for such models, thinking-effort passthrough, minimum build per
+  model) and the benchmark suites on the new build before raising `TESTED_BUILD`.
 
 ### Before that (2026-11-23, 21:27 PST)
 
