@@ -7,7 +7,34 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
 
 ## Where it stopped (2026-12-10)
 
-- **Latest (2026-12-10, 09:20 PST): release v0.2.4 is published** (owner: "Yes, publish"): tag `v0.2.4`
+- **Latest (2026-12-10, 11:15 PST): desktop chat no longer fails once it outgrows the context**
+  (owner: "Yes, implement"). Branch `desktop-chat-context-fit`, **local only, not pushed**, on top of
+  0377add: commit 522f3af. Reported from the 0.2.4 app: with the Throughput profile (4,096 tokens per
+  request) a chat of about 5,300 estimated tokens refused every later message with "prompt is roughly
+  5325 tokens but each request may use 4096 tokens … restart with a larger --context". Cause: the
+  window sent the whole chat each time (`historyFor` in `apps/desktop/ui/app.js`) and the gateway
+  refuses a prompt at or over the per-request context (`check_limits`, `crates/api/src/validate.rs`);
+  both date from September, so 0.2.4 did not introduce it. Change (UI only, no Rust):
+  `apps/desktop/ui/context-fit.js` leaves the oldest messages out of what is sent and keeps room for
+  the reply; the reply shows "N earlier messages left out to fit"; the overflow error is worded for
+  the app; the Throughput card and the Context length hint say what happens.
+  - Proved by: `node --test apps/desktop/ui/context-fit.test.mjs apps/desktop/ui/markdown.test.mjs
+    apps/desktop/ui/memory-state.test.mjs apps/desktop/ui/monitor-view.test.mjs` (29 pass, 13 of
+    them new); the owner's saved chat read read-only from the app's store and run through
+    `fitRequest`: 5,328 estimated tokens become 1,985 at a 4,096 context (18 messages left out) and
+    are sent whole at 8,192; in a browser with the preview harness (`apps/desktop/preview`, Throughput):
+    a short message in a 21 KB chat got a reply with the note, an over-long message got the new error,
+    and the next message still carried the earlier turns.
+  - Not checked: the built desktop app itself (no build was made), and a real gateway and engine.
+    The estimate is bytes / 4; text that tokenizes denser (code, CJK) can still be refused by the
+    engine, and then shows the new error.
+  - Open, owner decides: (1) questions whose reply failed stay in what is sent, so the model can see
+    several unanswered questions in a row (`requestFor`, `apps/desktop/ui/app.js`); (2) the Context
+    length menu stops at 32,768 while some models support far more (`apps/desktop/ui/index.html`);
+    (3) no version bump or release was made for this.
+  - Next: owner's word to push the branch and to release (0.2.5). Before any push, run
+    `scripts/ci-local.sh <commit>` on the exact commit.
+- **Earlier (2026-12-10, 09:20 PST): release v0.2.4 is published** (owner: "Yes, publish"): tag `v0.2.4`
   at edd8fb8, marked Latest, with the macOS dmg, the Windows installer, the Windows command-line zip
   and their checksums; the download links answer and the files match their checksums. `main` was
   fast-forwarded to d8dc406 at 09:24 PST after `scripts/ci-local.sh` passed on it, and llmario.com
