@@ -140,6 +140,7 @@ impl EngineAdapter for MlxAdapter {
             tested_version: self.tested_version().into(),
             detail: String::new(),
             architectures: None,
+            build: None,
         };
         if !hw.apple_silicon {
             st.detail = "MLX requires Apple Silicon macOS".into();
@@ -285,6 +286,7 @@ mod tests {
             tested_version: String::new(),
             detail: String::new(),
             architectures: None,
+            build: None,
         };
         let run = |cfg: &Config| {
             let plan =
@@ -334,6 +336,7 @@ mod tests {
             tested_version: String::new(),
             detail: String::new(),
             architectures: None,
+            build: None,
         };
         let mut cfg = Config::default();
         cfg.backends.mlx.draft_tokens = Some(3);

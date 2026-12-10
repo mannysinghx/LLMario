@@ -149,6 +149,17 @@ pub fn select_measured(
         let backend = backend_of(m, statuses, cfg);
         match statuses.get(&backend) {
             Some(s) if s.available => {
+                // A model pulled from the catalog keeps its catalog id.
+                let min_build = llmario_registry::Catalog::shared()
+                    .get(&m.id)
+                    .and_then(|c| c.min_llamacpp_build);
+                if let (Some(have), Some(min)) = (s.too_old_for(min_build), min_build) {
+                    rejected.push(format!(
+                        "{} needs llama.cpp build {min} or newer, and yours is build {have}; update the engine",
+                        m.id
+                    ));
+                    continue;
+                }
                 if let Some(arch) = m.architecture.as_deref() {
                     if s.supports_architecture(arch) == Some(false) {
                         rejected.push(format!(
@@ -213,6 +224,7 @@ mod tests {
                     "not installed".into()
                 },
                 architectures: None,
+                build: None,
             },
         )
     }
@@ -278,6 +290,59 @@ mod tests {
                 .id,
             "q-gguf"
         );
+    }
+
+    /// Qwen4's catalog entry names the llama.cpp build it needs: an older build knows the
+    /// architecture name but cannot load the model, so it is refused with the reason. An unknown
+    /// build number is not treated as too old.
+    #[test]
+    fn catalog_minimum_build_is_enforced() {
+        let h = hw(64, None);
+        let mut m = model(23.0);
+        m.id = "qwen4-35b-a3b-gguf-q4kxl".into();
+        m.architecture = Some("qwen4exp".into());
+        let r = Registry::in_memory(vec![m]);
+        let with_build = |build: Option<u32>| -> HashMap<BackendKind, BackendStatus> {
+            let (k, mut s) = status(BackendKind::LlamaCpp, true);
+            s.build = build;
+            s.architectures = Some(std::sync::Arc::new(
+                ["qwen4exp".to_string()].into_iter().collect(),
+            ));
+            [(k, s)].into()
+        };
+        let pick = |st: &HashMap<BackendKind, BackendStatus>| {
+            select(
+                "qwen4-35b-a3b-gguf-q4kxl",
+                &r,
+                st,
+                &h,
+                &Config::default(),
+                ProfileKind::Latency,
+            )
+        };
+        let err = pick(&with_build(Some(11146))).unwrap_err();
+        assert_eq!(err.code(), "backend_unavailable");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("needs llama.cpp build 12977 or newer") && msg.contains("build 11146"),
+            "{msg}"
+        );
+        assert!(pick(&with_build(Some(12976))).is_err());
+        assert!(pick(&with_build(Some(12977))).is_ok());
+        assert!(pick(&with_build(Some(13132))).is_ok());
+        assert!(pick(&with_build(None)).is_ok());
+
+        // The same rule as one answer, for the library view.
+        let st = with_build(Some(11146));
+        let s = &st[&BackendKind::LlamaCpp];
+        assert_eq!(s.supports(Some("qwen4exp"), Some(12977)), Some(false));
+        assert_eq!(s.supports(Some("qwen4exp"), None), Some(true));
+        assert_eq!(s.supports(Some("other"), None), Some(false));
+        assert_eq!(s.supports(None, None), None);
+        // Another engine's build number is not compared with llama.cpp's.
+        let (_, mut mlx) = status(BackendKind::Mlx, true);
+        mlx.build = Some(1);
+        assert_eq!(mlx.supports(None, Some(12977)), None);
     }
 
     #[test]

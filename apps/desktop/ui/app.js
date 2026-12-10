@@ -511,7 +511,9 @@ function variantRow(c, { compact = false } = {}) {
   if (!c.backendAvailable) line.append(el("span", "badge bad", `${BACKEND[c.backend]} not installed`));
   else if (c.supported === false) {
     const b = el("span", "badge bad", "needs a newer engine");
-    b.title = `Architecture "${c.architecture}" is not supported by your ${BACKEND[c.backend]} (${c.engineVersion || "unknown version"}).`;
+    b.title = c.minEngineBuild && c.backend === "llamacpp"
+      ? `Needs llama.cpp build ${c.minEngineBuild} or newer; yours is ${c.engineVersion || "an unknown version"}.`
+      : `Architecture "${c.architecture}" is not supported by your ${BACKEND[c.backend]} (${c.engineVersion || "unknown version"}).`;
     line.append(b);
   }
   if (c.gated) line.append(el("span", "badge", "requires accepting terms on Hugging Face"));

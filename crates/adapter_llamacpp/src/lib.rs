@@ -101,6 +101,7 @@ impl EngineAdapter for LlamaCppAdapter {
             tested_version: self.tested_version().into(),
             detail: String::new(),
             architectures: None,
+            build: None,
         };
         let Some(path) = Self::find(cfg) else {
             st.detail = format!(
@@ -127,6 +128,7 @@ impl EngineAdapter for LlamaCppAdapter {
                             None => "found (build number unknown)".into(),
                         };
                         st.version = Some(v);
+                        st.build = build;
                         st.architectures = architecture_names(&path).map(std::sync::Arc::new);
                     }
                     None => st.detail = "llama-server --version produced no version line".into(),
@@ -532,6 +534,7 @@ mod tests {
             tested_version: String::new(),
             detail: String::new(),
             architectures: None,
+            build: None,
         };
         let launch = |hw: &HardwareReport, cfg: &Config| {
             let plan =
@@ -596,6 +599,7 @@ mod tests {
             tested_version: String::new(),
             detail: String::new(),
             architectures: None,
+            build: None,
         };
         let launch = |m: &llmario_registry::ModelEntry,
                       d: Option<&llmario_registry::ModelEntry>,
@@ -692,6 +696,7 @@ mod tests {
             tested_version: String::new(),
             detail: String::new(),
             architectures: None,
+            build: None,
         };
         let mut plan =
             llmario_supervisor::memory::estimate(&m, &p, BackendKind::LlamaCpp, &hw, &cfg, 0, 0);

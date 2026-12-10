@@ -11,6 +11,8 @@ exists on the Hugging Face Hub, records:
 Variants that cannot be verified are dropped and reported. Standard library only.
 
 Usage: python3 scripts/catalog/build.py [--only FAMILY_ID ...]
+       python3 scripts/catalog/build.py --add-family FAMILY_ID ...   add families that are in
+           sources.toml but not yet in the catalog; no other entry changes
 """
 import json
 import re
@@ -365,6 +367,19 @@ def self_test():
     st = [("model.embed_tokens.weight", 1000), ("lm_head.weight", 1000), ("model.layers.0.self_attn.q_proj.weight", 400),
           ("model.layers.0.mlp.switch_mlp.up_proj.weight", 3200), ("vision_tower.patch.weight", 400)]
     assert mlx_speed(st, {"num_experts_per_tok": 2, "num_experts": 8}) == (2200, 3200, 800)
+    # Two shards: the second holds a table over 4 GiB, read on demand (same cases as gguf.rs).
+    g = 1024 ** 3
+    shards = tensor_sizes(t, 64, 64 + 5600) + tensor_sizes([("per_layer_token_embd.weight", 0)], 32, 32 + 11 * g)
+    assert speed_from_sizes(moe, shards) == (400 + 800 + 1000, 3200, 800, 11 * g)
+    small = tensor_sizes(t, 64, 64 + 5600) + [("per_layer_token_embd.weight", 4 * g)]
+    assert speed_from_sizes(moe, small) == (400 + 800 + 1000 + 4 * g, 3200, 800, 0)
+    sib = lambda n: {"rfilename": n}
+    ud = [sib("UD-Q4_K_M/m-UD-Q4_K_M-00001-of-00002.gguf"), sib("UD-Q4_K_M/m-UD-Q4_K_M-00002-of-00002.gguf"),
+          sib("UD-Q4_K_XL/m-UD-Q4_K_XL-00001-of-00002.gguf"), sib("UD-Q4_K_XL/m-UD-Q4_K_XL-00002-of-00002.gguf"),
+          sib("MTP/mtp-m-Q4_K.gguf"), sib("mmproj-F16.gguf")]
+    assert pick_gguf(ud)[0] == "Q4_K_M"
+    q, grp = pick_gguf(ud, ["Q4_K_XL"])
+    assert (q, [x["rfilename"] for x in grp]) == ("Q4_K_XL", [ud[2]["rfilename"], ud[3]["rfilename"]])
     print("layout self-test: ok")
 
 
@@ -380,7 +395,7 @@ def shape_toml(s):
         inner += f", kv_groups = [{gs}]"
     if s.get("state_bytes_per_seq"):
         inner += f", state_bytes_per_seq = {s['state_bytes_per_seq']}"
-    for k in ("bytes_per_token", "expert_bytes", "active_expert_bytes"):
+    for k in ("bytes_per_token", "expert_bytes", "active_expert_bytes", "on_demand_bytes"):
         if s.get(k):
             inner += f", {k} = {s[k]}"
     return f"shape = {{ {inner} }}"
@@ -434,17 +449,34 @@ def gguf_index(repo, sha, fname):
     raise ValueError("GGUF header larger than 96 MB")
 
 
-def gguf_speed(kv, tensors, data_offset, file_len):
-    """(bytes read per token, expert bytes, expert bytes read per token) from a GGUF index."""
-    arch = kv.get("general.architecture")
+# llama.cpp reads a per-layer token-embedding table larger than this from the file when needed
+# and never loads it (gguf.rs `ON_DEMAND_MIN_BYTES`).
+ON_DEMAND_MIN_BYTES = 4 * 1024 ** 3
+
+
+def read_on_demand(name, size):
+    return name.startswith("per_layer_token_embd.") and size > ON_DEMAND_MIN_BYTES
+
+
+def tensor_sizes(tensors, data_offset, file_len):
+    """(name, bytes) of every tensor of one GGUF file, from its index (name, offset)."""
     by_off = sorted(tensors, key=lambda x: x[1])
     data_len = file_len - data_offset
-    sizes = [(n, (by_off[i + 1][1] if i + 1 < len(by_off) else data_len) - off) for i, (n, off) in enumerate(by_off)]
+    return [(n, (by_off[i + 1][1] if i + 1 < len(by_off) else data_len) - off) for i, (n, off) in enumerate(by_off)]
+
+
+def speed_from_sizes(kv, sizes):
+    """(bytes read per token, expert bytes, expert bytes read per token, bytes read on demand)
+    from the tensor sizes of every file of a model; `kv` is the first file's metadata."""
+    arch = kv.get("general.architecture")
     used, count = kv.get(f"{arch}.expert_used_count"), kv.get(f"{arch}.expert_count")
     share = (min(used, count), count) if used and count else None
     has_output = any(n == "output.weight" for n, _ in sizes)
-    total = experts = active = 0
+    total = experts = active = on_demand = 0
     for n, s in sizes:
+        if read_on_demand(n, s):
+            on_demand += s
+            continue
         if has_output and n.startswith("token_embd."):
             continue
         read = s * share[0] // share[1] if ("_exps" in n and share) else s
@@ -452,7 +484,24 @@ def gguf_speed(kv, tensors, data_offset, file_len):
             experts += s
             active += read
         total += read
-    return total, experts, active
+    return total, experts, active, on_demand
+
+
+def gguf_speed(kv, tensors, data_offset, file_len):
+    """(bytes read per token, expert bytes, expert bytes read per token) from a GGUF index."""
+    return speed_from_sizes(kv, tensor_sizes(tensors, data_offset, file_len))[:3]
+
+
+def gguf_speed_files(repo, sha, files, size):
+    """`speed_from_sizes` over every file of a GGUF model. A split GGUF lists each shard's tensors
+    in that shard's own header; a shard without tensors adds nothing."""
+    first_kv, sizes = None, []
+    for f in files:
+        kv, tensors, data_off = gguf_index(repo, sha, f)
+        first_kv = first_kv or kv
+        if tensors:
+            sizes += tensor_sizes(tensors, data_off, size[f])
+    return speed_from_sizes(first_kv, sizes)
 
 
 def safetensors_header(repo, sha, fname):
@@ -581,7 +630,10 @@ def build_variant(fam, fmt, repos):
             continue
         sha, sibs, card = info["sha"], info.get("siblings", []), info["_card"]
         if fmt in ("gguf", "gguf_mtp", "gguf_3bit"):
-            quant, group = pick_gguf(sibs, GGUF_3BIT_PREFERENCE if fmt == "gguf_3bit" else None)
+            # `gguf_quant` in sources.toml names the one build to list (the build that was tested)
+            # instead of the usual preference order.
+            wanted = [fam["gguf_quant"]] if fmt == "gguf" and fam.get("gguf_quant") else None
+            quant, group = pick_gguf(sibs, GGUF_3BIT_PREFERENCE if fmt == "gguf_3bit" else wanted)
             if not group:
                 errors.append(f"{repo}: no {'3' if fmt == 'gguf_3bit' else '4'}-bit GGUF file")
                 continue
@@ -655,6 +707,8 @@ def variant_lines(f, v):
         ("license", v["license"] or f.get("license") or "See model card"),
         ("gated", v["gated"]), ("architecture", v["architecture"]),
         ("quantization", v["quantization"]), ("context_max", v["context_max"]),
+        # Oldest llama.cpp build that runs the family's GGUF builds (sources.toml), when one is named.
+        ("min_llamacpp_build", f.get("min_llamacpp_build") if v["format"] == "gguf" else None),
         ("description", f["summary"]), ("notes", f.get("notes")),
     ]
     for k, val in fields:
@@ -732,6 +786,88 @@ def add_variants(kinds):
     print(f"\n{added} variant(s) added; nothing else changed")
 
 
+def family_doc(f, variants):
+    """(row of the family table, section lines) of docs/MODELS.md for one family."""
+    fid = f["id"]
+    anchor = fid.replace(".", "")
+    lic = variants[0]["license"] or "See model card"
+    row = f"| [{f['name']}](#{anchor}) | {f['publisher']} | {f['released']} | {f['params']} | {', '.join(f['tasks'])} | {lic} |"
+    sec = ["", f'<a id="{anchor}"></a>', f"## {f['name']}", "", f["summary"], ""]
+    if f.get("notes"):
+        sec += [f"*{f['notes']}*", ""]
+    sec += ["| Engine | Download id | Exact Hugging Face files | Quantization | Size | Context |", "|---|---|---|---|---|---|"]
+    sec += [doc_row(v) for v in variants]
+    sec += ["", f"Download: `llmario model pull {fid}` (best variant for your machine) or pick an id above."]
+    return row, sec
+
+
+def add_families(ids):
+    """Add the families `ids` (in sources.toml, not yet in the catalog) to catalog.toml and
+    docs/MODELS.md, pinned at each repo's current commit, in the position sources.toml gives them.
+    No other entry changes."""
+    fams_list = tomllib.loads(SOURCES.read_text())["family"]
+    order = [f["id"] for f in fams_list]
+    fams = {f["id"]: f for f in fams_list}
+    for fid in ids:
+        assert fid in fams, f"{fid} is not in sources.toml"
+        text = OUT.read_text()
+        cat = tomllib.loads(text)["models"]
+        assert not any(m["family"] == fid for m in cat), f"{fid} already has catalog entries"
+        f, variants = fams[fid], []
+        for fmt in ("mlx", "gguf", "gguf_mtp", "gguf_3bit", "mlx_3bit"):
+            if not f.get(fmt):
+                continue
+            v, errs = build_variant(f, fmt, f[fmt])
+            if not v:
+                print(f"✗ {fid} [{fmt}]  " + "; ".join(errs))
+                continue
+            if v["format"] == "gguf" and v["shape"]:
+                q = urllib.parse.quote(v["repo"], safe="/")
+                sibs = get_json(f"{HUB}/api/models/{q}/revision/{v['revision']}?blobs=true").get("siblings", [])
+                size = {x["rfilename"]: size_of(x) for x in sibs}
+                facts = gguf_speed_files(v["repo"], v["revision"], v["files"], size)
+                v["shape"].update(bytes_per_token=facts[0], expert_bytes=facts[1],
+                                  active_expert_bytes=facts[2], on_demand_bytes=facts[3])
+            variants.append(v)
+            print(f"✓ {v['id']:<44} {v['repo']:<40} {v['approx_bytes']/1e9:6.2f} GB  {v['architecture']}  ctx={v['context_max']}  {v['quantization']}")
+        assert variants, f"{fid}: no variant could be verified"
+        lic = next((v["license"] for v in variants if v["license"]), None)
+        for v in variants:
+            v["license"] = v["license"] or lic
+        # The next family in sources.toml order that the catalog has: insert before it.
+        have = {m["family"] for m in cat}
+        after = next((x for x in order[order.index(fid) + 1:] if x in have), None)
+        blocks = text.split("\n[[models]]\n")
+        new = ["\n".join(variant_lines(f, v)[1:]).rstrip("\n") + "\n" for v in variants]
+        if after:
+            at = next(i for i, b in enumerate(blocks) if f'family = "{after}"' in b.splitlines())
+            blocks[at:at] = new
+        else:
+            blocks[-1] = blocks[-1].rstrip("\n") + "\n"
+            blocks += new
+        OUT.write_text("\n[[models]]\n".join(blocks))
+
+        lines = DOCS.read_text().split("\n")
+        row, sec = family_doc(f, variants)
+        if after:
+            anchor = after.replace(".", "")
+            r = next(i for i, l in enumerate(lines) if l.startswith("| [") and f"](#{anchor}) |" in l)
+            lines.insert(r, row)
+            a = lines.index(f'<a id="{anchor}"></a>')
+            lines[a - 1:a - 1] = sec  # before the blank line that precedes the next section
+        else:
+            r = max(i for i, l in enumerate(lines) if l.startswith("| [") and "](#" in l)
+            lines.insert(r + 1, row)
+            while lines and lines[-1] == "":
+                lines.pop()
+            lines += sec + [""]
+        n_fam = len(have) + 1
+        n_var = len(cat) + len(variants)
+        lines = [re.sub(r"^\d+ model families · \d+ downloads\.$", f"{n_fam} model families · {n_var} downloads.", l) for l in lines]
+        DOCS.write_text("\n".join(lines))
+        print(f"added family {fid}: {len(variants)} variant(s); {n_fam} families, {n_var} downloads")
+
+
 def emit_docs(fams, variants):
     """Human-readable library for GitHub readers (same verified data as the app)."""
     fam_order, by_fam = [], {}
@@ -787,6 +923,10 @@ def main():
         return 0
     if "--sync-docs" in sys.argv:
         sync_docs()
+        return 0
+    if "--add-family" in sys.argv:
+        self_test()
+        add_families(sys.argv[sys.argv.index("--add-family") + 1:])
         return 0
     only = set(sys.argv[sys.argv.index("--only") + 1:]) if "--only" in sys.argv else None
     fams_list = tomllib.loads(SOURCES.read_text())["family"]

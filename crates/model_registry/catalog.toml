@@ -4,6 +4,29 @@
 # License labels come from the model cards and are not legal advice.
 
 [[models]]
+id = "qwen4-35b-a3b-gguf-q4kxl"
+family = "qwen4-35b-a3b"
+name = "Qwen4 35B-A3B"
+publisher = "Alibaba Qwen"
+released = "2026-12"
+params = "35B (3B active)"
+tasks = ["chat", "reasoning", "coding", "multilingual", "long-context"]
+format = "gguf"
+repo = "unsloth/Qwen4-35B-A3B-GGUF"
+revision = "3260a77d6f04ad2a5b227b1915b6a1d148140fad"
+files = ["UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf", "UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00002-of-00002.gguf"]
+approx_bytes = 36239364384
+license = "Apache-2.0"
+gated = false
+architecture = "qwen4exp"
+quantization = "Q4_K_XL"
+context_max = 1048576
+min_llamacpp_build = 12977
+description = "Qwen's December 2026 mixture-of-experts model: 35B parameters with about 3B active per token, so it answers fast for its size. 1M-token context, and thinking that can be switched off or tuned per request."
+notes = "Needs llama.cpp build 12977 or newer (Homebrew's llama.cpp 1.1.1; tested with builds 12977 and 13132, and build 11146 cannot load it). About 11 GB of the download is a lookup table that stays on disk and is not held in memory. Tool calling and JSON mode are not available for it yet. Vision-language model; LLMario uses its text abilities."
+shape = { n_layers = 41, n_heads = 16, n_kv_heads = 2, head_dim = 256, hidden_size = 2048, context_max = 1048576, mtp_layers = 1, kv_groups = [{ layers = 10, n_kv_heads = 2, head_dim = 256 }], state_bytes_per_seq = 65863680, bytes_per_token = 3163205120, expert_bytes = 21944598528, active_expert_bytes = 685768704, on_demand_bytes = 11520258048 }
+
+[[models]]
 id = "qwen3.8-27b-mlx-4bit"
 family = "qwen3.8-27b"
 name = "Qwen3.8 27B"

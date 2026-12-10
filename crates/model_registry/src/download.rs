@@ -417,7 +417,12 @@ pub async fn pull(
         }),
         license: Some(entry.license.clone()),
         architecture: ins.architecture,
-        quantization: ins.quantization,
+        // A GGUF header only names the base type (a UD-Q4_K_XL file says Q4_K_M); the catalog
+        // has the build's own name, before any remark in brackets.
+        quantization: match (&entry.format, entry.quantization.as_deref()) {
+            (ModelFormat::Gguf, Some(q)) => Some(q.split(" (").next().unwrap_or(q).to_string()),
+            _ => ins.quantization,
+        },
         shape: ins.shape,
         chat_template: ins.chat_template,
         files: ins.files,

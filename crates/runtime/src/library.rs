@@ -23,8 +23,11 @@ pub struct CatalogView {
     pub backend: BackendKind,
     pub backend_available: bool,
     pub engine_version: Option<String>,
-    /// Architecture support in the installed engine: `Some(false)` = it cannot load this model.
+    /// Support in the installed engine: `Some(false)` = it cannot load this model (it lacks the
+    /// architecture, or is older than `min_engine_build`).
     pub supported: Option<bool>,
+    /// Oldest llama.cpp build that runs this model, when the catalog names one.
+    pub min_engine_build: Option<u32>,
     pub architecture: Option<String>,
     pub quantization: Option<String>,
     pub context_max: Option<u32>,
@@ -86,10 +89,9 @@ pub fn catalog_views(sup: &Supervisor) -> Vec<CatalogView> {
                 backend,
                 backend_available: status.is_some_and(|s| s.available),
                 engine_version: status.and_then(|s| s.version.clone()),
-                supported: c
-                    .architecture
-                    .as_deref()
-                    .and_then(|a| status.and_then(|s| s.supports_architecture(a))),
+                supported: status
+                    .and_then(|s| s.supports(c.architecture.as_deref(), c.min_llamacpp_build)),
+                min_engine_build: c.min_llamacpp_build,
                 architecture: c.architecture.clone(),
                 quantization: c.quantization.clone(),
                 context_max: c.context_max,
@@ -186,6 +188,7 @@ mod tests {
             backend_available: true,
             engine_version: None,
             supported: Some(true),
+            min_engine_build: None,
             architecture: None,
             quantization: None,
             context_max: None,

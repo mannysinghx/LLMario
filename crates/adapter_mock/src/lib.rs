@@ -50,6 +50,7 @@ impl EngineAdapter for MockAdapter {
             tested_version: "in-tree".into(),
             detail: "mock engine for tests".into(),
             architectures: None,
+            build: None,
         }
     }
     fn launch(&self, ctx: &LaunchContext<'_>) -> Result<LaunchSpec, RuntimeError> {

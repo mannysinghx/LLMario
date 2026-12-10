@@ -33,12 +33,33 @@ pub struct BackendStatus {
     /// MLX-LM: `model_type`). `None` when they could not be determined.
     #[serde(skip)]
     pub architectures: Option<std::sync::Arc<std::collections::HashSet<String>>>,
+    /// The engine's build number, when it has one (llama.cpp: its commit count, as in
+    /// `llama-server --version`).
+    pub build: Option<u32>,
 }
 
 impl BackendStatus {
     /// `Some(false)` only when we know the engine cannot load this architecture.
     pub fn supports_architecture(&self, arch: &str) -> Option<bool> {
         self.architectures.as_ref().map(|set| set.contains(arch))
+    }
+
+    /// Whether this engine can load a model of architecture `arch` that the catalog lists with
+    /// a minimum llama.cpp build (`CatalogEntry::min_llamacpp_build`). `Some(false)` only when
+    /// we know it cannot: llama.cpp older than that build, or the architecture is missing.
+    pub fn supports(&self, arch: Option<&str>, min_llamacpp_build: Option<u32>) -> Option<bool> {
+        if self.too_old_for(min_llamacpp_build).is_some() {
+            return Some(false);
+        }
+        arch.and_then(|a| self.supports_architecture(a))
+    }
+
+    /// This engine's build, when it is llama.cpp and older than `min_llamacpp_build`.
+    pub fn too_old_for(&self, min_llamacpp_build: Option<u32>) -> Option<u32> {
+        match (self.kind, min_llamacpp_build, self.build) {
+            (BackendKind::LlamaCpp, Some(min), Some(have)) if have < min => Some(have),
+            _ => None,
+        }
     }
 }
 

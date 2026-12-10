@@ -147,16 +147,26 @@ pub async fn run(cmd: ModelCmd) -> anyhow::Result<()> {
                         v.description
                     );
                 }
-                let status = if v.installed {
+                let status = if v.installed && v.supported != Some(false) {
                     "installed".to_string()
                 } else if !v.backend_available {
                     format!("{} not installed", v.backend)
                 } else if v.supported == Some(false) {
-                    format!(
-                        "needs newer {} (arch {})",
-                        v.backend,
-                        v.architecture.as_deref().unwrap_or("?")
-                    )
+                    let needs = match v.min_engine_build {
+                        Some(min) if v.backend == llmario_core::BackendKind::LlamaCpp => {
+                            format!("needs newer {} (build {min} or newer)", v.backend)
+                        }
+                        _ => format!(
+                            "needs newer {} (arch {})",
+                            v.backend,
+                            v.architecture.as_deref().unwrap_or("?")
+                        ),
+                    };
+                    if v.installed {
+                        format!("installed, {needs}")
+                    } else {
+                        needs
+                    }
                 } else if !v.fits {
                     format!("too large (needs ~{})", fmt_bytes(v.needs_bytes))
                 } else if v.tight {
@@ -186,7 +196,25 @@ pub async fn run(cmd: ModelCmd) -> anyhow::Result<()> {
         } => {
             let cat = Catalog::builtin();
             let entry = match cat.get(&name) {
-                Some(e) => e.clone(),
+                Some(e) => {
+                    // An exact id is pulled as asked; say so first if the installed llama.cpp
+                    // cannot load it.
+                    if e.min_llamacpp_build.is_some() {
+                        let (paths2, cfg) = util::load_config(&Default::default())?;
+                        let sup = util::supervisor(cfg, paths2).await?;
+                        let have = sup
+                            .statuses()
+                            .get(&planner::backend_for(e.format))
+                            .and_then(|s| s.too_old_for(e.min_llamacpp_build));
+                        if let (Some(have), Some(min)) = (have, e.min_llamacpp_build) {
+                            eprintln!(
+                                "warning: {} needs llama.cpp build {min} or newer, and yours is build {have}; it will not load until the engine is updated",
+                                e.id
+                            );
+                        }
+                    }
+                    e.clone()
+                }
                 None => {
                     let variants = cat.family(&name);
                     if variants.is_empty() {

@@ -5,10 +5,11 @@ Hub and is pinned to an exact commit. Sizes are download sizes. The desktop app 
 `llmario model catalog` also show, for **your** computer, how much memory each model needs and
 whether your installed engines can run it.
 
-37 model families · 83 downloads.
+38 model families · 84 downloads.
 
 | Model | Publisher | Released | Parameters | Good at | License |
 |---|---|---|---|---|---|
+| [Qwen4 35B-A3B](#qwen4-35b-a3b) | Alibaba Qwen | 2026-12 | 35B (3B active) | chat, reasoning, coding, multilingual, long-context | Apache-2.0 |
 | [Qwen3.8 27B](#qwen38-27b) | Alibaba Qwen | 2026-08 | 27B | chat, reasoning, coding, agents, multilingual | Apache-2.0 |
 | [Qwen3.8 Flash-Next](#qwen38-flash-next) | Alibaba Qwen | 2026-08 | MoE | chat, reasoning, coding, agents, long-context | qwen-community-1.0 |
 | [Qwen3.6 35B-A3B](#qwen36-35b-a3b) | Alibaba Qwen | 2026-04 | 35B (3B active) | chat, reasoning, coding, agents, multilingual | Apache-2.0 |
@@ -46,6 +47,19 @@ whether your installed engines can run it.
 | [Ornith 1.5 35B-A3B](#ornith-15-35b-a3b) | Ornith AI | 2026-08 | 35B (3B active) | chat, reasoning, coding, agents | MIT |
 | [Olmo 3 7B Instruct](#olmo-3-7b) | Allen Institute for AI | 2025-11 | 7B | chat, reasoning | Apache-2.0 |
 | [SmolLM3 3B](#smollm3-3b) | Hugging Face | 2025-07 | 3B | chat, reasoning, multilingual, small | Apache-2.0 |
+
+<a id="qwen4-35b-a3b"></a>
+## Qwen4 35B-A3B
+
+Qwen's December 2026 mixture-of-experts model: 35B parameters with about 3B active per token, so it answers fast for its size. 1M-token context, and thinking that can be switched off or tuned per request.
+
+*Needs llama.cpp build 12977 or newer (Homebrew's llama.cpp 1.1.1; tested with builds 12977 and 13132, and build 11146 cannot load it). About 11 GB of the download is a lookup table that stays on disk and is not held in memory. Tool calling and JSON mode are not available for it yet. Vision-language model; LLMario uses its text abilities.*
+
+| Engine | Download id | Exact Hugging Face files | Quantization | Size | Context |
+|---|---|---|---|---|---|
+| llama.cpp (MTP) | `qwen4-35b-a3b-gguf-q4kxl` | [unsloth/Qwen4-35B-A3B-GGUF](https://huggingface.co/unsloth/Qwen4-35B-A3B-GGUF/tree/3260a77d6f04ad2a5b227b1915b6a1d148140fad) · `UD-Q4_K_XL/Qwen4-35B-A3B-UD-Q4_K_XL-00001-of-00002.gguf (+1 parts)` | Q4_K_XL | 36.2 GB | 1024K |
+
+Download: `llmario model pull qwen4-35b-a3b` (best variant for your machine) or pick an id above.
 
 <a id="qwen38-27b"></a>
 ## Qwen3.8 27B

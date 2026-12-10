@@ -15,6 +15,33 @@
 #
 # Candidate repos are tried in order; the first that exists wins. Variants that cannot be verified
 # are dropped from the generated catalog and reported.
+#
+# `gguf_quant` names the one GGUF build to list, instead of the usual preference order (Q4_K_M
+# first). Used where only that build was tested with LLMario.
+# `min_llamacpp_build` is the oldest llama.cpp build known to run the family's GGUF builds (the
+# build they were tested with); LLMario shows "needs a newer engine" on older ones. Needed only
+# when the architecture name does not tell, because LLMario already checks that name.
+
+[[family]]
+id = "qwen4-35b-a3b"
+name = "Qwen4 35B-A3B"
+publisher = "Alibaba Qwen"
+released = "2026-12"
+params = "35B (3B active)"
+tasks = ["chat", "reasoning", "coding", "multilingual", "long-context"]
+summary = "Qwen's December 2026 mixture-of-experts model: 35B parameters with about 3B active per token, so it answers fast for its size. 1M-token context, and thinking that can be switched off or tuned per request."
+notes = "Needs llama.cpp build 12977 or newer (Homebrew's llama.cpp 1.1.1; tested with builds 12977 and 13132, and build 11146 cannot load it). About 11 GB of the download is a lookup table that stays on disk and is not held in memory. Tool calling and JSON mode are not available for it yet. Vision-language model; LLMario uses its text abilities."
+# Only the build measured with LLMario is listed: unsloth's UD-Q4_K_XL at commit 3260a77
+# (benchmarks/results/2026-12-10-apple-m4-max-64gb-qwen4-llamacpp-direct). The file keeps the MTP
+# layers. Not listed because not tested: other quantizations, ggml-org's and lmstudio-community's
+# GGUF builds, and mlx-community/Qwen4-35B-A3B-4bit.
+# llama.cpp gained Qwen4 in build 12969 (74e7f4465, "model: qwen4"); fixes for it followed up to
+# build 13122. Build 11146 knows the architecture name `qwen4exp` (from Qwen3.8 Flash-Next) but
+# stops at "unknown pre-tokenizer type: 'qwen4'". The minimum is the oldest build tested: 12977
+# (tag v1.1.1, what Homebrew ships on 2026-12-10) gave the same answers as build 13132.
+gguf = ["unsloth/Qwen4-35B-A3B-GGUF"]
+gguf_quant = "Q4_K_XL"
+min_llamacpp_build = 12977
 
 [[family]]
 id = "qwen3.8-27b"

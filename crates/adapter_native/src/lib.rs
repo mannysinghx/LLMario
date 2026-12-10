@@ -71,6 +71,7 @@ impl EngineAdapter for NativeAdapter {
             tested_version: llmario_core::VERSION.into(),
             detail,
             architectures: None,
+            build: None,
         };
         if cfg!(windows) {
             return unavailable(
@@ -104,6 +105,7 @@ impl EngineAdapter for NativeAdapter {
                     architectures: Some(Arc::new(
                         p.architectures.into_iter().collect::<HashSet<_>>(),
                     )),
+                    build: None,
                 },
                 Err(e) => unavailable(format!("{} probe output unreadable: {e}", path.display())),
             },
@@ -214,6 +216,7 @@ mod tests {
             tested_version: String::new(),
             detail: String::new(),
             architectures: None,
+            build: None,
         };
         let run = |cfg: &Config| {
             let plan =

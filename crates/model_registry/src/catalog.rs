@@ -45,6 +45,12 @@ pub struct CatalogEntry {
     pub quantization: Option<String>,
     #[serde(default)]
     pub context_max: Option<u32>,
+    /// Oldest llama.cpp build known to run this model correctly (the build it was tested with).
+    /// LLMario treats older builds as unable to load it. Set when the architecture name alone
+    /// does not tell: Qwen4 uses an architecture name older builds know, with a tokenizer they
+    /// do not.
+    #[serde(default)]
+    pub min_llamacpp_build: Option<u32>,
     pub description: String,
     #[serde(default)]
     pub notes: Option<String>,
@@ -90,6 +96,12 @@ pub struct Catalog {
 impl Catalog {
     pub fn builtin() -> Self {
         toml::from_str(BUILTIN).expect("built-in catalog.toml is valid")
+    }
+
+    /// The built-in catalog, parsed once.
+    pub fn shared() -> &'static Self {
+        static CATALOG: std::sync::OnceLock<Catalog> = std::sync::OnceLock::new();
+        CATALOG.get_or_init(Self::builtin)
     }
 
     pub fn get(&self, id: &str) -> Option<&CatalogEntry> {
@@ -186,6 +198,40 @@ mod tests {
                 "reference model {id} is not in the catalog"
             );
         }
+    }
+
+    /// Qwen4 35B-A3B is a two-shard GGUF whose second shard is an n-gram table llama.cpp reads
+    /// from the file when needed. The entry carries what the planner needs before download: the
+    /// table's size (left out of planned memory) and the bytes read per token (speed estimate).
+    #[test]
+    fn qwen4_entry_plans_without_the_on_demand_table() {
+        let c = Catalog::builtin();
+        let m = c.get("qwen4-35b-a3b-gguf-q4kxl").unwrap();
+        assert_eq!(m.architecture.as_deref(), Some("qwen4exp"));
+        assert_eq!(m.files.len(), 2, "both shards are pinned");
+        assert_eq!(m.context_max, Some(1_048_576));
+        let e = m.planning_entry();
+        let s = e.shape.as_ref().unwrap();
+        assert_eq!(s.mtp_layers, 1);
+        // The table is the whole second shard but for its header.
+        const GIB: u64 = 1 << 30;
+        assert!(s.on_demand_bytes > 10 * GIB && s.on_demand_bytes < 11 * GIB);
+        let loaded = e.weight_bytes() - s.on_demand_bytes;
+        assert!(loaded > 22 * GIB && loaded < 24 * GIB, "{loaded}");
+        // About 3 GiB of 23 GiB are read per token: 8 of 256 experts.
+        assert!(s.bytes_per_token > 2 * GIB && s.bytes_per_token < 4 * GIB);
+        assert_eq!(s.active_expert_bytes, s.expert_bytes / 32);
+        // Build 11146 knows the architecture name but not the tokenizer: the entry says which
+        // build is needed. No other entry sets it.
+        assert_eq!(m.min_llamacpp_build, Some(12977));
+        assert_eq!(
+            c.models
+                .iter()
+                .filter(|m| m.min_llamacpp_build.is_some())
+                .count(),
+            1
+        );
+        assert_eq!(Catalog::shared().models.len(), c.models.len());
     }
 
     #[test]
