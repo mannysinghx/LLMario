@@ -24,6 +24,22 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
   branch only and is **not pushed** (documentation only; a push needs `scripts/ci-local.sh` on the new
   head and the owner's word). The check used scratch copies outside the repo; nothing here changed.
 
+- **Release 0.2.4 is prepared locally and not pushed** (2026-12-09, at the owner's word "Yes, prepare
+  0.2.4"). Branch `release-0.2.4` (in this worktree) = `main` (0c241d8) plus: ffea6ba (the finding below),
+  70a92b7 (regression test `nested_raw_value_body_is_refused_not_fatal` in `crates/cli/tests/e2e.rs`:
+  aborts with the v0.2.3 lock file, passes with the current one), 0afaeba "Version 0.2.4" (`Cargo.toml`,
+  `tauri.conf.json`, 28 workspace entries in `Cargo.lock`), and this documentation commit.
+  `scripts/ci-local.sh` passed on 0afaeba: 505 macOS and 484 Linux tests, 4 + 4 engine end-to-end,
+  16 desktop, cargo-deny ok. Draft notes: `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/0.2.4/notes-0.2.4.md`.
+  Still to do, each only at the owner's word: push `release-0.2.4` and start `windows.yml` on it by hand;
+  build the signed, notarized dmg with `scripts/release-macos.sh` (this worktree has no `target` link:
+  mount `/Volumes/LLMarioBuild` and link it first); then publish as for 0.2.3 (GitHub release with tag at
+  0afaeba, download links in `README.md` and `website/index.html`, ops-log entry, fast-forward `main`,
+  which redeploys the site). The Beta has the same bug and no fixed build is prepared for it.
+- A plan to run Qwen4-35B-A3B through LLMario on this Mac was given to the owner in chat on 2026-12-09
+  (llama.cpp route first: a newer llama.cpp beside build 11146, a catalog entry, the n-gram table read
+  from disk, planner and gateway changes). Proposed only; nothing was installed, downloaded or changed.
+
 ### Before that (2026-11-23, 21:27 PST)
 
 - **LLMario 0.2.3 is published** (GitHub release v0.2.3, Latest: macOS dmg signed and notarized,
