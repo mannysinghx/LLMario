@@ -7,7 +7,31 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
 
 ## Where it stopped (2026-12-10)
 
-- **Latest (2026-12-10, 11:15 PST): desktop chat no longer fails once it outgrows the context**
+- **Latest (2026-12-10, 11:30 PST): release 0.2.5 is prepared locally, nothing pushed** (owner: "Yes,
+  prepare 0.2.5"). Branch `desktop-chat-context-fit`, local only: 522f3af (the fix below), f6e8cc7
+  (records), 3d9de75 (Version 0.2.5: `Cargo.toml`, `tauri.conf.json`, `Cargo.lock`, 28 version lines
+  only), 63658d3 (`website/index.html` and `README.md`: the eight download links and the banner
+  point at v0.2.5), then this record. **63658d3's page changes must not reach `main` before release
+  v0.2.5 is published** (`main` redeploys llmario.com and the links are versioned).
+  - Proved by: `scripts/ci-local.sh` PASS on f6e8cc7 and on 63658d3 (493 Linux and 514 macOS tests,
+    4 + 4 engine end-to-end, 29 desktop UI tests, cargo-deny ok; records in `.git/ci-local/`, logs
+    `/Volumes/ARGUS5/AIPROJECTS/LLMario-bench/qwen4-35b-a3b-b13132/ci-local-{f6e8cc7,63658d3}.log`).
+  - macOS download built from 63658d3 with `scripts/release-macos.sh` (exit 0): universal (x86_64
+    arm64), signed, both notarization submissions "Accepted", stapled, Gatekeeper "accepted,
+    source=Notarized Developer ID" for the app and the DMG, Info.plist 0.2.5. Files in
+    `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/0.2.5/`: `LLMario-0.2.5-macos-universal.dmg`
+    (11,298,206 bytes, SHA-256 715d8b1fae333f3020fe53799426c22261d06bc52f8b315daa182b28b1c68006) with
+    its `.sha256` (verifies), `release-macos.log`, and the draft notes `notes-0.2.5.md`. The app
+    started with a temporary `LLMARIO_HOME` and ran for five minutes until stopped; `~/.llmario`
+    was not touched.
+  - Not checked: the new wording and the trimming on screen in the built app (the access request
+    to look at its window got no answer; the interface files are compressed inside the binary, so
+    only their names could be found in it), a real engine behind the built app, Windows.
+  - Next, each at the owner's word: push the branch and start `windows.yml` on it; download and
+    check the Windows files; `gh release create v0.2.5` on the pushed commit with the three files
+    and checksums and `notes-0.2.5.md`; then fast-forward `main`. Run `scripts/ci-local.sh` on the
+    exact commit before each push. The build image is detached.
+- **Earlier (2026-12-10, 11:15 PST): desktop chat no longer fails once it outgrows the context**
   (owner: "Yes, implement"). Branch `desktop-chat-context-fit`, **local only, not pushed**, on top of
   0377add: commit 522f3af. Reported from the 0.2.4 app: with the Throughput profile (4,096 tokens per
   request) a chat of about 5,300 estimated tokens refused every later message with "prompt is roughly
@@ -31,9 +55,7 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
   - Open, owner decides: (1) questions whose reply failed stay in what is sent, so the model can see
     several unanswered questions in a row (`requestFor`, `apps/desktop/ui/app.js`); (2) the Context
     length menu stops at 32,768 while some models support far more (`apps/desktop/ui/index.html`);
-    (3) no version bump or release was made for this.
-  - Next: owner's word to push the branch and to release (0.2.5). Before any push, run
-    `scripts/ci-local.sh <commit>` on the exact commit.
+    (3) the Beta edition does not have this fix.
 - **Earlier (2026-12-10, 09:20 PST): release v0.2.4 is published** (owner: "Yes, publish"): tag `v0.2.4`
   at edd8fb8, marked Latest, with the macOS dmg, the Windows installer, the Windows command-line zip
   and their checksums; the download links answer and the files match their checksums. `main` was
