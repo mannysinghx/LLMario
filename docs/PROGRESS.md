@@ -11,8 +11,13 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
   "Yes, publish"): branch `desktop-chat-context-fit` pushed at 271589e (local CI PASS on it), Windows
   run 48630029992 succeeded on it, and tag `v0.2.5` at 271589e is marked Latest with the macOS dmg,
   the Windows installer, the Windows command-line zip and their checksums; the download links answer
-  and the files match their checksums. Next: fast-forward `main` to the head of this branch after
-  `scripts/ci-local.sh` passes on it (covered by "Yes, publish"), then check llmario.com shows 0.2.5.
+  and the files match their checksums. `main` was fast-forwarded to 41f8780 at 11:47 PST after
+  `scripts/ci-local.sh` passed on it, and llmario.com redeployed and shows 0.2.5 (checked 11:48).
+  The commit that carries this line is a record on top of 41f8780 on branch
+  `desktop-chat-context-fit` and is local only. Nothing is in flight. Open, owner decides: the Beta
+  edition (0.3.0-beta.4) has neither this fix nor the 0.2.4 security fix; failed questions stay in
+  what a chat sends (`requestFor`, `apps/desktop/ui/app.js`); the remote branches
+  `desktop-chat-context-fit`, `qwen4-catalog-0.2.4` and `qwen4-thinking-planner` can be deleted.
   How it was prepared:
 - **Release 0.2.5 was prepared locally (2026-12-10, 11:30 PST)** (owner: "Yes,
   prepare 0.2.5"). Branch `desktop-chat-context-fit`, local only: 522f3af (the fix below), f6e8cc7
