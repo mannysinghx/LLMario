@@ -87,6 +87,9 @@ export function engineDiskRead(s) {
   return (s?.engines || []).reduce((a, e) => a + (isNum(e.disk_read_bps) ? e.disk_read_bps : 0), 0);
 }
 
+// At most this many requests in flight are listed one by one.
+export const LIVE_ROWS = 4;
+
 const reuse = (r) => (r && isNum(r.cached_tokens) && r.prompt_tokens > 0 ? (r.cached_tokens * 100) / r.prompt_tokens : null);
 const ratio = (a, b) => (isNum(a) && isNum(b) && b > 0 ? Math.min(1, Math.max(0, a / b)) : null);
 
@@ -98,29 +101,36 @@ export function statusOf(outcome) {
 
 /**
  * The panel's content. `hist` is a History that has already seen `s`.
- * Returns { state, states, waiting, tiles, bars, engine, recent, machine }.
+ * Returns { state, states, waiting, tiles, live, liveMore, bars, engine, recent, totals, machine }.
  */
 export function monitorView(s, hist) {
   const gpu = s.system?.gpus?.[0] || null;
   const eng = s.engines?.[0] || null;
   const es = eng?.engine_stats || null;
-  const last = s.recent?.[0] || null;
+  // The newest request that produced a reply. A refused or failed request is newer than it but
+  // has no speed and reused nothing, and must not blank what the last reply showed.
+  const last = (s.recent || []).find((r) => isNum(r.decode_tok_s)) || null;
   const sys = s.system || {};
-  const generating = (s.live || []).some((l) => l.phase === "generating");
+  const inFlight = s.live || [];
+  const generating = inFlight.some((l) => l.phase === "generating");
+  const reading = !generating && inFlight.some((l) => l.phase === "reading");
   const series = hist?.series || {};
 
   const tiles = [
     {
       key: "speed",
       title: "Speed",
-      value: fmt.tps(s.speed_tok_s ?? 0),
+      // While nothing is in flight the tile keeps the last reply's speed, and says so.
+      value: inFlight.length || !last ? fmt.tps(s.speed_tok_s ?? 0) : fmt.tps(last.decode_tok_s),
       sub: generating
         ? "now"
         : s.state === "running"
           ? "not streamed: speed shown when it ends"
-          : last && isNum(last.decode_tok_s)
-            ? `last ${last.decode_tok_s.toFixed(1)} tok/s`
-            : "idle",
+          : reading
+            ? "reading the prompt"
+            : last
+              ? `last reply · ${fmt.clock(last.at_unix_ms)}`
+              : "idle",
       spark: series.speed,
     },
     {
@@ -228,6 +238,19 @@ export function monitorView(s, hist) {
     tone: sys.swap_used_bytes > GB ? "warn" : null,
   });
 
+  // Requests in flight, one row of [label, value] cells each: what has happened so far. The
+  // prompt size is the gateway's estimate until the engine reports usage, hence the "~".
+  const live = inFlight.slice(0, LIVE_ROWS).map((l) => ({
+    phase: l.phase,
+    cells: [
+      ["Phase", titleCase(l.phase)],
+      ["Out", fmt.int(l.generated ?? 0)],
+      ["In", `~${fmt.int(l.prompt_tokens_estimate ?? 0)}`],
+      ["First token", isNum(l.ttft_ms) ? fmt.ms(l.ttft_ms) : "not yet"],
+      ["Elapsed", fmt.ms((l.elapsed_s || 0) * 1000)],
+    ],
+  }));
+
   let engine = null;
   if (eng) {
     engine = [
@@ -264,10 +287,26 @@ export function monitorView(s, hist) {
       prompt: fmt.int(r.prompt_tokens),
       reused: isNum(r.cached_tokens) ? fmt.int(r.cached_tokens) : na,
       output: fmt.int(r.completion_tokens),
+      first: fmt.ms(r.ttft_ms),
       tokS: isNum(r.decode_tok_s) ? r.decode_tok_s.toFixed(1) : na,
       duration: fmt.ms(r.duration_ms),
     };
   });
+
+  // Everything since the runtime started (it restarts when Settings change the profile or context).
+  const t = s.totals;
+  const totals =
+    t && t.requests > 0
+      ? [
+          [
+            "Requests",
+            [fmt.int(t.requests), t.ok ? `${fmt.int(t.ok)} done` : null, t.cancelled ? `${fmt.int(t.cancelled)} stopped` : null, t.failed ? `${fmt.int(t.failed)} failed` : null]
+              .filter(Boolean)
+              .join(" · "),
+          ],
+          ["Tokens", `${fmt.int(t.prompt_tokens)} in · ${fmt.int(t.cached_tokens)} cached · ${fmt.int(t.completion_tokens)} out`],
+        ]
+      : null;
 
   const m = s.machine || {};
   return {
@@ -276,9 +315,12 @@ export function monitorView(s, hist) {
     states: STATES.filter((k) => k !== "running" || s.state === "running").map((k) => ({ key: k, label: titleCase(k), active: k === s.state })),
     waiting: s.waiting || 0,
     tiles,
+    live,
+    liveMore: Math.max(0, inFlight.length - LIVE_ROWS),
     bars,
     engine,
     recent,
+    totals,
     machine: [m.cpu, m.memory_bandwidth_gbs ? `${Math.round(m.memory_bandwidth_gbs)} GB/s` : null, `up ${fmt.ms((s.uptime_s || 0) * 1000)}`]
       .filter(Boolean)
       .join(" · "),

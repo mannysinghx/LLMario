@@ -84,7 +84,63 @@ test("a discrete GPU shows VRAM and power; idle shows the last speed", () => {
   assert.ok(Math.abs(tile(v, "vram").ratio - 0.95) < 0.001);
   assert.equal(tile(v, "thermal").value, "159 W · 68 °C");
   assert.equal(tile(v, "thermal").sub, "of 170 W limit");
-  assert.equal(tile(v, "speed").sub, "last 73.5 tok/s");
+  assert.equal(tile(v, "speed").value, "73.5 tok/s", "idle keeps the last reply's speed as the main number");
+  assert.match(tile(v, "speed").sub, /^last reply · \d\d:\d\d:\d\d$/);
+});
+
+test("a refused request after the last reply does not blank the speed or the cache reuse", () => {
+  const s = snapshot({ state: "error", live: [], speed_tok_s: 0 });
+  // Newest first: the refusal is newer than the reply.
+  s.recent = [s.recent[1], s.recent[0]];
+  const v = monitorView(s, new History());
+  assert.equal(tile(v, "speed").value, "73.5 tok/s");
+  assert.match(tile(v, "speed").sub, /^last reply · /);
+  assert.equal(tile(v, "reuse").value, "98 %");
+  assert.equal(v.recent[0].status, "Failed");
+  // Nothing has produced a reply yet: a true zero, labelled idle.
+  const none = monitorView(snapshot({ state: "idle", live: [], speed_tok_s: 0, recent: [s.recent[0]] }), new History());
+  assert.equal(tile(none, "speed").value, "0.0 tok/s");
+  assert.equal(tile(none, "speed").sub, "idle");
+  assert.equal(tile(none, "reuse").value, "n/a");
+});
+
+test("a request in flight shows the live speed and a line of what has happened so far", () => {
+  const v = monitorView(snapshot(), new History());
+  assert.equal(tile(v, "speed").value, "92.3 tok/s");
+  assert.deepEqual(v.live, [{ phase: "generating", cells: [["Phase", "Generating"], ["Out", "120"], ["In", "~28,000"], ["First token", "310 ms"], ["Elapsed", "2.0 s"]] }]);
+  assert.equal(v.liveMore, 0);
+  // Reading the prompt: no tokens yet, so the tile is a true zero and says why.
+  const live = [{ model: "m", phase: "reading", streaming: true, elapsed_s: 0.4, ttft_ms: null, prompt_tokens_estimate: 512, generated: 0, tok_s: null }];
+  const r = monitorView(snapshot({ state: "reading", live, speed_tok_s: 0 }), new History());
+  assert.equal(tile(r, "speed").value, "0.0 tok/s");
+  assert.equal(tile(r, "speed").sub, "reading the prompt");
+  assert.deepEqual(r.live, [{ phase: "reading", cells: [["Phase", "Reading"], ["Out", "0"], ["In", "~512"], ["First token", "not yet"], ["Elapsed", "400 ms"]] }]);
+  // Many at once: the first few are listed, the rest counted.
+  const many = Array.from({ length: 7 }, () => ({ model: "m", phase: "generating", streaming: true, elapsed_s: 1, ttft_ms: 100, prompt_tokens_estimate: 10, generated: 1, tok_s: 50 }));
+  const m = monitorView(snapshot({ live: many, speed_tok_s: 350 }), new History());
+  assert.equal(m.live.length, 4);
+  assert.equal(m.liveMore, 3);
+  // Nothing in flight.
+  const idle = monitorView(snapshot({ state: "idle", live: [], speed_tok_s: 0 }), new History());
+  assert.deepEqual(idle.live, []);
+});
+
+test("recent requests show the time to the first token, and totals count everything since start", () => {
+  const v = monitorView(snapshot(), new History());
+  assert.equal(v.recent[0].first, "400 ms");
+  assert.equal(v.recent[1].first, "n/a");
+  assert.deepEqual(v.totals, [
+    ["Requests", "2 · 1 done · 1 failed"],
+    ["Tokens", "28,693 in · 28,140 cached · 346 out"],
+  ]);
+  const t = { requests: 1234, ok: 1200, cancelled: 30, failed: 4, prompt_tokens: 1_500_000, cached_tokens: 0, completion_tokens: 98_765 };
+  assert.deepEqual(monitorView(snapshot({ totals: t }), new History()).totals, [
+    ["Requests", "1,234 · 1,200 done · 30 stopped · 4 failed"],
+    ["Tokens", "1,500,000 in · 0 cached · 98,765 out"],
+  ]);
+  const zero = { requests: 0, ok: 0, cancelled: 0, failed: 0, prompt_tokens: 0, cached_tokens: 0, completion_tokens: 0 };
+  assert.equal(monitorView(snapshot({ totals: zero }), new History()).totals, null);
+  assert.equal(monitorView(snapshot({ totals: undefined }), new History()).totals, null);
 });
 
 test("missing readings show n/a, never a made-up zero", () => {

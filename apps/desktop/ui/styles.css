@@ -354,6 +354,13 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .mon-meter.empty { opacity: 0.4; }
 .mon-meter-fill { height: 100%; background: var(--ok); border-radius: 4px; transition: width 0.4s ease; }
 .mon-meter.warn .mon-meter-fill { background: var(--warn); }
+.mon-live { display: flex; flex-direction: column; justify-content: center; gap: 6px; font-size: 12px; min-height: 32px; }
+.mon-live-row { display: grid; grid-template-columns: 1.3fr 0.8fr 1fr 1.1fr 1fr; gap: 6px; }
+.mon-live-cell { display: flex; flex-direction: column; min-width: 0; }
+.mon-live-label { font-size: 10.5px; color: var(--faint); white-space: nowrap; }
+.mon-live-value { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.mon-live-cell:first-child .mon-live-value { font-weight: 600; color: var(--ok); }
+.mon-live-idle { color: var(--faint); }
 .mon-bars { display: flex; flex-direction: column; gap: 9px; }
 .mon-bar-head { display: flex; justify-content: space-between; gap: 8px; font-size: 12px; margin-bottom: 3px; }
 .mon-bar-value { color: var(--muted); white-space: nowrap; }
@@ -361,6 +368,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .mon-kv { display: grid; grid-template-columns: auto 1fr; gap: 3px 12px; margin: 0; font-size: 12px; }
 .mon-kv dt { color: var(--muted); white-space: nowrap; }
 .mon-kv dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.mon-scroll { overflow-x: auto; }
 .mon-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
 .mon-table th { text-align: left; font-weight: 500; color: var(--faint); padding: 2px 4px 4px 0; white-space: nowrap; }
 .mon-table td { padding: 2px 4px 2px 0; white-space: nowrap; }

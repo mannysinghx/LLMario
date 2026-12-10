@@ -37,11 +37,13 @@
         estimated_bytes: 6.2 * GiB, memory_bytes: 5.1 * GiB, cpu_percent: gen ? w(35, 10) : 2, disk_read_bps: gen ? w(2e6, 1e6) : 0, disk_write_bps: 0,
         disk_read_total: 4.4 * GiB, engine_stats: null }],
       recent: [
+        // Newest first. A refused request after the last reply must not blank the Speed tile.
+        { at_unix_ms: now - 5000, model: "qwen3-8b-mlx-4bit", outcome: "context_length_exceeded", prompt_tokens: 0, cached_tokens: null, completion_tokens: 0, ttft_ms: null, duration_ms: 9, decode_tok_s: null },
         { at_unix_ms: now - 15000, model: "qwen3-8b-mlx-4bit", outcome: "ok", prompt_tokens: 2793, cached_tokens: 2610, completion_tokens: 346, ttft_ms: 290, duration_ms: 4200, decode_tok_s: 87.3 },
         { at_unix_ms: now - 42000, model: "qwen3-8b-mlx-4bit", outcome: "cancelled", prompt_tokens: 2100, cached_tokens: 1900, completion_tokens: 120, ttft_ms: 310, duration_ms: 1700, decode_tok_s: 85.0 },
         { at_unix_ms: now - 80000, model: "qwen3-8b-mlx-4bit", outcome: "context_overflow", prompt_tokens: 0, cached_tokens: null, completion_tokens: 0, ttft_ms: null, duration_ms: 12, decode_tok_s: null },
       ],
-      totals: { requests: 3, ok: 1, cancelled: 1, failed: 1, prompt_tokens: 4893, cached_tokens: 4510, completion_tokens: 466 },
+      totals: { requests: 4, ok: 1, cancelled: 1, failed: 2, prompt_tokens: 4893, cached_tokens: 4510, completion_tokens: 466 },
       machine: { cpu: overview.cpu, os: "macOS", arch: "aarch64", performance_cores: 12, efficiency_cores: 4, unified_memory: true, memory_bandwidth_gbs: 546, gpu: "Preview GPU", gpu_api: "metal", profile: "latency" },
       gateway: { pid: 1, cpu_percent: 1, memory_bytes: 80e6, disk_read_bps: 0, disk_write_bps: 0, disk_read_total: 0, disk_write_total: 0 },
       system: { cpu_percent: gen ? w(40, 12) : 6, logical_cores: 16, physical_cores: 16, load_average_1m: 3.2, memory_total_bytes: 64 * GiB,

@@ -64,6 +64,20 @@ function render(body, pill, v) {
     tiles.append(tile);
   }
 
+  // Always one row tall, so the bars below do not jump when a reply starts or ends.
+  const live = el("div", "mon-live");
+  for (const l of v.live) {
+    const row = el("div", "mon-live-row");
+    for (const [label, value] of l.cells) {
+      const cell = el("div", "mon-live-cell");
+      cell.append(el("span", "mon-live-label", label), el("span", "mon-live-value", value));
+      row.append(cell);
+    }
+    live.append(row);
+  }
+  if (v.liveMore) live.append(el("div", "mon-live-idle", `and ${v.liveMore} more in flight`));
+  if (!v.live.length) live.append(el("div", "mon-live-idle", "No request in flight"));
+
   const bars = el("div", "mon-bars");
   for (const b of v.bars) {
     const row = el("div", "mon-bar");
@@ -74,7 +88,7 @@ function render(body, pill, v) {
     bars.append(row);
   }
 
-  const parts = [states, tiles, bars];
+  const parts = [states, tiles, live, bars];
 
   if (v.engine) {
     const sec = el("section", "mon-section");
@@ -87,7 +101,8 @@ function render(body, pill, v) {
     parts.push(el("p", "mon-empty", "No model loaded. Engine details appear once a model is loaded."));
   }
 
-  const sec = el("section", "mon-section");
+  // Eight columns: in a narrow panel the table scrolls sideways instead of being cut off.
+  const sec = el("section", "mon-section mon-scroll");
   sec.append(el("h3", null, "Recent requests"));
   if (v.recent.length) {
     const table = el("table", "mon-table");
@@ -98,6 +113,7 @@ function render(body, pill, v) {
       ["In", "Prompt tokens"],
       ["Cached", "Prompt tokens reused from the engine's cache"],
       ["Out", "Generated tokens"],
+      ["First", "Time to the first token"],
       ["Tok/s", "Generation speed after the first token"],
       ["Took", "Whole request, start to finish"],
     ];
@@ -111,7 +127,7 @@ function render(body, pill, v) {
       const tr = el("tr");
       const st = el("td", `mon-${r.tone}`, r.status);
       if (r.title) st.title = r.title;
-      tr.append(el("td", null, r.time), st, el("td", null, r.prompt), el("td", null, r.reused), el("td", null, r.output), el("td", null, r.tokS), el("td", null, r.duration));
+      tr.append(el("td", null, r.time), st, el("td", null, r.prompt), el("td", null, r.reused), el("td", null, r.output), el("td", null, r.first), el("td", null, r.tokS), el("td", null, r.duration));
       table.append(tr);
     }
     sec.append(table);
@@ -119,6 +135,17 @@ function render(body, pill, v) {
     sec.append(el("p", "mon-empty", "None yet. Send a message to see its timings here."));
   }
   parts.push(sec);
+
+  if (v.totals) {
+    const tot = el("section", "mon-section");
+    const h = el("h3", null, "Totals since start");
+    h.title = "Since the runtime started. It restarts when Settings change the profile or the context length.";
+    tot.append(h);
+    const dl = el("dl", "mon-kv");
+    for (const [k, val] of v.totals) dl.append(el("dt", null, k), el("dd", null, val));
+    tot.append(dl);
+    parts.push(tot);
+  }
   parts.push(el("p", "mon-foot", v.machine));
 
   body.replaceChildren(...parts);
