@@ -7,7 +7,25 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
 
 ## Where it stopped (2026-12-10)
 
-- **Latest (2026-12-10, 11:43 PST): release v0.2.5 is published** (owner: "Yes, push and build", then
+- **Latest (2026-12-10, 12:55 PST): the desktop Monitor shows more about speed** (owner: "Yes,
+  implement"). Branch `desktop-monitor-speed`, **local only, not pushed, not released**, on top of
+  7c1fb41 (`main` 41f8780 plus one records commit): commit bf8f845, then this record. Asked for after
+  0.2.5: the Monitor showed "0.0 tok/s, idle" because the newest request had been refused, and the
+  first-token time, the live progress and the totals that the gateway reports
+  (`crates/api/src/monitor.rs`) were not shown. Change (UI only, no Rust:
+  `apps/desktop/ui/monitor-view.js`, `monitor-panel.js`, `styles.css`): the Speed tile keeps the last
+  reply's speed when idle and takes it from the newest request that produced a reply (cache reuse
+  too); a live row per request in flight (phase, tokens out, prompt estimate, first token, elapsed);
+  a "First" column in Recent requests; "Totals since start".
+  - Proved by: `node --test apps/desktop/ui/context-fit.test.mjs apps/desktop/ui/markdown.test.mjs
+    apps/desktop/ui/memory-state.test.mjs apps/desktop/ui/monitor-view.test.mjs` (32 pass, 3 new and
+    1 changed expectation); in a browser with the preview harness (`apps/desktop/preview`, sample
+    data): generating and idle states, a refused request newest in the list, the table at a narrow
+    width, no console errors; `scripts/ci-local.sh` on the branch head (result in OPS_LOG).
+  - Not checked: the built desktop app with a real engine (no build was made).
+  - Next: owner's word to push and to release it (it would be 0.2.6: version bump, macOS build,
+    Windows build, release, `main`).
+- **Earlier (2026-12-10, 11:43 PST): release v0.2.5 is published** (owner: "Yes, push and build", then
   "Yes, publish"): branch `desktop-chat-context-fit` pushed at 271589e (local CI PASS on it), Windows
   run 48630029992 succeeded on it, and tag `v0.2.5` at 271589e is marked Latest with the macOS dmg,
   the Windows installer, the Windows command-line zip and their checksums; the download links answer
