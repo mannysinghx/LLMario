@@ -7,7 +7,27 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
 
 ## Where it stopped (2026-12-10)
 
-- **Latest (2026-12-10, 12:55 PST): the desktop Monitor shows more about speed** (owner: "Yes,
+- **Latest (2026-12-10, 13:05 PST): release 0.2.6 is prepared; push and Windows build come next**
+  (owner: "Yes, prepare 0.2.6", then "Yes, push and build"). Branch `desktop-monitor-speed`: bf8f845
+  (the Monitor change below), ed0ded5 and afe6626 (records), d9db9c2 (Version 0.2.6: `Cargo.toml`,
+  `tauri.conf.json`, `Cargo.lock`, 28 version lines only), 305189a (`website/index.html` and
+  `README.md`: the eight download links and the banner point at v0.2.6), then this record.
+  **305189a's page changes must not reach `main` before release v0.2.6 is published.**
+  - Proved by: `scripts/ci-local.sh` PASS on ed0ded5 and on 305189a (493 Linux and 514 macOS tests,
+    4 + 4 engine end-to-end, 32 desktop UI tests, cargo-deny ok; records in `.git/ci-local/`).
+  - macOS download built from 305189a with `scripts/release-macos.sh` (exit 0): universal (x86_64
+    arm64), signed, both notarization submissions "Accepted", stapled, Gatekeeper "accepted,
+    source=Notarized Developer ID" for the app and the DMG, Info.plist 0.2.6. Files in
+    `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/0.2.6/`: `LLMario-0.2.6-macos-universal.dmg`
+    (11,307,274 bytes, SHA-256 f3dbd04c588f32839002dde6e27232a53cd80776a9298ca069352039d3eb08da) with
+    its `.sha256` (verifies), `release-macos.log`, and the draft notes `notes-0.2.6.md`. The app
+    started with a temporary `LLMARIO_HOME` and ran 20 seconds until stopped; `~/.llmario` untouched.
+  - Not checked: the Monitor on screen in the built app with a real engine; Windows.
+  - Next: `scripts/ci-local.sh` on the branch head, push the branch, `gh workflow run windows.yml
+    --ref desktop-monitor-speed` (both covered by "Yes, push and build"); then, at the owner's word,
+    `gh release create v0.2.6` with the three files, checksums and `notes-0.2.6.md`, and fast-forward
+    `main`. The build image is detached.
+- **Earlier (2026-12-10, 12:55 PST): the desktop Monitor shows more about speed** (owner: "Yes,
   implement"). Branch `desktop-monitor-speed`, **local only, not pushed, not released**, on top of
   7c1fb41 (`main` 41f8780 plus one records commit): commit bf8f845, then this record. Asked for after
   0.2.5: the Monitor showed "0.0 tok/s, idle" because the newest request had been refused, and the
@@ -23,8 +43,6 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
     data): generating and idle states, a refused request newest in the list, the table at a narrow
     width, no console errors; `scripts/ci-local.sh` on the branch head (result in OPS_LOG).
   - Not checked: the built desktop app with a real engine (no build was made).
-  - Next: owner's word to push and to release it (it would be 0.2.6: version bump, macOS build,
-    Windows build, release, `main`).
 - **Earlier (2026-12-10, 11:43 PST): release v0.2.5 is published** (owner: "Yes, push and build", then
   "Yes, publish"): branch `desktop-chat-context-fit` pushed at 271589e (local CI PASS on it), Windows
   run 48630029992 succeeded on it, and tag `v0.2.5` at 271589e is marked Latest with the macOS dmg,
