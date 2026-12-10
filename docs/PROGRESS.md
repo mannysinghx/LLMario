@@ -40,10 +40,25 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
   (llama.cpp route first: a newer llama.cpp beside build 11146, a catalog entry, the n-gram table read
   from disk, planner and gateway changes). First step done 2026-12-09 22:25 PST at the owner's word:
   llama.cpp build 13132 built at `/Volumes/ARGUS5/AIPROJECTS/llama.cpp-b13132` and set as
-  `backends.llamacpp.server_path` in `~/.llmario/config.toml` (see OPS_LOG for undo). Not started, each
-  needs the owner's word: download the model (unsloth/Qwen4-35B-A3B-GGUF, UD-Q4_K_XL, 24.7 + 11.5 GB),
-  measure it with `llama-server` directly, then the LLMario changes (catalog entry, on-disk table in
-  the planner, no `--load-mode none` for such models, thinking-effort passthrough, minimum build per
+  `backends.llamacpp.server_path` in `~/.llmario/config.toml` (see OPS_LOG for undo).
+  Second step, 22:40 PST: UD-Q4_K_XL downloaded and checksum-verified into
+  `/Volumes/ARGUS5/AIPROJECTS/LLMario-models/qwen4-35b-a3b-gguf-ud-q4_k_xl/` (not in the real registry).
+  **Measuring is blocked:** Docker Desktop's VM holds 36 GB of memory (file cache from the day's
+  `ci-local.sh` runs, not returned to macOS even after dropping it inside the VM), swap has 10 GB in use
+  and the internal disk 25 GB free, so the model was not loaded. Owner decides: restart Docker Desktop
+  or lower its 40 GB memory limit. Then run `scripts/bench/llama_server_direct.py` (usage in its header):
+  (a) `--load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU`, context 40960, prompts 500/4000/32000;
+  (b) the same plus `--spec-type draft-mtp --spec-draft-n-max 2`; (c) LLMario's flags of today
+  (`--load-mode none --batch-size 2048 --ubatch-size 512 --flash-attn auto --cache-reuse 256 --cache-ram 1024
+  --ctx-checkpoints 2 --threads 12`) to see what the table costs in memory.
+  Read from the file's header by `llmario model add` in a temporary home (no load): architecture
+  `qwen4exp`, 41 layers of which 1 MTP, 10 attention layers with 2 KV heads × 256, fixed state 63 MiB,
+  context 1,048,576. `llmario model fit` on it shows two planner errors to fix: weights 33.75 GiB (it
+  counts the 10.7 GiB table as memory, `crates/model_registry/src/manifest.rs:154`) and a predicted
+  13 tok/s (it assumes all 33.8 GiB are read per token; `bytes_per_token` and `expert_bytes` are not
+  filled in for this file). KV cache as planned: 20 KiB per token (2.56 GiB at 131,072; 20 GiB at 1M).
+  After measuring, each at the owner's word: the LLMario changes (catalog entry, on-disk table in the
+  planner, no `--load-mode none` for such models, thinking-effort passthrough, minimum build per
   model) and the benchmark suites on the new build before raising `TESTED_BUILD`.
 
 ### Before that (2026-11-23, 21:27 PST)
