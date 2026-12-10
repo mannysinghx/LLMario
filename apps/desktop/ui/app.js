@@ -1,4 +1,5 @@
 // LLMario desktop UI. Talks to the Rust side only through Tauri IPC (`invoke` + channels).
+import { contextFor, fitRequest, overflowMessage, trimNote } from "./context-fit.js";
 import { renderMarkdown } from "./markdown.js";
 import { describeEngineMemory } from "./memory-state.js";
 import { createMonitor } from "./monitor-panel.js";
@@ -280,7 +281,7 @@ function updateAssistant(m) {
   if (m.error) body.append(el("div", "error-box", m.error));
 
   body.querySelector(".stats")?.remove();
-  if (!m.streaming && (m.stats || m.backend)) {
+  if (!m.streaming && (m.stats || m.backend || m.trimmed)) {
     const s = el("div", "stats");
     const st = m.stats || {};
     if (st.ttftMs != null) s.append(el("span", null, `first token ${Math.round(st.ttftMs)} ms`));
@@ -289,6 +290,12 @@ function updateAssistant(m) {
     if (m.model) s.append(el("span", null, `${m.model} · ${BACKEND[m.backend] || m.backend}`));
     if (st.cancelled) s.append(el("span", null, "stopped"));
     if (st.finishReason === "length") s.append(el("span", null, "hit max length"));
+    const note = trimNote(m.trimmed?.dropped, m.trimmed?.ctx);
+    if (note) {
+      const t = el("span", null, note.text);
+      t.title = note.title;
+      s.append(t);
+    }
     body.append(s);
   }
   if (nearBottom) box.scrollTop = box.scrollHeight;
@@ -717,15 +724,28 @@ function renderOverview() {
 }
 
 // ---------- chatting ----------
-function historyFor(chat, reply) {
+// Context tokens one request to `modelId` may use (null until the runtime has started).
+function requestContext(modelId) {
+  return contextFor(state.overview?.profile, state.models.find((m) => m.id === modelId));
+}
+
+// What to send for `reply`: the system prompt and the conversation before it, without the oldest
+// messages when the whole chat no longer fits the context (see context-fit.js).
+function requestFor(chat, reply, modelId) {
   const msgs = [];
-  if (state.settings.system.trim()) msgs.push({ role: "system", content: state.settings.system.trim() });
   for (const m of chat.messages) {
     if (m === reply) break;
     if (m.role === "assistant" && (m.error || !m.content)) continue;
     msgs.push({ role: m.role, content: m.content });
   }
-  return msgs;
+  const ctx = requestContext(modelId);
+  const fit = fitRequest({
+    system: state.settings.system.trim(),
+    messages: msgs,
+    ctx,
+    maxTokens: Number(state.settings.maxTokens) || null,
+  });
+  return { ...fit, ctx };
 }
 
 function setBusy(busy) {
@@ -775,16 +795,19 @@ async function send(text) {
       else if (ev.type === "content") reply.content += ev.text;
       scheduleRender(reply);
     };
+    const req = requestFor(chat, reply, modelId);
+    if (req.dropped) reply.trimmed = { dropped: req.dropped, ctx: req.ctx };
     reply.stats = await invoke("chat", {
       requestId,
       model: modelId,
-      messages: historyFor(chat, reply),
-      maxTokens: Number(state.settings.maxTokens) || null,
+      messages: req.messages,
+      maxTokens: req.maxTokens,
       temperature: Number(state.settings.temperature),
       onEvent: ch,
     });
   } catch (e) {
-    reply.error = errMsg(e);
+    // The gateway's wording for this one ("restart with a larger --context") is for the terminal.
+    reply.error = e?.code === "context_length_exceeded" ? overflowMessage(requestContext(modelId)) : errMsg(e);
     if (/engine_crashed|crashed/.test(reply.error)) state.loadedModel = null;
   } finally {
     reply.streaming = false;

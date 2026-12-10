@@ -54,7 +54,13 @@
   async function invoke(cmd, args = {}) {
     await ready;
     switch (cmd) {
-      case "start": case "overview": case "apply_settings": return overview;
+      case "start": case "apply_settings": {
+        // Follow the Settings choice the way the app does: per-request context by profile, or the override.
+        const kind = args.settings?.profile || "latency";
+        overview.profile = { kind, parallel: { latency: 1, balanced: 4, throughput: 16 }[kind], ctx_per_slot: args.settings?.context || (kind === "throughput" ? 4096 : 8192) };
+        return overview;
+      }
+      case "overview": return overview;
       case "list_models": return installed();
       case "list_catalog": return catalog;
       case "load_model": await sleep(600); return { model: args.name, backend: "mlx", readySeconds: 1.3, footprintBytes: 2 * GiB, estimateBytes: 3 * GiB, budgetBytes: 48 * GiB, profile: overview.profile, notes: [] };
@@ -66,6 +72,11 @@
         return installed().find((m) => m.id === c.id);
       }
       case "chat": {
+        // The gateway's limit (crates/api/src/validate.rs): content bytes / 4 must stay under the context.
+        const approx = Math.floor(args.messages.reduce((n, m) => n + new TextEncoder().encode(m.content).length, 0) / 4);
+        const ctx = overview.profile.ctx_per_slot;
+        window.__previewLastChat = { messages: args.messages, maxTokens: args.maxTokens, approx, ctx };
+        if (approx >= ctx) throw { code: "context_length_exceeded", message: `prompt is roughly ${approx} tokens but each request may use ${ctx} tokens with the '${overview.profile.kind}' profile; shorten the prompt or restart with a larger --context` };
         args.onEvent.onmessage({ type: "start", model: args.model, backend: "mlx" });
         for (const w of "Let me think about that.".split(" ")) { await sleep(40); args.onEvent.onmessage({ type: "reasoning", text: w + " " }); }
         for (const w of "Here is a **preview** reply with `code` and a list:\n\n- one\n- two".split(" ")) { await sleep(40); args.onEvent.onmessage({ type: "content", text: w + " " }); }

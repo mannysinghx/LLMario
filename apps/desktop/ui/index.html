@@ -132,7 +132,7 @@
             <label class="radio-card"><input type="radio" name="profile" value="balanced" />
               <span><strong>Balanced</strong><small>Up to 4 requests at once (e.g. apps using the model too).</small></span></label>
             <label class="radio-card"><input type="radio" name="profile" value="throughput" />
-              <span><strong>Throughput</strong><small>Many parallel requests. Slower individual replies.</small></span></label>
+              <span><strong>Throughput</strong><small>Many parallel requests. Slower individual replies, and a smaller default context (4,096 tokens each).</small></span></label>
           </fieldset>
           <label class="field">Context length (tokens)
             <select name="context">
@@ -142,7 +142,7 @@
               <option value="16384">16,384</option>
               <option value="32768">32,768</option>
             </select>
-            <small>Longer context remembers more but uses more memory.</small>
+            <small>Longer context remembers more but uses more memory. When a chat outgrows it, the oldest messages are left out.</small>
           </label>
           <label class="field">Max reply length (tokens)
             <input name="maxTokens" type="number" min="16" max="32768" step="16" />
