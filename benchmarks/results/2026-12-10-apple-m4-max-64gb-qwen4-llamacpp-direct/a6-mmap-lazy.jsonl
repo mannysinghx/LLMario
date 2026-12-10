@@ -1,0 +1,4 @@
+CMD --model <model> --host 127.0.0.1 --port 52159 --alias q4 --ctx-size 40960 --parallel 1 --n-gpu-layers 999 --jinja --no-webui --load-mode mmap --lazy-mode on -ot per_layer_token_embd=CPU
+{"label": "a6-mmap-lazy", "event": "loaded", "load_s": 7.6, "footprint_gib": 1.35, "rss_gib": 23.98}
+{"label": "a6-mmap-lazy", "target_prompt": 32000, "prompt_tokens": 31014, "prefill_tok_s": 1022.1, "gen_tokens": 256, "decode_tok_s": 36.9, "draft_n": null, "draft_accepted": null, "wall_s": 37.4, "footprint_gib": 1.58, "rss_gib": 28.36, "swap_used_gb": 8.02, "reasoning_chars": 0, "finish": "length", "reply_head": "## Summary  LLMario proposes building a native inference engine in Rust (Apache-2.0) to replace its reliance o"}
+{"label": "a6-mmap-lazy", "event": "done", "swap_before_gb": 8.02, "swap_after_gb": 8.02}
