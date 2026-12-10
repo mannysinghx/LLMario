@@ -8,7 +8,7 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
 ## Where it stopped (2026-12-10)
 
 - **Latest (2026-12-10 06:45 PST): thinking control and planner fixes are implemented on branch
-  `qwen4-thinking-planner`, committed locally, not pushed** (owner: "Yes, implement"). The branch is
+  `qwen4-thinking-planner`, committed locally as 96bedba, not pushed** (owner: "Yes, implement"). The branch is
   `main` (0c241d8) plus the six documentation and benchmark commits made since (7a99eee, 4aef1cb,
   4bb8455, 64f913e, 48e9b8d, 34826b2) plus the implementation commit. It does not contain the 0.2.4
   release commits (branch `release-0.2.4`, below); the workspace version here is 0.2.3. This worktree
@@ -27,7 +27,9 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
   - Proved by: `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
     `cargo test --workspace` (all passed in the working tree), a live run with Qwen4-35B-A3B in the
     temporary home (results in the benchmark SUMMARY, section "After the fixes"), and
-    `scripts/ci-local.sh` on the commit (result in OPS_LOG).
+    `scripts/ci-local.sh 96bedba` (PASS: 490 Linux and 511 macOS tests, 4 + 4 engine end-to-end,
+    16 desktop, cargo-deny ok). Not checked live: the MLX and native backends (unit tests only), the
+    desktop app, Linux and Windows.
   - A model registered before this change keeps its old shape until `llmario model refresh` is run
     (nothing is migrated by itself; the old plan is what it was before).
   - Open, each the owner's decision: `reasoning_effort: "medium"` is refused with HTTP 400 by
