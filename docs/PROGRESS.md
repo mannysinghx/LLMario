@@ -37,6 +37,14 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
     `llmario-home-b12977` and `llmario-home-catalog` (builds 12977 and 13132: recommended, pulled from
     the local Hugging Face cache with checksums and no download, `model fit` 27.10 GiB, chat ~90–100
     tok/s). The home page was opened in a browser. Local CI and the builds: see OPS_LOG.
+  - Local CI: `scripts/ci-local.sh ada51d1` PASS (493 Linux and 514 macOS tests, 4 + 4 engine
+    end-to-end, 16 desktop, cargo-deny ok).
+  - **Built: the macOS download**, `dist/LLMario-0.2.4-macos-universal.dmg` (signed, notarized,
+    stapled, Gatekeeper accepts it; SHA-256 e5d2079d…79f6), also in
+    `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/0.2.4/`. Built from b08f489, which differs from
+    ada51d1 in documentation only. **Not built: the Windows installer and command-line zip**: they
+    are made by `windows.yml` on GitHub, which needs the branch pushed (waiting for the owner).
+    Nothing is published.
   - Not checked: Windows and Linux live, the desktop app's badge on screen (code and tooltip only),
     whether `winget` offers llama.cpp build 12977 or newer, other Qwen4 quantizations and the MLX
     build (not listed for that reason).
