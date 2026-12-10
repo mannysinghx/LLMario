@@ -7,7 +7,14 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
 
 ## Where it stopped (2026-12-10)
 
-- **Latest (2026-12-10, 13:05 PST): release 0.2.6 is prepared; push and Windows build come next**
+- **Latest (2026-12-10, 13:14 PST): release v0.2.6 is published** (owner: "Yes, push and build", then
+  "Yes, publish"): branch `desktop-monitor-speed` pushed at 4c22bd1 (local CI PASS on it), Windows
+  run 48648015586 succeeded on it, and tag `v0.2.6` at 4c22bd1 is marked Latest with the macOS dmg,
+  the Windows installer, the Windows command-line zip and their checksums; the download links answer
+  and the files match their checksums. Next: fast-forward `main` to the head of this branch after
+  `scripts/ci-local.sh` passes on it (covered by "Yes, publish"), then check llmario.com shows 0.2.6.
+  How it was prepared:
+- **Release 0.2.6 was prepared (2026-12-10, 13:05 PST)**
   (owner: "Yes, prepare 0.2.6", then "Yes, push and build"). Branch `desktop-monitor-speed`: bf8f845
   (the Monitor change below), ed0ded5 and afe6626 (records), d9db9c2 (Version 0.2.6: `Cargo.toml`,
   `tauri.conf.json`, `Cargo.lock`, 28 version lines only), 305189a (`website/index.html` and
