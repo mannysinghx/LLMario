@@ -2,9 +2,18 @@
 
 Where the work stands, so any session or person can pick it up. Engine milestones and their
 measurements are in [engine/STATUS.md](engine/STATUS.md); side effects outside the working tree
-are in [OPS_LOG.md](OPS_LOG.md).
+are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in that order, is in
+[engine/ROADMAP.md](engine/ROADMAP.md).
 
-## Where it stopped (2026-11-23, 21:27 PST)
+## Where it stopped (2026-12-09)
+
+- Branch `claude/llmario-eval-architecture-0a102f` (worktree
+  `.claude/worktrees/llmario-eval-architecture-0a102f`): one documentation-only commit on top of
+  fa504c5 that adds [engine/ROADMAP.md](engine/ROADMAP.md) and these lines. Not pushed, not merged
+  into `main`. No code changed and no benchmark was run.
+- Everything else is as it was on 2026-11-23, below.
+
+### Before that (2026-11-23, 21:27 PST)
 
 - **LLMario 0.2.3 is published** (GitHub release v0.2.3, Latest: macOS dmg signed and notarized,
   Windows setup exe and CLI zip, checksums) and `main` holds the version bump and the README/site
@@ -73,6 +82,8 @@ Nothing half-done in the tree.
    7–9 % on prompts.
 5. Wire the Rule-of-Two gate into the agent loop (first row above).
 6. Measure on a real 8 or 16 GB machine and on Linux x86-64 (nothing here was).
+7. The engine roadmap ([engine/ROADMAP.md](engine/ROADMAP.md) §3) is proposed, not started: its
+   Phase 1 begins with step 6 above and includes steps 3–4. Start a phase only when the owner asks.
 
 ## How to resume
 
