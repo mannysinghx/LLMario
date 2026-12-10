@@ -8,7 +8,7 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
 ## Where it stopped (2026-12-10)
 
 - **Latest (2026-12-10, later): release 0.2.4 is being prepared on branch `qwen4-catalog-0.2.4`
-  (local only, not pushed), at the owner's word ("Now add the catalog entry for Qwen4 and fix the home
+  (on origin at edd8fb8), at the owner's word ("Now add the catalog entry for Qwen4 and fix the home
   page wordings and compile all new executable/downloadable files").** The branch is `main` (bd907bf)
   plus a492b5a (ops log), and:
   - d4b1b65: Qwen4 35B-A3B in the catalog (`qwen4-35b-a3b-gguf-q4kxl`, unsloth UD-Q4_K_XL, two files,
@@ -43,17 +43,22 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
   - **Built: the macOS download**, `dist/LLMario-0.2.4-macos-universal.dmg` (signed, notarized,
     stapled, Gatekeeper accepts it; SHA-256 e5d2079d…79f6), also in
     `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/0.2.4/`. Built from b08f489, which differs from
-    ada51d1 in documentation only. **Not built: the Windows installer and command-line zip**: they
-    are made by `windows.yml` on GitHub, which needs the branch pushed (waiting for the owner).
-    Nothing is published.
+    ada51d1 in documentation only. **Built: the Windows downloads** (owner: "Yes, push and build"):
+    the branch was pushed to origin at edd8fb8 (09:02 PST) and `windows.yml` run 48600229673 passed
+    on it; `LLMario-0.2.4-windows-x64-setup.exe` and `llmario-0.2.4-windows-x64.zip` with their
+    `.sha256` files are in `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/0.2.4/windows/` (not
+    code-signed). **Nothing is published**: no tag, no GitHub release; `main` is still bd907bf and
+    the site still offers 0.2.3. The commits after edd8fb8 on this branch are records only and are
+    not pushed.
   - Not checked: Windows and Linux live, the desktop app's badge on screen (code and tooltip only),
     whether `winget` offers llama.cpp build 12977 or newer, other Qwen4 quantizations and the MLX
     build (not listed for that reason).
   - The old local branch `release-0.2.4` (based on 0c241d8) is superseded by this branch and was left
     alone. Release notes for 0.2.4 are in `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/0.2.4/`.
-  - Next, each only at the owner's word: push the branch (needed for the Windows build: `windows.yml`
-    runs on GitHub by workflow_dispatch or on a pull request), then publish release v0.2.4 with the
-    macOS dmg and the Windows files, then fast-forward `main` (site redeploy).
+  - Next, each only at the owner's word: publish release v0.2.4 (`gh release create v0.2.4 --target
+    edd8fb8…` with the dmg, the two Windows files, the four `.sha256` files and `notes-0.2.4.md` from
+    the releases folder), then fast-forward `main` to this branch (site redeploy; the links work only
+    after the release exists), in that order.
   - To resume: attach the build image (`diskutil image attach --nobrowse
     /Volumes/ARGUS5/AIPROJECTS/LLMarioBuild.sparsebundle`), `export
     CARGO_TARGET_DIR=/Volumes/LLMarioBuild/llmario-eval-architecture-0a102f/target`, `cargo test
