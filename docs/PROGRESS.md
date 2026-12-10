@@ -7,14 +7,16 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
 
 ## Where it stopped (2026-12-10)
 
-- **Latest (2026-12-10 06:45 PST): thinking control and planner fixes are implemented on branch
-  `qwen4-thinking-planner` (implementation commit 96bedba) and pushed to origin at 87b7daf on
-  2026-12-10 06:57 PST at the owner's word; not merged into `main`, no pull request opened. The
-  commit that records the push in this file and the ops log is local only** (owner: "Yes, implement"). The branch is
-  `main` (0c241d8) plus the six documentation and benchmark commits made since (7a99eee, 4aef1cb,
-  4bb8455, 64f913e, 48e9b8d, 34826b2) plus the implementation commit. It does not contain the 0.2.4
-  release commits (branch `release-0.2.4`, below); the workspace version here is 0.2.3. This worktree
-  (`.claude/worktrees/llmario-eval-architecture-0a102f`) is on that branch.
+- **Latest (2026-12-10): thinking control and planner fixes are on `main`.** They were implemented on
+  branch `qwen4-thinking-planner` (owner: "Yes, implement"; implementation commit 96bedba), pushed to
+  origin at 87b7daf at 06:57 PST ("Yes, push"), and merged into `main` by fast-forward at the owner's
+  word ("Yes, merge it into main") after `scripts/ci-local.sh` passed on the commit that carries this
+  line. The push record is in OPS_LOG; if `main` does not contain this line, the merge did not happen.
+  `main` is now 0c241d8 plus the six documentation and benchmark commits made since (7a99eee, 4aef1cb,
+  4bb8455, 64f913e, 48e9b8d, 34826b2), 96bedba, and documentation commits. It does not contain the 0.2.4
+  release commits (branch `release-0.2.4`, local only, below): the workspace version on `main` is still
+  0.2.3, and `release-0.2.4` now needs rebasing onto `main` before it is built. This worktree
+  (`.claude/worktrees/llmario-eval-architecture-0a102f`) is on branch `qwen4-thinking-planner`.
   - Gateway (`crates/api/src/validate.rs`, `chat.rs`): `reasoning_effort`, `enable_thinking` and
     `chat_template_kwargs` are checked and forwarded to every backend instead of being dropped
     (`parse_thinking`, `upstream_body_for`). Every other unknown field is still dropped.
@@ -38,9 +40,7 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
     llama.cpp for Qwen4 (its template has low, high, xhigh); the speed formula does not model MTP
     drafting; `model fit` names a largest context it then refuses (overhead grows with context); the
     "available" memory figure on macOS is pessimistic. Details in the SUMMARY.
-  - Next, only at the owner's word: merge the branch into `main` (run `scripts/ci-local.sh` on the
-    head first; a pull request would start `ci.yml`, `engine.yml` and `windows.yml` on GitHub unless
-    they are disabled there); then the items
+  - Next, only at the owner's word: the items
     not done here (catalog entry with a minimum build, tool calling / JSON mode on llama.cpp,
     benchmark suites on build 13132 before raising `TESTED_BUILD`, per-model sampling defaults).
   - To repeat the live check: attach the build image, build as below, `LLMARIO_HOME=<temporary home>
