@@ -7,12 +7,16 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
 
 ## Where it stopped (2026-12-09)
 
-- Branch `claude/llmario-eval-architecture-0a102f` (worktree
-  `.claude/worktrees/llmario-eval-architecture-0a102f`), on top of fa504c5: 572ebca adds
-  [engine/ROADMAP.md](engine/ROADMAP.md); 42e637e updates serde_json to 1.0.157 in `Cargo.lock`
-  (owner: "Yes, update and push"); the rest is these lines and the ops log. **Not pushed, not
-  merged into `main`**: `scripts/ci-local.sh` still fails its `licenses` job on the branch, now
-  on four yanked crate versions (open findings). No source code changed and no benchmark was run.
+- `main` is ahead of fa504c5 by the commits of branch `claude/llmario-eval-architecture-0a102f`
+  (worktree `.claude/worktrees/llmario-eval-architecture-0a102f`), pushed and fast-forwarded on
+  2026-12-09 at the owner's word after `scripts/ci-local.sh` passed on the head:
+  - 572ebca adds [engine/ROADMAP.md](engine/ROADMAP.md).
+  - 42e637e and 1c36c3e change `Cargo.lock` only: serde_json 1.0.151 → 1.0.157 (RUSTSEC-2026-0649,
+    -0650, -0659), and serde, serde_core, serde_derive 1.0.229 → 1.0.230 and pin-project-lite
+    0.2.17 → 0.2.19 (the old versions were yanked). Both failed the `licenses` job before.
+  - The rest is this document and the ops log.
+  No source code changed, no benchmark was run, and the site did not redeploy. Releases 0.2.3 and
+  earlier were built with the old lock file. The owner may delete the branch and its worktree.
 - Everything else is as it was on 2026-11-23, below.
 
 ### Before that (2026-11-23, 21:27 PST)
@@ -59,7 +63,7 @@ Nothing half-done in the tree.
 | Item | Where | Severity | Who decides |
 |---|---|---|---|
 | The gateway sizes requests by characters / 4: for a code-heavy chat it estimated 2,581 prompt tokens where the engine counted 4,213, so it capped the reply at 1,515 tokens (4,096 − 2,581) and MLX ran past the planned 4K window. Replies can stop early, and memory use can exceed the plan | `crates/api/src/validate.rs:307` `check_limits` (estimate at line 300) | Medium | owner (fix: count with the model's tokenizer, or leave headroom) |
-| `cargo deny check advisories` fails on four yanked versions in `Cargo.lock`: serde, serde_core and serde_derive 1.0.229 (1.0.230 is current) and pin-project-lite 0.2.17 (0.2.19 is current); the crates.io index confirms the yanks. `main` has them too. They showed up only after the three serde_json advisories (RUSTSEC-2026-0649, -0650, -0659) were fixed in 42e637e; the earlier run's log does not mention them, and why is not known. Tried on a commit that is on no branch (cf1445b, parent 42e637e, `cargo update -p serde -p serde_core -p serde_derive -p pin-project-lite`, 8 lines of `Cargo.lock`): `scripts/ci-local.sh` passes all six jobs (504 and 483 tests, 4 + 4 engine e2e, 16 desktop, advisories ok) | `Cargo.lock`; logs `.git/ci-local/42e637e….licenses.log`, pass record `.git/ci-local/cf1445b….pass` | Medium (blocks every push under the local-CI rule) | owner: approve the wider lock update (asked 2026-12-09) |
+| The released builds (0.2.3 and the Beta 0.3.0-beta.4) still contain serde_json 1.0.151, which has three advisories (RUSTSEC-2026-0649, -0650, -0659: a `RawValue` taken from a `Map` skips validation; parsing a deeply nested `Value` can overflow the stack; a non-UTF-8 error message). `main` is fixed since 2026-12-09 (`Cargo.lock` only). Whether this code reaches the affected paths with untrusted input was not analysed | `Cargo.lock` at tag v0.2.3 | Medium until analysed (the gateway and the engine parse request JSON on loopback) | owner: ship a 0.2.4 with the new lock file, or wait for the next release |
 | RUSTSEC-2026-0543: chrono 0.4.45 reported unmaintained (a notice, not a vulnerability; no upgrade available). Excepted in `deny.toml` on 2026-11-17 at the owner's word. Still to decide: whether to move the six workspace crates that use chrono to jiff or time. That alone does not let the exception go, because rmcp 3.10.0 and schemars 1.2.2 depend on chrono too | `deny.toml` `[advisories]`; `Cargo.lock:55` | Low | owner |
 | Web tools: the Rule-of-Two gate is not wired into the agent loop, so injected web text can make a model fetch a URL carrying conversation data | `crates/engine/server/src/agent.rs` `run_inner`; gate in `crates/engine/tools/src/policy.rs` | High, only with `web_access = true` (off by default) | owner: fix before promoting web access |
 | No per-launch secret between gateway and engine; port chosen before the engine binds it | `crates/supervisor/src/engine.rs` `free_port` | Low (another local user) | owner |
@@ -85,11 +89,7 @@ Nothing half-done in the tree.
    7–9 % on prompts.
 5. Wire the Rule-of-Two gate into the agent loop (first row above).
 6. Measure on a real 8 or 16 GB machine and on Linux x86-64 (nothing here was).
-7. With the owner's approval: run `cargo update -p serde -p serde_core -p serde_derive -p
-   pin-project-lite` on the branch, add the ops-log entry for the push, run `scripts/ci-local.sh`
-   on that head, then push the branch and fast-forward `main` (no force; `website/` is untouched,
-   so the site does not redeploy).
-8. The engine roadmap ([engine/ROADMAP.md](engine/ROADMAP.md) §3) is proposed, not started: its
+7. The engine roadmap ([engine/ROADMAP.md](engine/ROADMAP.md) §3) is proposed, not started: its
    Phase 1 begins with step 6 above and includes steps 3–4. Start a phase only when the owner asks.
 
 ## How to resume
