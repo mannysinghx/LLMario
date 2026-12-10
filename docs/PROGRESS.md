@@ -11,8 +11,13 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
   "Yes, publish"): branch `desktop-monitor-speed` pushed at 4c22bd1 (local CI PASS on it), Windows
   run 48648015586 succeeded on it, and tag `v0.2.6` at 4c22bd1 is marked Latest with the macOS dmg,
   the Windows installer, the Windows command-line zip and their checksums; the download links answer
-  and the files match their checksums. Next: fast-forward `main` to the head of this branch after
-  `scripts/ci-local.sh` passes on it (covered by "Yes, publish"), then check llmario.com shows 0.2.6.
+  and the files match their checksums. `main` was fast-forwarded to 824ed24 at 13:18 PST after
+  `scripts/ci-local.sh` passed on it, and llmario.com redeployed and shows 0.2.6 (checked 13:18).
+  The commit that carries this line is a record on top of 824ed24 on branch `desktop-monitor-speed`
+  and is local only. Nothing is in flight. Open, owner decides: the Beta edition (0.3.0-beta.4) has
+  none of the 0.2.4–0.2.6 changes, the security fix included; failed questions stay in what a chat
+  sends (`requestFor`, `apps/desktop/ui/app.js`); the remote branches `desktop-monitor-speed`,
+  `desktop-chat-context-fit`, `qwen4-catalog-0.2.4` and `qwen4-thinking-planner` can be deleted.
   How it was prepared:
 - **Release 0.2.6 was prepared (2026-12-10, 13:05 PST)**
   (owner: "Yes, prepare 0.2.6", then "Yes, push and build"). Branch `desktop-monitor-speed`: bf8f845
