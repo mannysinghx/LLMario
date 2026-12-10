@@ -7,7 +7,13 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
 
 ## Where it stopped (2026-12-10)
 
-- **Latest (2026-12-10, later): release 0.2.4 is being prepared on branch `qwen4-catalog-0.2.4`
+- **Latest (2026-12-10, 09:20 PST): release v0.2.4 is published** (owner: "Yes, publish"): tag `v0.2.4`
+  at edd8fb8, marked Latest, with the macOS dmg, the Windows installer, the Windows command-line zip
+  and their checksums; the download links answer and the files match their checksums. `main` is
+  fast-forwarded to this branch after `scripts/ci-local.sh` passes on the commit that carries this
+  line, which redeploys llmario.com; the push record is in OPS_LOG, and if `main` does not contain
+  this line, that step did not happen. How it was prepared:
+- **Release 0.2.4 was prepared on branch `qwen4-catalog-0.2.4`
   (on origin at edd8fb8), at the owner's word ("Now add the catalog entry for Qwen4 and fix the home
   page wordings and compile all new executable/downloadable files").** The branch is `main` (bd907bf)
   plus a492b5a (ops log), and:
@@ -55,10 +61,9 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
     build (not listed for that reason).
   - The old local branch `release-0.2.4` (based on 0c241d8) is superseded by this branch and was left
     alone. Release notes for 0.2.4 are in `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/0.2.4/`.
-  - Next, each only at the owner's word: publish release v0.2.4 (`gh release create v0.2.4 --target
-    edd8fb8…` with the dmg, the two Windows files, the four `.sha256` files and `notes-0.2.4.md` from
-    the releases folder), then fast-forward `main` to this branch (site redeploy; the links work only
-    after the release exists), in that order.
+  - Next, only at the owner's word: nothing is pending for 0.2.4. Open from before: the Beta edition
+    (0.3.0-beta.4 is older than 0.2.4 and has the serde_json bug), tool calling and JSON mode on
+    llama.cpp, raising `TESTED_BUILD`, `reasoning_effort: "medium"` for Qwen4.
   - To resume: attach the build image (`diskutil image attach --nobrowse
     /Volumes/ARGUS5/AIPROJECTS/LLMarioBuild.sparsebundle`), `export
     CARGO_TARGET_DIR=/Volumes/LLMarioBuild/llmario-eval-architecture-0a102f/target`, `cargo test
