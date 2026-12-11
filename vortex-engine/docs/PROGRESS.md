@@ -13,8 +13,8 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 - Branch `claude/vortex-engine-llm-inference-d56b96`, local only, not pushed. Based on `main`
   9664ee1.
 - **Phase 1 is done and Gate 1 passes** on macOS and Linux (see below). Commits: 8ec516b (the
-  workspace and Phase 1), then one that removes six unused workspace dependency entries and makes
-  the CI script fail on any warning, with this record.
+  workspace and Phase 1), a2afe2d (removes six unused workspace dependency entries and makes the
+  CI script fail on any warning), then this record. The build image is detached.
 - Nothing uncommitted. Phase 2 has not been started and needs the owner's go-ahead (see "Open
   decisions").
 
@@ -47,9 +47,14 @@ On the commit, with `VORTEX_CI_CACHE=/Volumes/LLMarioBuild/vortex-ci vortex-engi
   the engine crates listed in `[workspace.dependencies]` that nothing depends on yet. Rust 1.92.0
   on the working tree had not printed them, and `-D warnings` does not turn cargo's own warnings
   into errors, so the run still passed.
-- The next commit removes those six entries and makes a leg fail on any log line that starts with
-  "warning". The run on it is recorded by the commit after it; `git log` on this file shows
-  whether that happened. Pass records are in `<git common dir>/ci-local/vortex-<sha>.pass`.
+- a2afe2d (20:07 PST): macOS arm64 PASS and Linux arm64 PASS, 56 tests passed and 0 failed on
+  each, 0 warning lines. This is the run that proves Gate 1.
+- The tightened script was then pointed at 8ec516b (`--only macos`) and failed it with 14 warning
+  lines, so the warning check works. The pass record the older script had written for 8ec516b was
+  deleted, because the current runner does not pass that commit.
+- The commit that carries this record changes documents only. `scripts/ci-local.sh` is run on it
+  after it is made; `<git common dir>/ci-local/vortex-<sha>.pass` for the head of the branch means
+  that run passed.
 
 On the working tree before the first commit, macOS arm64, Rust 1.92.0:
 
