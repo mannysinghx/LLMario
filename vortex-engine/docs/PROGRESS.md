@@ -44,8 +44,15 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   record), 2ace16f (**code**: the default KV pool size, speed step 4), f9b6328 (its record),
   9e15322 (**code**: the Metal matrix kernels again, for decode), cc50a7c (its record),
   e2a9a82 (**code**: the Metal norm and attention kernels, for decode) and the record commit
-  after it. They go out with the next approved push, after both CI scripts on the head;
-  neither CI script has run on 9af1007, 3e901a8, 2ace16f, 9e15322 or e2a9a82.
+  after it (718a394), then the record of the CI run below. They go out with the next
+  approved push, after both CI scripts on the head. **`vortex-engine/scripts/ci-local.sh`
+  passed on 718a394** (2026-12-11 15:17 to 15:19 PST, clean checkout, Rust 1.100.1), which
+  holds all five code commits: macOS 321 passed, 0 failed, 26 ignored (49 suites), Vulkan
+  tests run on MoltenVK; Linux 294 passed, 0 failed, 29 ignored (48 suites), Vulkan tests
+  run on Mesa's software driver; 0 warning lines on both. Record: `<git common
+  dir>/ci-local/vortex-718a3944527cc09d53c816107ba2d31f69791c62.pass`. The commit after it
+  changes documents only. **The repository's `scripts/ci-local.sh` has not run** on these
+  commits; it runs before the push.
 - **Gate 4** ("End-to-end integration test serves 8 concurrent streaming requests sharing a
   4k-token system prompt, verifying prefix-cache hits and clean shutdown"): **the test passes**
   on the CPU and Metal backends (macOS; CPU also on Linux) and on Vulkan through MoltenVK. It
