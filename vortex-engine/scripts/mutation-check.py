@@ -231,6 +231,19 @@ M = [
   "None => IpAddr::from([127, 0, 0, 1]),", "None => IpAddr::from([0, 0, 0, 0]),"),
  ("cli: bench counts no cached tokens", "engine-cli", CLI+"bench.rs",
   "    let cached = sum(|u| u.cached_tokens);", "    let cached = sum(|_| 0);"),
+ # Added after the first Linux run of Phase 4 (appended, so that the numbers above stay).
+ # On Linux in a sandbox that forbids io_uring, nearly every launch test notices the first.
+ ("launch: the chosen way of reading and writing the cache file is ignored", "engine-scheduler", SCH+"launch.rs",
+  "                engine: opts.io_engine,", "                engine: IoEngineKind::Platform,"),
+ ("cli: --kv-io threads is taken for the platform's own way", "engine-cli", CLI+"setup.rs",
+  'Some("threads") => IoEngineKind::ThreadPool,', 'Some("threads") => IoEngineKind::Platform,'),
+ # A driver that ends loops early (Mesa 22's llvmpipe). The measurement and the refusal at
+ # launch are only exercised on such a driver, which is the Linux leg of CI; these two are the
+ # arithmetic, which every platform tests.
+ ("vulkan: the context limit forgets the round that ends each loop", "engine-backend", BK+"vulkan/mod.rs",
+  "    context * (3 * (head_dim + 1) + 2) + 2 * (head_dim + 1) + 2", "    context * (3 * head_dim + 2) + 2 * (head_dim + 1) + 2"),
+ ("vulkan: a batch beyond the loop limit is computed", "engine-backend", BK+"vulkan/mod.rs",
+  "        if longest > u64::from(self.context) {", "        if longest > u64::from(u32::MAX) {"),
 ]
 only = set(sys.argv[1:])
 originals = {}

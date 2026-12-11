@@ -18,6 +18,7 @@ mod scheduler;
 pub use engine::{Engine, EngineHandle, EngineMetrics, ShutdownReport};
 /// The element type of stored keys and values, for [`LaunchOptions::kv_dtype`].
 pub use engine_backend::KvDtype;
+pub use engine_kv::io::IoEngineKind;
 pub use launch::{BackendChoice, EngineInfo, LaunchOptions, Launched, launch};
 pub use request::{
     Failure, FinishReason, GenerationRequest, Sampling, StreamEvent, TokenStream, Usage, Waker,

@@ -22,7 +22,8 @@
 #       engine's two threads, scheduler and speculation included)
 #   the Vulkan device tests, which `cargo test` leaves ignored: the backend's own, its parity
 #       with the CPU reference, its zero-allocation decode loop, the engine and the launcher on
-#       Vulkan, and the Gate 4 test (8 concurrent streams sharing a 4k-token prompt) on Vulkan
+#       Vulkan; and, on the Mac only, the Gate 4 test (8 concurrent streams sharing a 4k-token
+#       prompt) on Vulkan: Mesa's software driver cannot compute a context that long
 # The Linux leg also runs scripts/build-shaders.sh --check (the committed SPIR-V is what the
 # kernels' sources compile to). Vulkan on Linux is Mesa's software driver, in the image
 # vortex-ci-vulkan:<version>. On the Mac it is MoltenVK through the loader VORTEX_VULKAN_LOADER
@@ -60,6 +61,12 @@ VULKAN_STEPS=(
   'cargo test -p engine-backend --locked --lib --test vulkan_parity -- --ignored --test-threads=1'
   'cargo test --release -p engine-backend --locked --test zero_alloc -- --ignored'
   'cargo test -p engine-scheduler --locked --test launch --test devices -- --ignored'
+)
+# Gate 4 on Vulkan needs a context of 4,200 tokens. Mesa 22's llvmpipe, the Linux leg's
+# driver, ends a kernel's loops after 65,535 rounds, which is 1,235 tokens with the test
+# model; the backend refuses longer contexts there (PROGRESS, finding 21). So only the Mac
+# runs it, on MoltenVK.
+MAC_VULKAN_STEPS=(
   'cargo test -p engine-server --locked --test gate4 -- --ignored'
 )
 BREW_VULKAN_LOADER=/opt/homebrew/lib/libvulkan.dylib
@@ -136,24 +143,27 @@ run_macos() {
     || { echo "Rust $RUST_VERSION with clippy and rustfmt is not installed; run:"
          echo "  rustup toolchain install $RUST_VERSION --profile minimal --component clippy,rustfmt"
          return 1; }
-  mkdir -p "$src" "$RUNDIR/macos/home" "$CACHE/target-macos"
-  git -C "$REPO" archive "$SHA" vortex-engine | tar -xm -C "$src"
+  mkdir -p "$src" "$RUNDIR/macos/home" "$CACHE/target-macos" || return 1
+  git -C "$REPO" archive "$SHA" vortex-engine | tar -xm -C "$src" || return 1
   (
     export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}" RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
     export PATH="$CARGO_HOME/bin:$PATH" HOME="$RUNDIR/macos/home"
     export RUSTUP_TOOLCHAIN="$RUST_VERSION" CARGO_TARGET_DIR="$CACHE/target-macos"
     export CARGO_TERM_COLOR=never CARGO_INCREMENTAL=0 CI=true
-    cd "$src/vortex-engine"
-    rustc --version
+    cd "$src/vortex-engine" || exit 1
+    rustc --version || exit 1
+    # A leg is called from an `if`, where `set -e` does nothing: each step's failure has to
+    # end the leg by hand, or the steps after it would run and the last one's result would be
+    # the leg's.
     for step in "${STEPS[@]}"; do
       printf '\n==> [%s] %s\n' "$(date -u +%H:%M:%S)" "$step"
-      bash -eo pipefail -c "$step"
+      bash -eo pipefail -c "$step" || exit 1
     done
     if [ -n "$MAC_VULKAN_LOADER" ]; then
       export VORTEX_VULKAN_LOADER="$MAC_VULKAN_LOADER"
-      for step in "${VULKAN_STEPS[@]}"; do
+      for step in "${VULKAN_STEPS[@]}" "${MAC_VULKAN_STEPS[@]}"; do
         printf '\n==> [%s] %s\n' "$(date -u +%H:%M:%S)" "$step"
-        bash -eo pipefail -c "$step"
+        bash -eo pipefail -c "$step" || exit 1
       done
     else
       printf '\n==> Vulkan tests not run: no Vulkan loader on this Mac\n'
@@ -171,6 +181,7 @@ RUN rustup component add rustfmt clippy \\
  && apt-get update && apt-get install -y --no-install-recommends jq \\
  && rm -rf /var/lib/apt/lists/*
 EOF
+    docker image inspect "$IMAGE" >/dev/null 2>&1 || return 1
   fi
   if ! docker image inspect "$VULKAN_IMAGE" >/dev/null 2>&1; then
     echo "building $VULKAN_IMAGE (Mesa Vulkan drivers, glslang, spirv-tools)"
@@ -179,6 +190,7 @@ FROM $IMAGE
 RUN apt-get update && apt-get install -y --no-install-recommends \\
       mesa-vulkan-drivers libvulkan1 vulkan-tools glslang-tools spirv-tools
 EOF
+    docker image inspect "$VULKAN_IMAGE" >/dev/null 2>&1 || return 1
   fi
   docker run -d --name "$CONTAINER" \
     -v llmario-ci-cargo-home-cache:/cargo-home \
@@ -186,14 +198,16 @@ EOF
     -e CARGO_HOME=/cargo-home -e CARGO_TARGET_DIR=/target -e XDG_RUNTIME_DIR=/tmp \
     -e CARGO_TERM_COLOR=never -e CARGO_INCREMENTAL=0 -e CI=true \
     -e PATH=/cargo-home/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    "$VULKAN_IMAGE" sleep infinity >/dev/null
-  docker exec "$CONTAINER" mkdir -p /src
-  git -C "$REPO" archive "$SHA" vortex-engine | docker exec -i "$CONTAINER" tar -xm -C /src
-  docker exec "$CONTAINER" sh -c 'uname -sm; rustc --version'
+    "$VULKAN_IMAGE" sleep infinity >/dev/null || return 1
+  docker exec "$CONTAINER" mkdir -p /src || return 1
+  git -C "$REPO" archive "$SHA" vortex-engine | docker exec -i "$CONTAINER" tar -xm -C /src \
+    || return 1
+  docker exec "$CONTAINER" sh -c 'uname -sm; rustc --version' || return 1
   for step in 'scripts/build-shaders.sh --check' "${STEPS[@]}" "${VULKAN_STEPS[@]}"; do
     printf '\n==> [%s] %s\n' "$(date -u +%H:%M:%S)" "$step"
-    docker exec "$CONTAINER" bash -eo pipefail -c "cd /src/vortex-engine && $step"
+    docker exec "$CONTAINER" bash -eo pipefail -c "cd /src/vortex-engine && $step" || return 1
   done
+  printf '\n==> Gate 4 on Vulkan is not run on this driver (it ends loops early); the macOS leg runs it\n'
 }
 
 LEGS="macos linux"
@@ -208,6 +222,8 @@ for leg in $LEGS; do
   # example) do not fail a command, so any warning line in the log fails the leg here.
   warnings=$(grep -c '^warning' "$leg_log" || true)
   if [ "$warnings" != 0 ]; then result=FAIL; fi
+  # A second guard on the first: no failed test result may be in a passing leg's log.
+  if grep -q '^test result: FAILED' "$leg_log"; then result=FAIL; fi
   if [ "$result" = FAIL ]; then failed=1; fi
   vulkan="Vulkan tests run"
   if [ "$leg" = macos ] && [ -z "$MAC_VULKAN_LOADER" ]; then vulkan="Vulkan tests NOT run (no loader)"; fi

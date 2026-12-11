@@ -4,7 +4,8 @@ mod rig;
 
 use engine_core::{EngineConfig, EngineError, ModelArch};
 use engine_scheduler::{
-    BackendChoice, FinishReason, GenerationRequest, LaunchOptions, Launched, Sampling, launch,
+    BackendChoice, FinishReason, GenerationRequest, IoEngineKind, LaunchOptions, Launched,
+    Sampling, launch,
 };
 use engine_weights::Dtype;
 use rig::kit::{TinyModel, TinySpec, write_gguf};
@@ -24,6 +25,8 @@ fn small(backend: BackendChoice) -> LaunchOptions {
         backend,
         kv_memory_bytes: 4 << 20,
         kv_host_bytes: 1 << 20,
+        // The platform's own way is `io_uring` on Linux, which the CI container forbids.
+        io_engine: IoEngineKind::ThreadPool,
         ..LaunchOptions::default()
     }
 }
@@ -139,6 +142,76 @@ fn on_vulkan_with_host_memory_and_a_cache_file() {
     serves(&launched, &model, Which::Vulkan);
     assert!(launched.engine.shutdown().unwrap().is_clean());
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+/// The way of reading and writing the cache file that the options name is the one used, and
+/// one that cannot work is an error, not a quiet switch to another.
+#[test]
+fn the_cache_file_is_read_and_written_the_way_the_options_say() {
+    let model = model();
+    let dir = tempfile::tempdir().unwrap();
+    let with = |io_engine| LaunchOptions {
+        kv_dir: Some(dir.path().to_owned()),
+        kv_file_bytes: 2 << 20,
+        io_engine,
+        ..small(BackendChoice::Cpu)
+    };
+    assert_eq!(LaunchOptions::default().io_engine, IoEngineKind::Platform);
+    // `io_uring` exists on Linux only. (On Linux it works or is refused, as the sandbox
+    // decides; either way the thread pool below must not depend on it.)
+    #[cfg(not(target_os = "linux"))]
+    {
+        let err = launch(&model.path, &cfg(), &with(IoEngineKind::Uring))
+            .err()
+            .unwrap();
+        assert!(matches!(err, EngineError::Unsupported(_)), "{err}");
+        assert!(err.to_string().contains("io_uring"), "{err}");
+        // The engine that was refused leaves no cache file behind.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+    let launched = launch(&model.path, &cfg(), &with(IoEngineKind::ThreadPool)).unwrap();
+    serves(&launched, &model, Which::Cpu);
+    assert!(launched.engine.shutdown().unwrap().is_clean());
+}
+
+/// A driver that ends kernels' loops early computes no long context (Mesa 22's llvmpipe:
+/// 1,235 tokens with this model). Asked for a longer one, `launch` says so, and asked for any
+/// backend it takes the CPU. A device with no such limit serves the long context.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn a_context_the_vulkan_device_cannot_compute_is_refused() {
+    let model = write_gguf(&TinySpec {
+        max_positions: 2048,
+        ..TinySpec::small(ModelArch::Qwen25, Dtype::Q8_0)
+    });
+    let long = EngineConfig {
+        max_context: 2048,
+        ..cfg()
+    };
+    match launch(&model.path, &long, &small(BackendChoice::Vulkan)) {
+        Ok(launched) => {
+            println!("`{}` has no limit below 2,048 tokens", launched.info.device);
+            serves(&launched, &model, Which::Vulkan);
+            assert!(launched.engine.shutdown().unwrap().is_clean());
+        }
+        Err(err) => {
+            assert!(matches!(err, EngineError::Unsupported(_)), "{err}");
+            let text = err.to_string();
+            assert!(
+                text.contains("ends a kernel's loops early") && text.contains("the 2048 asked for"),
+                "{text}"
+            );
+            println!("refused: {text}");
+            // Where Vulkan is what `Auto` tries first, the CPU takes over (with a warning).
+            #[cfg(not(target_os = "macos"))]
+            {
+                let launched = launch(&model.path, &long, &small(BackendChoice::Auto)).unwrap();
+                assert_eq!(launched.info.backend, "cpu");
+                serves(&launched, &model, Which::Cpu);
+                assert!(launched.engine.shutdown().unwrap().is_clean());
+            }
+        }
+    }
 }
 
 #[test]

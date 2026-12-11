@@ -226,6 +226,66 @@ pub struct VulkanBackend {
     /// Rows of the last batch, and how many of the last were decode rows.
     last_rows: usize,
     last_decode: usize,
+    /// Set when the driver ends an invocation's loops early: the rounds it gives, and the
+    /// longest context the attention kernel computes within them. See [`LoopLimit`].
+    loop_limit: Option<LoopLimit>,
+}
+
+/// What a driver that ends loops early allows (see `shaders/vulkan/loop_selftest.comp`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct LoopLimit {
+    /// Loop rounds one invocation gets, over all its loops together.
+    rounds: u32,
+    /// The longest context, in tokens, whose attention fits in them.
+    context: u32,
+}
+
+/// Loop rounds one invocation of the attention kernel makes for a token that attends over
+/// `context` tokens. Per position: the key product twice and the value sum once, each
+/// `head_dim` rounds and the round that ends the loop, and one round of each of the two outer
+/// loops. Then the loop that clears the output, the one that scales it, and the rounds that
+/// end the two outer loops.
+///
+/// Measured on Mesa 22.3's llvmpipe, which gives 65,535 rounds: with a head of 16 elements
+/// every context up to 1,235 tokens was right and every one from 1,236 wrong, which is where
+/// this count passes 65,535.
+fn attention_loop_rounds(context: u64, head_dim: u64) -> u64 {
+    context * (3 * (head_dim + 1) + 2) + 2 * (head_dim + 1) + 2
+}
+
+impl LoopLimit {
+    /// What `rounds` allow a model whose heads have `head_dim` elements: the longest context
+    /// whose attention needs fewer rounds than the device gives.
+    fn new(rounds: u32, head_dim: u32) -> LoopLimit {
+        let (budget, head_dim) = (u64::from(rounds), u64::from(head_dim));
+        let fixed = attention_loop_rounds(0, head_dim);
+        let each = attention_loop_rounds(1, head_dim) - fixed;
+        let context = budget.saturating_sub(fixed + 1) / each;
+        LoopLimit {
+            rounds,
+            context: u32::try_from(context).unwrap_or(u32::MAX),
+        }
+    }
+
+    /// An error if a token of `batch` attends over more tokens than the device can loop over.
+    /// Computing it anyway would give a wrong result and no sign of it.
+    fn check(&self, batch: &ExecutionBatch, device: &str) -> Result<()> {
+        let longest = batch
+            .positions
+            .iter()
+            .copied()
+            .max()
+            .map_or(0, |last| u64::from(last) + 1);
+        if longest > u64::from(self.context) {
+            return Err(fault(format!(
+                "a context of {longest} tokens: the driver of `{device}` ends a kernel's loops \
+                 after {} rounds, which is enough for a context of {} tokens with this model. \
+                 The result would be wrong, so the batch is refused",
+                self.rounds, self.context
+            )));
+        }
+        Ok(())
+    }
 }
 
 impl VulkanBackend {
@@ -244,6 +304,32 @@ impl VulkanBackend {
         let core = Core::open()?;
         let calls = cfg.num_layers * CALLS_PER_LAYER + CALLS_AFTER_LAYERS;
         let gpu = Gpu::new(core.clone(), calls)?;
+        let loop_limit = match gpu.loop_budget()? {
+            None => None,
+            Some(rounds) => {
+                // The other kernels loop over one row of a matrix or one token's activations:
+                // at most two rounds an element, and a few for the blocks of a row.
+                let widest = weights.matrices().map(|m| m.cols).max().unwrap_or(0);
+                let widest = widest.max(cfg.hidden_size as usize) as u64;
+                if 2 * widest + 64 >= u64::from(rounds) {
+                    return Err(fault(format!(
+                        "the driver of `{}` ends a kernel's loops after {rounds} rounds; this \
+                         model's rows of {widest} elements need more",
+                        core.name()
+                    )));
+                }
+                let limit = LoopLimit::new(rounds, cfg.head_dim());
+                tracing::warn!(
+                    device = core.name(),
+                    rounds,
+                    longest_context = limit.context,
+                    "the Vulkan driver ends a kernel's loops early: contexts longer than \
+                     {} tokens are refused, not computed wrongly",
+                    limit.context
+                );
+                Some(limit)
+            }
+        };
 
         // The matrices the kernels multiply by: every one but the embedding table, which the
         // host looks tokens up in (unless it is also the output projection).
@@ -359,7 +445,18 @@ impl VulkanBackend {
             table_capacity,
             last_rows: 0,
             last_decode: 0,
+            loop_limit,
         })
+    }
+
+    /// The longest context this device computes, if its driver sets one below the options'
+    /// `max_context`: some drivers end a kernel's loops after a fixed number of rounds (Mesa
+    /// 22's llvmpipe does), and a longer context would come out wrong. Batches beyond it are
+    /// refused with an error.
+    pub fn context_limit(&self) -> Option<u32> {
+        self.loop_limit
+            .map(|limit| limit.context)
+            .filter(|&context| (context as usize) < self.opts.max_context)
     }
 
     /// The device's name, as its driver reports it.
@@ -656,6 +753,9 @@ impl ComputeBackend for VulkanBackend {
         let pool = self.pool()?;
         let cfg = self.weights.config();
         check_batch(batch, &self.opts, cfg.vocab_size, pool.slots())?;
+        if let Some(limit) = &self.loop_limit {
+            limit.check(batch, self.gpu.core.name())?;
+        }
         if batch.block_tables.len() > self.table_capacity {
             return Err(EngineError::Protocol(format!(
                 "execution batch: block tables of {} entries, the backend was built for {}",
@@ -725,5 +825,47 @@ impl ComputeBackend for VulkanBackend {
         // `&mut self`.
         let all = unsafe { self.bufs.logits_host.view::<f32>(self.last_decode * vocab) };
         Some(&all[d * vocab..(d + 1) * vocab])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The numbers Mesa 22.3's llvmpipe showed: 65,535 rounds, heads of 16 elements, every
+    /// context up to 1,235 tokens right and 1,236 the first wrong one.
+    #[test]
+    fn the_context_limit_is_where_llvmpipe_went_wrong() {
+        assert!(attention_loop_rounds(1235, 16) < 65_535);
+        assert!(attention_loop_rounds(1236, 16) > 65_535);
+        let limit = LoopLimit::new(65_535, 16);
+        assert_eq!((limit.rounds, limit.context), (65_535, 1235));
+        // Wider heads cost more rounds a position: a real model gets a few hundred tokens.
+        assert_eq!(LoopLimit::new(65_535, 64).context, 331);
+        assert!(attention_loop_rounds(331, 64) < 65_535);
+        assert!(attention_loop_rounds(332, 64) >= 65_535);
+        // A budget too small for anything allows no context at all.
+        assert_eq!(LoopLimit::new(30, 16).context, 0);
+        assert_eq!(LoopLimit::new(0, 16).context, 0);
+    }
+
+    #[test]
+    fn a_batch_beyond_the_limit_is_refused_and_one_at_it_is_not() {
+        let limit = LoopLimit::new(65_535, 16);
+        let mut batch = ExecutionBatch::with_capacity(8, 2, 8);
+        // Positions count from 0: position 1,234 attends over 1,235 tokens.
+        batch.positions.extend([7, 1234, 3]);
+        limit.check(&batch, "a device").unwrap();
+        batch.positions.push(1235);
+        let err = limit.check(&batch, "a device").unwrap_err().to_string();
+        assert!(
+            err.contains("a context of 1236 tokens")
+                && err.contains("65535 rounds")
+                && err.contains("1235 tokens")
+                && err.contains("`a device`"),
+            "{err}"
+        );
+        batch.positions.clear();
+        limit.check(&batch, "a device").unwrap();
     }
 }

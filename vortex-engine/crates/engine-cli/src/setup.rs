@@ -2,7 +2,7 @@
 
 use crate::args::{Opt, Parsed, flag, opt};
 use engine_core::EngineConfig;
-use engine_scheduler::{BackendChoice, EngineInfo, KvDtype, LaunchOptions};
+use engine_scheduler::{BackendChoice, EngineInfo, IoEngineKind, KvDtype, LaunchOptions};
 use engine_server::ModelSetup;
 use std::path::PathBuf;
 
@@ -55,6 +55,13 @@ pub const ENGINE_OPTS: &[Opt] = &[
     ),
     opt("kv-file-mb", "MB", "size of the cache file (default: 4096)"),
     opt("kv-dtype", "TYPE", "f16 or f32 (default: f16)"),
+    opt(
+        "kv-io",
+        "NAME",
+        "how the cache file is read and written: platform, io-uring or threads (default: \
+         platform, which is io-uring on Linux and threads elsewhere; where a sandbox forbids \
+         io-uring, as Docker does, choose threads)",
+    ),
     flag(
         "no-direct-io",
         "let the cache file go through the page cache (logged as a warning)",
@@ -117,6 +124,16 @@ impl EngineSetup {
             Some("f32") => KvDtype::F32,
             Some(other) => return Err(format!("no KV type `{other}`: there are f16 and f32")),
         };
+        let io_engine = match parsed.text("kv-io") {
+            None | Some("platform") => IoEngineKind::Platform,
+            Some("io-uring") => IoEngineKind::Uring,
+            Some("threads") => IoEngineKind::ThreadPool,
+            Some(other) => {
+                return Err(format!(
+                    "no cache-file I/O `{other}`: there are platform, io-uring and threads"
+                ));
+            }
+        };
         let launch = LaunchOptions {
             backend,
             kv_dtype,
@@ -125,12 +142,15 @@ impl EngineSetup {
             kv_dir: parsed.text("kv-dir").map(PathBuf::from),
             kv_file_bytes: megabytes(parsed, "kv-file-mb", 4096)?,
             direct_io: !parsed.has("no-direct-io"),
+            io_engine,
             extra_eos: Vec::new(),
         };
-        if parsed.has("kv-file-mb") && launch.kv_dir.is_none() {
-            return Err(
-                "`--kv-file-mb` needs `--kv-dir`: there is no cache file without it".into(),
-            );
+        for name in ["kv-file-mb", "kv-io"] {
+            if parsed.has(name) && launch.kv_dir.is_none() {
+                return Err(format!(
+                    "`--{name}` needs `--kv-dir`: there is no cache file without it"
+                ));
+            }
         }
         let model = ModelSetup {
             model: PathBuf::from(parsed.required("model")?),
@@ -221,7 +241,7 @@ mod tests {
         let s = setup(
             "--model m.gguf --tokenizer t.json --chat-template llama3 --backend cpu \
              --context 2048 --parallel 4 --kv-memory-mb 64 --kv-host-mb 8 --kv-dir /x \
-             --kv-file-mb 128 --kv-dtype f32 --no-direct-io --speculate",
+             --kv-file-mb 128 --kv-dtype f32 --kv-io threads --no-direct-io --speculate",
         )
         .unwrap();
         assert_eq!(s.model.tokenizer, Some(PathBuf::from("t.json")));
@@ -238,9 +258,16 @@ mod tests {
                 kv_dir: Some(PathBuf::from("/x")),
                 kv_file_bytes: 128 << 20,
                 direct_io: false,
+                io_engine: IoEngineKind::ThreadPool,
                 extra_eos: Vec::new(),
             }
         );
+        let io = |name: &str| {
+            setup(&format!("--model m.gguf --kv-dir /x --kv-io {name}")).map(|s| s.launch.io_engine)
+        };
+        assert_eq!(io("io-uring"), Ok(IoEngineKind::Uring));
+        assert_eq!(io("platform"), Ok(IoEngineKind::Platform));
+        assert!(io("fast").unwrap_err().contains("threads"));
     }
 
     #[test]

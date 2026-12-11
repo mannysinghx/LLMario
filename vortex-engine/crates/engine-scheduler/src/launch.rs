@@ -59,6 +59,11 @@ pub struct LaunchOptions {
     pub kv_file_bytes: u64,
     /// Bypass the page cache for the cache file. Turning it off is logged as a warning.
     pub direct_io: bool,
+    /// How the cache file is read and written. The platform's own way is `io_uring` on Linux,
+    /// which a sandbox may forbid (Docker's default seccomp profile does); the engine then
+    /// refuses to start, and the thread pool has to be chosen here. Nothing falls back by
+    /// itself.
+    pub io_engine: IoEngineKind,
     /// Tokens that end a sequence, besides the model's own.
     pub extra_eos: Vec<u32>,
 }
@@ -73,6 +78,7 @@ impl Default for LaunchOptions {
             kv_dir: None,
             kv_file_bytes: 4 << 30,
             direct_io: true,
+            io_engine: IoEngineKind::Platform,
             extra_eos: Vec::new(),
         }
     }
@@ -223,6 +229,18 @@ impl Plan<'_> {
 
     fn on_vulkan(&self) -> Result<Launched> {
         let mut backend = VulkanBackend::new(self.weights.clone(), self.backend_opts)?;
+        if let Some(limit) = backend.context_limit() {
+            // The backend refuses such batches one by one; an engine whose longer requests
+            // all fail is better not started.
+            return Err(EngineError::Unsupported(format!(
+                "the Vulkan device `{}` computes contexts of at most {limit} tokens with this \
+                 model, fewer than the {} asked for: its driver ends a kernel's loops early \
+                 (Mesa's llvmpipe 22 does). Ask for a context of {limit} tokens or fewer, or \
+                 use another backend",
+                backend.device_name(),
+                self.cfg.max_context
+            )));
+        }
         backend.alloc_kv_pool(self.tier0_blocks as usize, self.block_bytes)?;
         let store = backend
             .kv_store()
@@ -274,7 +292,7 @@ impl Plan<'_> {
                 path,
                 slots: file_blocks,
                 direct_io: opts.direct_io,
-                engine: IoEngineKind::Platform,
+                engine: opts.io_engine,
                 io_depth: 8,
                 io_threads: 4,
             }),

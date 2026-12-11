@@ -1,0 +1,32 @@
+#version 450
+// loop_selftest: how many loop rounds one invocation of a kernel gets on this device.
+//
+// Some drivers end every loop of an invocation once the invocation has gone round a fixed
+// number of times in all, whatever the loops' own conditions say (Mesa 22's llvmpipe: 65,535
+// rounds, counted over all loops together). The kernel then carries on with what it has: a
+// wrong result and no error. The backend runs this once when it starts, and refuses the
+// batches whose attention would need more rounds than the device gives.
+//
+// done[0] = how many of `count` rounds ran.
+
+layout(local_size_x = 1) in;
+
+layout(push_constant) uniform Params {
+    uint count;
+} p;
+
+layout(set = 0, binding = 0) buffer Done { uint done[]; };
+
+void main() {
+    if (gl_GlobalInvocationID.x != 0u) {
+        return;
+    }
+    uint ran = 0u;
+    uint mix = 1u;
+    for (uint i = 0u; i < p.count; i++) {
+        mix = mix * 1664525u + 1013904223u;
+        ran++;
+    }
+    done[0] = ran;
+    done[1] = mix;
+}

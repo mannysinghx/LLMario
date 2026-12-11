@@ -59,6 +59,7 @@ compile kv_store kv_store.comp
 compile paged_attention_v1 paged_attention.comp
 compile swiglu swiglu.comp
 compile half_selftest half_selftest.comp
+compile loop_selftest loop_selftest.comp
 for format in f32 f16 bf16 q4_0 q5_0 q8_0 q4_k q6_k; do
   compile "fused_dequant_gemv_$format" fused_dequant_gemv.comp "-DFORMAT=dot_$format"
 done

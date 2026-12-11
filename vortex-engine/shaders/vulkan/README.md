@@ -7,6 +7,9 @@ Vulkan compute kernels: GLSL (`.comp`), compiled ahead of time to SPIR-V in `spv
   q4_K, q6_K (one SPIR-V module per format, chosen with `-DFORMAT=`)
 - `paged_attention.comp`: `paged_attention_v1`
 - `kv_store.comp`, `swiglu.comp`, and `half_selftest.comp` (run by a test only)
+- `loop_selftest.comp`: run once when a backend starts, to learn whether the driver ends a
+  kernel's loops early (Mesa 22's llvmpipe does, after 65,535 rounds) and so how long a
+  context the attention kernel can compute on it
 
 `spv/*.spv` are committed, so building the engine needs no shader compiler:
 `crates/engine-backend/src/vulkan/gpu.rs` includes them. After changing a source, run

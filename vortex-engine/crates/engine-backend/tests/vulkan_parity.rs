@@ -159,3 +159,77 @@ fn the_store_keeps_the_pool_alive() {
     let mut driver = Driver::new(16, 4);
     driver.prompt(&mut reference, &[1, 2, 3]);
 }
+
+/// A context longer than Mesa 22's llvmpipe can loop over: 1,235 tokens with this model (see
+/// `LoopLimit` in `src/vulkan/mod.rs`). A device either computes it as the CPU reference
+/// does, or says where its limit is, computes a context of exactly that length as the
+/// reference does, and refuses one token more. It never computes one wrongly.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn a_long_context_is_right_or_refused() {
+    const LONG: usize = 1400;
+    const MOST: usize = 1536;
+    let spec = TinySpec {
+        max_positions: MOST as u32,
+        ..TinySpec::small(ModelArch::Qwen25, Dtype::Q8_0)
+    };
+    let model = write_gguf(&spec);
+    let weights = Arc::new(model.open());
+    let opts = BackendOptions {
+        max_batch_tokens: MOST,
+        max_context: MOST,
+        ..options(16, KvDtype::F16)
+    };
+    let slots = (MOST / 16) as u32;
+    let mut reference = cpu(&weights, opts, slots);
+    let mut be: VulkanBackend = device(&weights, opts, slots);
+    let limit = be.context_limit();
+    let length = limit.map_or(LONG, |limit| limit as usize);
+    assert!(
+        length >= 64,
+        "{}: a limit of {length} tokens",
+        be.describe()
+    );
+
+    let prompt = Rng::new(21).tokens(length, spec.vocab);
+    let (mut on_cpu, mut on_device) = (Driver::new(16, slots), Driver::new(16, slots));
+    on_cpu.prompt(&mut reference, &prompt);
+    let mut seq = on_device.prompt(&mut be, &prompt);
+    let diff = max_abs_diff(be.logits(0).unwrap(), reference.logits(0).unwrap());
+    assert!(
+        diff <= common::parity::LOGIT_TOLERANCE,
+        "after {length} tokens the logits differ by {diff:e}"
+    );
+    let token = on_device.result.sampled_tokens[0].1;
+    assert_eq!(token, on_cpu.result.sampled_tokens[0].1);
+
+    match limit {
+        None => println!(
+            "{}: a context of {length} tokens is within {diff:e} of the CPU reference",
+            be.describe()
+        ),
+        Some(limit) => {
+            // One token more is one more than the device can loop over.
+            on_device.build(&mut [Work {
+                seq: &mut seq,
+                tokens: &[token],
+                decode: true,
+            }]);
+            let err = be
+                .execute_batch_into(&on_device.batch, &mut on_device.result)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("ends a kernel's loops")
+                    && err.contains(&format!("a context of {} tokens", limit + 1)),
+                "{err}"
+            );
+            println!(
+                "{}: a context of {limit} tokens is within {diff:e} of the CPU reference; \
+                 {} tokens are refused: {err}",
+                be.describe(),
+                limit + 1
+            );
+        }
+    }
+}

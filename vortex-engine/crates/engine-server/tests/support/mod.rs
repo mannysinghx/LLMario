@@ -8,7 +8,9 @@ pub mod rig;
 
 use engine_backend::ModelWeights;
 use engine_core::{EngineConfig, ModelArch, Tokenizer};
-use engine_scheduler::{BackendChoice, EngineInfo, LaunchOptions, Sampling, ShutdownReport};
+use engine_scheduler::{
+    BackendChoice, EngineInfo, IoEngineKind, LaunchOptions, Sampling, ShutdownReport,
+};
 use engine_server::template::{ChatMessage, ChatTemplate};
 use engine_server::{AppState, ModelSetup};
 use engine_weights::Dtype;
@@ -208,6 +210,8 @@ impl TestServer {
             kv_host_bytes: 32 * slot,
             kv_dir: (opts.file_blocks > 0).then(|| kv_dir.path().to_owned()),
             kv_file_bytes: u64::from(opts.file_blocks) * slot,
+            // The platform's own way is `io_uring` on Linux, which the CI container forbids.
+            io_engine: IoEngineKind::ThreadPool,
             ..LaunchOptions::default()
         };
         let (state, info) = engine_server::open(&setup, &opts.cfg, launch).unwrap();

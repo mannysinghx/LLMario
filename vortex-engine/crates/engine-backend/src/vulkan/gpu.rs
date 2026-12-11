@@ -32,7 +32,13 @@ pub(super) enum Kernel {
     GemvQ8_0,
     GemvQ4K,
     GemvQ6K,
+    /// Run once when a backend starts: see [`Gpu::loop_budget`].
+    LoopSelftest,
 }
+
+/// Rounds [`Gpu::loop_budget`] asks one loop for. More than any kernel needs for a context
+/// that fits a 32-bit position table, and a few milliseconds on any device.
+pub(super) const LOOP_PROBE: u32 = 1 << 22;
 
 pub(super) struct KernelDef {
     pub(super) name: &'static str,
@@ -59,7 +65,7 @@ macro_rules! kernel {
     };
 }
 
-pub(super) const KERNELS: [KernelDef; 14] = [
+pub(super) const KERNELS: [KernelDef; 15] = [
     kernel!("fused_rmsnorm_residual", 4, 24, 1),
     kernel!("rope_inplace", 3, 16, 16),
     kernel!("kv_store", 4, 32, 64),
@@ -74,6 +80,7 @@ pub(super) const KERNELS: [KernelDef; 14] = [
     kernel!("fused_dequant_gemv_q8_0", 4, 24, 64),
     kernel!("fused_dequant_gemv_q4_k", 4, 24, 64),
     kernel!("fused_dequant_gemv_q6_k", 4, 24, 64),
+    kernel!("loop_selftest", 1, 4, 1),
 ];
 
 /// Most storage buffers any kernel binds.
@@ -745,6 +752,24 @@ impl Gpu {
         Gpu::with_kernels(core, max_calls, |k| k.spirv)
     }
 
+    /// How many loop rounds one invocation of a kernel gets on this device, if the driver ends
+    /// loops early: `shaders/vulkan/loop_selftest.comp` asks for [`LOOP_PROBE`] rounds and
+    /// says how many ran. `None`: all of them. (Mesa 22's llvmpipe gives 65,535, counted over
+    /// every loop of the invocation together, and the kernel goes on with a wrong result.)
+    pub(super) fn loop_budget(&self) -> Result<Option<u32>> {
+        let core = &self.core;
+        let done = core.alloc(8, Place::Device, true, "loop self-test")?;
+        let host = core.alloc(8, Place::Staging, true, "loop self-test")?;
+        let pass = self.pass()?;
+        pass.run(Kernel::LoopSelftest, &LOOP_PROBE, &[&done], [1, 1, 1])?;
+        pass.copy(&done, &host, 8);
+        pass.finish()?;
+        // SAFETY: the pass has finished, so nothing on the device writes the buffer; this
+        // is its only view; every bit pattern is a `u32`.
+        let ran = unsafe { host.view::<u32>(2) }[0];
+        Ok((ran != LOOP_PROBE).then_some(ran))
+    }
+
     /// As [`new`](Self::new), with each kernel's SPIR-V given by `spirv`. A module the driver
     /// refuses, or a pipeline it cannot build, is [`EngineError::ShaderCompile`].
     pub(super) fn with_kernels(
@@ -1308,6 +1333,27 @@ mod tests {
         pass.run(Kernel::Swiglu, &params, &[&a, &b], [16, 1, 1])
             .unwrap();
         pass.finish().unwrap();
+    }
+
+    /// The device either runs a long loop whole or says how far it got, and what it says is
+    /// the same twice.
+    #[test]
+    #[ignore = "needs a Vulkan device"]
+    fn the_loop_budget_of_the_device_is_measured() {
+        let core = core();
+        let gpu = Gpu::new(core.clone(), 2).unwrap();
+        let budget = gpu.loop_budget().unwrap();
+        assert_eq!(budget, gpu.loop_budget().unwrap());
+        match budget {
+            None => println!("`{}` runs a loop of {LOOP_PROBE} rounds whole", core.name()),
+            Some(rounds) => {
+                assert!(rounds < LOOP_PROBE);
+                println!(
+                    "`{}` ends an invocation's loops after {rounds} rounds",
+                    core.name()
+                );
+            }
+        }
     }
 
     /// The kernels convert half floats in integer arithmetic. This checks that on the device:
