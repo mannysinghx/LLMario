@@ -13,3 +13,21 @@ workspace = true
 [[bin]]
 name = "vortex"
 path = "src/main.rs"
+
+[dependencies]
+engine-core.workspace = true
+engine-scheduler.workspace = true
+engine-server.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+# The tests borrow engine-server's test support (a tiny model on disk and an HTTP client), which
+# needs what that crate's tests need.
+[dev-dependencies]
+engine-backend.workspace = true
+engine-kv.workspace = true
+engine-proto.workspace = true
+engine-weights.workspace = true
+safetensors.workspace = true
+tempfile.workspace = true

@@ -1,0 +1,280 @@
+//! The options `serve` and `bench` share: which model, which backend, how much memory.
+
+use crate::args::{Opt, Parsed, flag, opt};
+use engine_core::EngineConfig;
+use engine_scheduler::{BackendChoice, EngineInfo, KvDtype, LaunchOptions};
+use engine_server::ModelSetup;
+use std::path::PathBuf;
+
+pub const ENGINE_OPTS: &[Opt] = &[
+    opt(
+        "model",
+        "FILE",
+        "the model: a .gguf file, or a .safetensors file with config.json beside it",
+    ),
+    opt(
+        "tokenizer",
+        "FILE",
+        "its tokenizer.json (default: the one in the model's directory)",
+    ),
+    opt(
+        "chat-template",
+        "NAME",
+        "chatml or llama3 (default: what the model's own template shows)",
+    ),
+    opt(
+        "backend",
+        "NAME",
+        "auto, cpu, metal or vulkan (default: auto)",
+    ),
+    opt(
+        "config",
+        "FILE",
+        "engine settings as JSON; the options below override it",
+    ),
+    opt(
+        "context",
+        "TOKENS",
+        "longest sequence, prompt and reply together (default: 4096)",
+    ),
+    opt("parallel", "N", "sequences computed at once (default: 16)"),
+    opt(
+        "kv-memory-mb",
+        "MB",
+        "memory for cached keys and values (default: 1024)",
+    ),
+    opt(
+        "kv-host-mb",
+        "MB",
+        "Vulkan only: host memory between the device and the cache file (default: 256)",
+    ),
+    opt(
+        "kv-dir",
+        "DIR",
+        "a directory for the cache file; without it, blocks that leave memory are dropped",
+    ),
+    opt("kv-file-mb", "MB", "size of the cache file (default: 4096)"),
+    opt("kv-dtype", "TYPE", "f16 or f32 (default: f16)"),
+    flag(
+        "no-direct-io",
+        "let the cache file go through the page cache (logged as a warning)",
+    ),
+    flag(
+        "speculate",
+        "draft tokens from repeated text and check them in one batch",
+    ),
+    opt(
+        "log-level",
+        "LEVEL",
+        "error, warn, info or debug (default: info)",
+    ),
+];
+
+/// What the shared options say.
+#[derive(Debug, Clone)]
+pub struct EngineSetup {
+    pub model: ModelSetup,
+    pub cfg: EngineConfig,
+    pub launch: LaunchOptions,
+}
+
+fn megabytes(parsed: &Parsed, name: &str, default: u64) -> Result<u64, String> {
+    let megabytes: u64 = parsed.number_or(name, default)?;
+    megabytes
+        .checked_mul(1 << 20)
+        .ok_or_else(|| format!("`--{name} {megabytes}` is too large"))
+}
+
+impl EngineSetup {
+    pub fn from_args(parsed: &Parsed) -> Result<EngineSetup, String> {
+        let mut cfg = match parsed.text("config") {
+            Some(path) => {
+                let json = std::fs::read_to_string(path)
+                    .map_err(|e| format!("cannot read the configuration {path}: {e}"))?;
+                EngineConfig::from_json_str(&json).map_err(|e| format!("{path}: {e}"))?
+            }
+            None => EngineConfig::default(),
+        };
+        if let Some(context) = parsed.number("context")? {
+            cfg.max_context = context;
+        }
+        if let Some(parallel) = parsed.number("parallel")? {
+            cfg.max_running = parallel;
+        }
+        if parsed.has("speculate") {
+            cfg.speculation.enabled = true;
+        }
+        cfg.validate().map_err(|e| e.to_string())?;
+
+        let backend = match parsed.text("backend") {
+            None => BackendChoice::Auto,
+            Some(name) => BackendChoice::parse(name).ok_or_else(|| {
+                format!("no backend `{name}`: there are auto, cpu, metal and vulkan")
+            })?,
+        };
+        let kv_dtype = match parsed.text("kv-dtype") {
+            None | Some("f16") => KvDtype::F16,
+            Some("f32") => KvDtype::F32,
+            Some(other) => return Err(format!("no KV type `{other}`: there are f16 and f32")),
+        };
+        let launch = LaunchOptions {
+            backend,
+            kv_dtype,
+            kv_memory_bytes: megabytes(parsed, "kv-memory-mb", 1024)?,
+            kv_host_bytes: megabytes(parsed, "kv-host-mb", 256)?,
+            kv_dir: parsed.text("kv-dir").map(PathBuf::from),
+            kv_file_bytes: megabytes(parsed, "kv-file-mb", 4096)?,
+            direct_io: !parsed.has("no-direct-io"),
+            extra_eos: Vec::new(),
+        };
+        if parsed.has("kv-file-mb") && launch.kv_dir.is_none() {
+            return Err(
+                "`--kv-file-mb` needs `--kv-dir`: there is no cache file without it".into(),
+            );
+        }
+        let model = ModelSetup {
+            model: PathBuf::from(parsed.required("model")?),
+            tokenizer: parsed.text("tokenizer").map(PathBuf::from),
+            chat_template: parsed.text("chat-template").map(str::to_owned),
+            model_id: None,
+        };
+        Ok(EngineSetup { model, cfg, launch })
+    }
+}
+
+/// The log level the options ask for.
+pub fn log_level(parsed: &Parsed) -> Result<tracing::Level, String> {
+    let name = parsed.text("log-level").unwrap_or("info");
+    crate::log::level(name)
+        .ok_or_else(|| format!("no log level `{name}`: there are error, warn, info and debug"))
+}
+
+/// What was started, as lines for a person.
+pub fn describe(info: &EngineInfo, cfg: &EngineConfig, template: &str) -> String {
+    let mib = |blocks: u32| {
+        let slot = info.block_bytes.next_multiple_of(4096) as u64;
+        (u64::from(blocks) * slot) >> 20
+    };
+    let model = &info.model;
+    let mut text = format!(
+        "model:    {:?}, {} ({} layers, hidden {}, vocabulary {})\n\
+         backend:  {} ({})\n\
+         context:  {} tokens, up to {} sequences at once, chat template {template}\n\
+         KV cache: {:?}, {} tokens per block, {} blocks in memory ({} MiB)",
+        model.arch,
+        info.format,
+        model.num_layers,
+        model.hidden_size,
+        model.vocab_size,
+        info.backend,
+        info.device,
+        cfg.max_context,
+        cfg.max_running,
+        info.kv_dtype,
+        cfg.kv_block_tokens,
+        info.tier0_blocks,
+        mib(info.tier0_blocks),
+    );
+    if info.tier1_blocks > 0 {
+        text.push_str(&format!(
+            ", {} in host memory ({} MiB)",
+            info.tier1_blocks,
+            mib(info.tier1_blocks)
+        ));
+    }
+    match &info.kv_file {
+        Some(file) => text.push_str(&format!(
+            ", {} in {} ({} MiB)",
+            info.file_blocks,
+            file.display(),
+            mib(info.file_blocks)
+        )),
+        None => text.push_str(", no cache file"),
+    }
+    if cfg.speculation.enabled {
+        text.push_str("\nspeculation: on");
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::args::parse;
+
+    fn setup(line: &str) -> Result<EngineSetup, String> {
+        let parsed = parse(ENGINE_OPTS, line.split_whitespace().map(str::to_owned))?;
+        EngineSetup::from_args(&parsed)
+    }
+
+    #[test]
+    fn defaults() {
+        let s = setup("--model m.gguf").unwrap();
+        assert_eq!(s.model.model, PathBuf::from("m.gguf"));
+        assert_eq!((s.model.tokenizer, s.model.chat_template), (None, None));
+        assert_eq!(s.cfg, EngineConfig::default());
+        assert_eq!(s.launch, LaunchOptions::default());
+    }
+
+    #[test]
+    fn every_option_lands_where_it_belongs() {
+        let s = setup(
+            "--model m.gguf --tokenizer t.json --chat-template llama3 --backend cpu \
+             --context 2048 --parallel 4 --kv-memory-mb 64 --kv-host-mb 8 --kv-dir /x \
+             --kv-file-mb 128 --kv-dtype f32 --no-direct-io --speculate",
+        )
+        .unwrap();
+        assert_eq!(s.model.tokenizer, Some(PathBuf::from("t.json")));
+        assert_eq!(s.model.chat_template.as_deref(), Some("llama3"));
+        assert_eq!((s.cfg.max_context, s.cfg.max_running), (2048, 4));
+        assert!(s.cfg.speculation.enabled);
+        assert_eq!(
+            s.launch,
+            LaunchOptions {
+                backend: BackendChoice::Cpu,
+                kv_dtype: KvDtype::F32,
+                kv_memory_bytes: 64 << 20,
+                kv_host_bytes: 8 << 20,
+                kv_dir: Some(PathBuf::from("/x")),
+                kv_file_bytes: 128 << 20,
+                direct_io: false,
+                extra_eos: Vec::new(),
+            }
+        );
+    }
+
+    #[test]
+    fn a_configuration_file_is_read_and_overridden() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("engine.json");
+        std::fs::write(&path, r#"{"max_context": 1024, "max_queued": 7}"#).unwrap();
+        let line = format!("--model m.gguf --config {} --context 512", path.display());
+        let s = setup(&line).unwrap();
+        assert_eq!((s.cfg.max_context, s.cfg.max_queued), (512, 7));
+        std::fs::write(&path, r#"{"max_contxt": 1024}"#).unwrap();
+        let err = setup(&format!("--model m.gguf --config {}", path.display())).unwrap_err();
+        assert!(err.contains("max_contxt"), "{err}");
+    }
+
+    #[test]
+    fn bad_values_are_refused() {
+        for (line, what) in [
+            ("", "`--model` is required"),
+            ("--model m --backend cuda", "no backend `cuda`"),
+            ("--model m --kv-dtype f8", "no KV type `f8`"),
+            ("--model m --context 0", "max_context"),
+            ("--model m --kv-file-mb 5", "needs `--kv-dir`"),
+            ("--model m --kv-memory-mb 99999999999999999", "too large"),
+            ("--model m --config /nowhere/engine.json", "cannot read"),
+        ] {
+            let err = setup(line).unwrap_err();
+            assert!(err.contains(what), "`{line}`: {err}");
+        }
+        let parsed = parse(ENGINE_OPTS, ["--log-level".to_owned(), "loud".to_owned()]).unwrap();
+        assert!(
+            log_level(&parsed)
+                .unwrap_err()
+                .contains("no log level `loud`")
+        );
+    }
+}

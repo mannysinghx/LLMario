@@ -325,6 +325,20 @@ dependencies = [
 [[package]]
 name = "engine-cli"
 version = "0.1.0"
+dependencies = [
+ "engine-backend",
+ "engine-core",
+ "engine-kv",
+ "engine-proto",
+ "engine-scheduler",
+ "engine-server",
+ "engine-weights",
+ "safetensors",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
 
 [[package]]
 name = "engine-core"

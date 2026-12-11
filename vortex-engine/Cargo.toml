@@ -29,6 +29,7 @@ engine-core = { path = "crates/engine-core" }
 engine-kv = { path = "crates/engine-kv" }
 engine-proto = { path = "crates/engine-proto" }
 engine-scheduler = { path = "crates/engine-scheduler" }
+engine-server = { path = "crates/engine-server" }
 engine-weights = { path = "crates/engine-weights" }
 
 # Versions checked on crates.io on 2026-12-10. Every licence is MIT and/or Apache-2.0, except

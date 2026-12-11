@@ -633,6 +633,78 @@ Commands are run in `vortex-engine/` on macOS 27 (Apple M4 Max), Rust 1.92.0, de
 - Not yet checked: cleartext HTTP/2 (the feature is on; step 6 checks it with
   `curl --http2-prior-knowledge` against the real model), and anything on Linux.
 
+**Step 6, command line** (2026-12-11; `crates/engine-cli`):
+
+- `vortex serve --model <FILE> [options]` and `vortex bench --model <FILE> [options]`
+  (`vortex help serve`, `vortex help bench` list them). `args.rs`: the parser, by hand
+  (`--name value`, `--name=value`, flags; an unknown, repeated or valueless option is an
+  error, exit status 2). `setup.rs`: the options both commands share (`--tokenizer`,
+  `--chat-template`, `--backend`, `--config` for an `EngineConfig` JSON file, `--context`,
+  `--parallel`, `--kv-memory-mb`, `--kv-host-mb`, `--kv-dir`, `--kv-file-mb`, `--kv-dtype`,
+  `--no-direct-io`, `--speculate`, `--log-level`). `log.rs`: a `tracing` subscriber of about
+  60 lines that writes one line per event to standard error, so warnings are seen (no
+  `tracing-subscriber` crate). No new crate in this step; `engine-scheduler` re-exports
+  `KvDtype`.
+- `serve.rs`: `--host` (default 127.0.0.1; any other address logs a warning that there is no
+  TLS and no authentication), `--port` (default 8080; 0 takes a free one), `--model-id`.
+  Prints `listening on http://<address>` on standard output. Ctrl-C or SIGTERM stops the
+  engine, which ends the replies in flight; connections get 10 s to close; exit status 0
+  only if the engine's shutdown report is clean.
+- `bench.rs`: requests in this process, no HTTP: `--requests`, `--concurrency`,
+  `--max-tokens`, a shared system prompt (`--system-tokens N` generates one, `--system-file`
+  reads one), `--temperature`, `--seed`, `--json`, `--show-output`. After one warm-up
+  request it reports tokens per second, time to first token, the share of prompt tokens
+  served from the cache, batches, draft tokens, cache counters and a digest of all output
+  tokens (to compare two runs).
+- `cargo test -p engine-cli`: 12 unit tests and `tests/cli.rs` (4 tests, about 16 s) that run
+  the built binary on the tiny model of the server's tests: help, version and mistakes
+  (status 2, nothing on standard output); `bench` (five of six requests take the shared
+  prompt from the cache, the digest is the same on a second run and with `--speculate`,
+  another with a sampling seed, the cache file is gone); `serve` (answers on a port it
+  picked, a stream equals the reply in one piece, SIGTERM during a running stream gives exit
+  status 0, "stopped cleanly", the stream cut without `[DONE]`, the cache file gone, the port
+  closed); refusals (a port that is taken, a context the model does not have, a host name
+  instead of an address, an unknown template).
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` clean;
+  `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p engine-scheduler -p engine-server
+  -p engine-cli` clean; `cargo test --workspace`: 279 passed, 0 failed, 20 ignored.
+- **Real model** (release build; Qwen2.5-0.5B-Instruct Q4_K_M GGUF,
+  `/Volumes/ARGUS5/AIPROJECTS/vortex-models/qwen2.5-0.5b-instruct-q4_k_m.gguf`, with the
+  model's `tokenizer.json`, downloaded 2026-12-11 07:52 PST to
+  `/Volumes/ARGUS5/AIPROJECTS/vortex-models/qwen2.5-0.5b-instruct-tokenizer/`, see the ops
+  log). **The Mac was not idle** (another application at about 70 % of a core, a virtual
+  machine, 12 of 13 GB of swap in use), so the times below show that it works, not how fast
+  it is.
+  - `vortex bench --backend metal --context 8192 --requests 8 --concurrency 8 --max-tokens
+    160 --system-tokens 4000`: 8 requests of about 4,036 prompt tokens, 4,003 of them the
+    shared system prompt. 28,000 of 32,287 prompt tokens came from the cache (86.7 %: seven
+    requests reused 4,000 tokens each, 1,750 blocks), 4,279 were computed, 7 requests waited
+    for the shared prefix. 220 tokens generated in 6.44 s, first token after 4.88 s (the one
+    prefill of the system prompt, about 820 tokens/s), all eight replies ended by the model,
+    shutdown clean. The replies are sensible: each restates a rule from the system prompt.
+  - Speculation, same run with `--speculate`: the same output digest, 31 batches instead of
+    38, 196 tokens drafted and 58 accepted, 6.29 s instead of 6.44 s. Not a measured
+    speed-up: the difference is within what a busy machine does. On the CPU backend the
+    same: equal digests with and without, 153.9 s against 148.2 s.
+  - The same workload on `--backend cpu`: 148 s (first token after 135 s). See finding 19.
+  - CPU with half-float, CPU with `f32` and Metal with `f32` keys and values give the same
+    220 tokens. Metal with half floats (the default) gives the same for seven replies and
+    another word from the eleventh token of one reply, where two rules of the generated
+    prompt fit the question equally. Recorded under finding 10.
+  - `vortex serve --backend metal --port 0 --kv-dir <scratch> --kv-file-mb 256`, my own
+    process on a loopback port the system picked, about one minute: `/health` over HTTP/1.1;
+    `/v1/models` and a streamed chat over cleartext HTTP/2 (`curl --http2-prior-knowledge`
+    reports HTTP version 2; the stream ends with a usage chunk and `[DONE]`); "What is the
+    capital of France?" answered "The capital of France is Paris." with `finish_reason` stop;
+    a `stop` string cut "1, 2, 3, 4, " before the 5; a request with `tools` got the 400; a
+    repeated system prompt showed 16 cached tokens; `/metrics` agreed; SIGTERM gave exit
+    status 0 and "stopped cleanly", and the cache file was gone.
+- Known small differences from OpenAI's API, by design or left as they are: a reply ended by a
+  `stop` string reports the completion tokens the engine computed, which can be one or two
+  more than the text shows, and the engine's own counters call that request cancelled; no
+  default system message is added; the `model` field of a request is not checked, since one
+  model is loaded.
+
 ## In flight / interrupted
 
 **Phase 4 is in progress** (owner, 2026-12-11: "Yes, start Phase 4", on the plan below; the
@@ -665,7 +737,8 @@ The approved plan, in order. A step is done when it says so here.
    text, written by hand; no `opentelemetry`), `GET /v1/models`, `GET /health`. Built-in ChatML
    and Llama-3 chat templates, picked from the model's own template text. Unsupported request
    fields are a 400. HTTP/1.1 and cleartext HTTP/2 on `127.0.0.1` by default, no TLS.
-6. `engine-cli`: `vortex serve` and `vortex bench`, hand-written argument parser. Real-model
+6. **Command line: done** (see "Phase 4" under "Done and verified"). As planned:
+   `engine-cli`: `vortex serve` and `vortex bench`, hand-written argument parser. Real-model
    check with the Qwen GGUF and its `tokenizer.json`.
 7. Gate 4 test (8 concurrent streaming requests sharing a system prompt of at least 4,000
    tokens, over a loopback socket, on a tiny synthetic model: every stream ends with `[DONE]`
@@ -736,6 +809,13 @@ metadata, TLS, tool calling.
     gate as written, on the parity tests (what is implemented); or make `f32` the default
     (twice the KV memory); or state the gate for real models as 1e-3 with `f32` storage and a
     looser bound with half floats.
+    **Seen end to end on 2026-12-11** (`vortex bench`, Qwen2.5-0.5B, eight greedy replies
+    after a 4,000-token system prompt): the CPU backend with half floats, the CPU backend
+    with `f32` and Metal with `f32` produce the same 220 tokens; Metal with half floats
+    produces the same for seven replies and a different word from the eleventh token of the
+    eighth, at a point where the prompt leaves two continuations about equally likely. So
+    "the same token at every step" holds on the short prompts of the parity test and not
+    always after a long one.
 11. **Metal and Vulkan kernels are correct, not fast** (medium; performance work, not gate work).
     `fused_dequant_gemv` uses one thread per output element and decodes the weight row again
     for every token of a prefill batch; f32/f16/bf16 weights are read a byte at a time so an
@@ -821,6 +901,14 @@ metadata, TLS, tool calling.
     package. Without it the server could not name the `Stream` trait its streaming reply
     implements.
 
+19. **Speed, as first seen through `vortex bench`** (medium; performance work nobody has
+    asked for yet; the owner's goal is an engine that is world-class on memory and CPU).
+    Qwen2.5-0.5B, 4,279 prompt tokens computed, on a Mac that was busy with other work, so
+    the numbers are rough: Metal about 820 prompt tokens/s and 8 sequences decoding at about
+    145 tokens/s together; the CPU backend about 32 prompt tokens/s and 1.5 tokens/s over the
+    whole run. The CPU backend is the numerical reference of Phase 3: it computes on one
+    thread. Finding 11 says the same of the GPU kernels. Nothing in Phase 4 changes either.
+
 ## Next steps, in order
 
 1. Done 2026-12-11 06:25 PST: Phase 3 pushed to the branch on origin (56f5cbe). The record
@@ -873,6 +961,17 @@ VORTEX_TEST_MODEL=<file.gguf> cargo test --release -p engine-backend \
     --test real_model_parity -- --ignored --nocapture [metal|vulkan]   # a backend against CPU on a real file
 cargo build --release -p engine-backend --example real_model
 scripts/compare-llamacpp.py --model <file.gguf> --kv f32 [--backend metal|vulkan]   # needs llama-server; see its header
+# Phase 4
+cargo test -p engine-scheduler -p engine-server -p engine-cli
+cargo test -p engine-scheduler --test launch --test devices -- --ignored   # Vulkan; needs the loader variable above
+cargo build --release -p engine-cli            # the binary is target/release/vortex
+M=/Volumes/ARGUS5/AIPROJECTS/vortex-models
+target/release/vortex bench --model $M/qwen2.5-0.5b-instruct-q4_k_m.gguf \
+    --tokenizer $M/qwen2.5-0.5b-instruct-tokenizer/tokenizer.json \
+    --context 8192 --requests 8 --concurrency 8 --max-tokens 160 --system-tokens 4000 [--speculate] [--json]
+# Starts a server (a port: ask the owner first unless it is --port 0 for a short check). Ctrl-C stops it.
+target/release/vortex serve --model $M/qwen2.5-0.5b-instruct-q4_k_m.gguf \
+    --tokenizer $M/qwen2.5-0.5b-instruct-tokenizer/tokenizer.json --port 0
 ```
 
 The image `vortex-ci-vulkan:1.100.1` is local, not in a registry. To rebuild it:
