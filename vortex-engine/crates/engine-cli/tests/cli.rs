@@ -17,8 +17,45 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
+/// Runs `vortex` to its end. A command that should have ended and did not (a server that
+/// started when it should have refused to) is stopped and fails the test.
 fn run(args: &[&str]) -> Output {
-    vortex().args(args).output().expect("run vortex")
+    run_within(args, Duration::from_secs(120))
+}
+
+fn run_within(args: &[&str], limit: Duration) -> Output {
+    let mut child = vortex()
+        .args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("run vortex");
+    fn collect(mut pipe: impl Read + Send + 'static) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut all = Vec::new();
+            let _ = pipe.read_to_end(&mut all);
+            all
+        })
+    }
+    let stdout = collect(child.stdout.take().unwrap());
+    let stderr = collect(child.stderr.take().unwrap());
+    let deadline = Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("`vortex {}` did not end", args.join(" "));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    Output {
+        status,
+        stdout: stdout.join().unwrap(),
+        stderr: stderr.join().unwrap(),
+    }
 }
 
 #[test]
@@ -390,7 +427,8 @@ fn serve_refuses_what_it_cannot_do() {
             "4",
         ];
         all.extend(args);
-        let out = run(&all);
+        // A refusal comes at once; a server that started instead is not left running for long.
+        let out = run_within(&all, Duration::from_secs(20));
         assert_eq!(out.status.code(), Some(2), "{all:?}: {}", text(&out.stderr));
         assert!(
             text(&out.stderr).contains(what),

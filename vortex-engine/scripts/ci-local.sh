@@ -18,8 +18,11 @@
 #   cargo test --workspace --locked
 #   cargo test --release -p engine-backend --locked --test zero_alloc   (the decode loop allocates
 #       nothing; Metal's count is only asserted in a release build)
+#   cargo test --release -p engine-scheduler --locked --test zero_alloc   (the same for the
+#       engine's two threads, scheduler and speculation included)
 #   the Vulkan device tests, which `cargo test` leaves ignored: the backend's own, its parity
-#       with the CPU reference, and its zero-allocation decode loop
+#       with the CPU reference, its zero-allocation decode loop, the engine and the launcher on
+#       Vulkan, and the Gate 4 test (8 concurrent streams sharing a 4k-token prompt) on Vulkan
 # The Linux leg also runs scripts/build-shaders.sh --check (the committed SPIR-V is what the
 # kernels' sources compile to). Vulkan on Linux is Mesa's software driver, in the image
 # vortex-ci-vulkan:<version>. On the Mac it is MoltenVK through the loader VORTEX_VULKAN_LOADER
@@ -51,10 +54,13 @@ STEPS=(
   'cargo clippy --workspace --all-targets --locked -- -D warnings'
   'cargo test --workspace --locked'
   'cargo test --release -p engine-backend --locked --test zero_alloc'
+  'cargo test --release -p engine-scheduler --locked --test zero_alloc'
 )
 VULKAN_STEPS=(
   'cargo test -p engine-backend --locked --lib --test vulkan_parity -- --ignored --test-threads=1'
   'cargo test --release -p engine-backend --locked --test zero_alloc -- --ignored'
+  'cargo test -p engine-scheduler --locked --test launch --test devices -- --ignored'
+  'cargo test -p engine-server --locked --test gate4 -- --ignored'
 )
 BREW_VULKAN_LOADER=/opt/homebrew/lib/libvulkan.dylib
 

@@ -22,6 +22,7 @@ import os
 import pathlib
 import re
 import platform
+import signal
 import subprocess
 import sys
 
@@ -178,9 +179,11 @@ M = [
  ("engine: sampled rows take the likeliest token", "engine-scheduler", SCH+"engine.rs",
   "Some((logits, token)) => *token = sampler.sample(logits, *how),",
   "Some((logits, token)) => {\n                let _ = (&mut *sampler, how);\n                *token = crate::sampler::Sampler::greedy(logits);\n            }"),
- ("engine: a failed batch is treated as computed", "engine-scheduler", SCH+"engine.rs",
-  "    if let Err(e) = backend.execute_batch_into(&job.batch, &mut job.result) {\n        job.error = Some(e);",
-  "    if let Err(e) = backend.execute_batch_into(&job.batch, &mut job.result) {\n        let _ = e;"),
+ # Dropping the error on the execution thread instead is not noticed, and need not be: the
+ # result of a batch that failed does not answer the batch, which the scheduler checks too.
+ ("scheduler: a batch that failed is treated as computed", "engine-scheduler", SCH+"scheduler.rs",
+  "            Some(e) => Some(e.to_string()),\n            None => job\n                .result",
+  "            Some(_) => None,\n            None => job\n                .result"),
  ("launch: the cache file takes a fixed name in the directory it is given", "engine-scheduler", SCH+"launch.rs",
   'dir.join(format!("vortex-kv-{}-{n}.bin", std::process::id()))', '{\n                let _ = n;\n                dir.join("kv_cache.bin")\n            }'),
  ("launch: less KV memory than one sequence needs is accepted", "engine-scheduler", SCH+"launch.rs",
@@ -279,8 +282,17 @@ try:
                     record(f"M{n:02} NOT RUN (the kernel did not compile: {' '.join(last)[:120]}): {name}")
                     continue
             tests = VULKAN_TESTS if needs in ("vulkan", "glsl") else []
-            r = subprocess.run(["cargo", "test", "-p", crate, "--no-fail-fast", *tests], cwd=root, env=env, capture_output=True, text=True, timeout=900)
-            text = r.stdout + r.stderr
+            # In a session of its own, so that a test run that hangs can be stopped with
+            # everything it started (a test binary, a server under test).
+            run = subprocess.Popen(["cargo", "test", "-p", crate, "--no-fail-fast", *tests], cwd=root, env=env,
+                                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, start_new_session=True)
+            try:
+                text, _ = run.communicate(timeout=900)
+            except subprocess.TimeoutExpired:
+                os.killpg(run.pid, signal.SIGKILL)
+                run.communicate()
+                record(f"M{n:02} HUNG (the tests did not end in 15 minutes; they were stopped): {name}")
+                continue
         finally:
             (root / f).write_text(src)
             if needs == "glsl":

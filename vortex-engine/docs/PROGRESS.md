@@ -705,6 +705,70 @@ Commands are run in `vortex-engine/` on macOS 27 (Apple M4 Max), Rust 1.92.0, de
   default system message is added; the `model` field of a request is not checked, since one
   model is loaded.
 
+**Step 7, the Gate 4 test** (2026-12-11; `crates/engine-server/tests/gate4.rs`):
+
+- The test: a server on a real loopback socket (tiny Qwen-shaped model, a tokenizer that
+  makes one token of every byte, context 4,608, prefill chunk 512 as in the specification,
+  512 blocks of KV memory and 512 of cache file, where eight private copies of the prompt
+  would need 2,056). Eight client threads, released together by a barrier, each send a
+  streaming request with the same system prompt of **4,129 tokens** and a question of their
+  own; four are greedy and four sampled with their own seed. Checked:
+  - every stream ends with `[DONE]`, and its text, finish reason and usage are those of the
+    same request computed alone by a fresh backend of the same kind (the whole prompt as one
+    batch, then one token per batch, no cache);
+  - the eight overlapped in time, and the replies are not all one text;
+  - prefix-cache hits: one request reports 0 cached prompt tokens and the other seven report
+    4,144 each (259 blocks: the prompt and the template's opening); 1,813 blocks were found
+    cached (7 x 259); 4,583 of the 33,599 prompt tokens were computed, in 33 batches; no
+    sequence was preempted; `/metrics` shows the same numbers;
+  - clean shutdown: the report is clean (no fault, no leak, no I/O error, the execution
+    thread joined; the control thread is joined by the call that returns the report), no
+    sequence, block or slot is in use, nothing is pending, the cache file is gone and the
+    port refuses connections.
+- `cargo test -p engine-server --test gate4`: 2 passed (CPU 3.7 s, Metal 0.9 s), 1 ignored;
+  with `VORTEX_VULKAN_LOADER=/opt/homebrew/lib/libvulkan.dylib ... -- --ignored`: the Vulkan
+  one passes (MoltenVK, 15 s). The numbers above are the same on all three backends.
+- **What the test found.** One of the eight replies ended inside a multi-byte character, and
+  the server never sent the bytes the stream decoder was holding back. Fixed:
+  `StreamDecoder::finish` (`engine-core/src/tokenizer.rs`) returns what is held at the end
+  of a sequence, as U+FFFD like one-shot decoding, and the server sends it (through the stop
+  matcher). A unit test cuts an emoji after 1, 2 and 3 of its 4 bytes.
+- **The compute backend is optimized in debug builds**: `[profile.dev.package.engine-backend]
+  opt-level = 2` in `Cargo.toml` (debug assertions and overflow checks stay on). Measured
+  first: unoptimized, the CPU variant of the gate test took 145 s, nearly all of it the
+  backend computing 4,000-token prompts; optimized it takes 3.7 s, and `cargo test
+  --workspace` takes 41 s. Finding 20 has what this changes for the older tests.
+- **Tests that had passed for the wrong reason.** With the backend fast, a reply of 400
+  tokens is over in about 40 ms, and four tests that needed a request to be still running
+  (a client hanging up, shutdown with replies in flight, a full queue, SIGTERM in the CLI
+  test) had only caught one in flight because the debug build was slow; one of them began to
+  fail. They now use a greedy reply of 4,500 tokens in a 4,608-token context, which runs for
+  about a second (`ServerOpts::long_context`, `LONG_REPLY`), and assert that nothing had
+  completed when they acted.
+- New test `a_client_that_leaves_while_its_request_waits_is_noticed`: a stream whose request
+  is still queued notices its client has gone at its next check (250 ms) and the request is
+  cancelled without ever being computed.
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` clean;
+  `cargo test --workspace`: 283 passed, 0 failed, 21 ignored; the Vulkan-only tests of
+  `engine-backend`, `engine-scheduler` and `engine-server` and the release-build allocation
+  tests of `engine-backend` and `engine-scheduler` pass.
+
+- **Mutation check, Phase 4** (`scripts/mutation-check.py 54 ... 87`, 34 mutations of the
+  rollback, the scheduler, speculation, the sampler, the launcher, the server and the command
+  line): **34 caught, 0 not caught.** Along the way:
+  - "the execution thread drops a batch's error" was not noticed by any test, and need not
+    be: the result of a failed batch does not answer the batch, and the scheduler checks that
+    as well, so the requests fail either way. The mutation in the list is now the
+    scheduler's side ("a batch that failed is treated as computed"), which two tests catch.
+  - "serve listens on every interface by default" made the test run hang, and the script's
+    time limit stopped `cargo` but not the server the test had started; it stayed up on all
+    interfaces for about 16 minutes until I stopped it (ops log, 2026-12-11 08:27). The
+    script now stops a hung run with everything it started and reports it as HUNG, and the
+    command-line tests give a `vortex` that should refuse 20 s to end. Rerun: caught by two
+    tests.
+  - The mutation that makes a waiting stream ignore a vanished client was the reason for the
+    new test above.
+
 ## In flight / interrupted
 
 **Phase 4 is in progress** (owner, 2026-12-11: "Yes, start Phase 4", on the plan below; the
@@ -908,6 +972,12 @@ metadata, TLS, tool calling.
     145 tokens/s together; the CPU backend about 32 prompt tokens/s and 1.5 tokens/s over the
     whole run. The CPU backend is the numerical reference of Phase 3: it computes on one
     thread. Finding 11 says the same of the GPU kernels. Nothing in Phase 4 changes either.
+
+20. **Debug builds now optimize `engine-backend`** (owner may veto; one stanza in
+    `Cargo.toml`). Every debug test that computes now runs the optimized kernels, the Phase 3
+    parity tests included. Floating-point results do not depend on the optimization level in
+    Rust, and all of them still pass; the release-build tests in CI are unchanged. Removing
+    the stanza puts everything back and makes the CPU gate test take about 2.5 minutes.
 
 ## Next steps, in order
 
