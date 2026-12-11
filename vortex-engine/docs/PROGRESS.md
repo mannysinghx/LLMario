@@ -37,9 +37,11 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   989ed70, 8f70773, 3c69e23, e86201d, 1c2bebb the seven steps; e345c64 the mutation check and
   CI steps; b1267ec a record; ea3cbf0 what the first run on Linux found; f3fd0d0 a record).
   `git ls-remote` shows the branch at f3fd0d0 and `main` unchanged at 9664ee1. **Local, not
-  pushed:** 1327f8f (the record of that push, documents only) and the commit after it (the
-  gate verdicts, `scripts/bench-llamacpp.py` and the benchmark record; no engine code). They
-  go out with the next approved push, after both CI scripts on the head.
+  pushed:** 1327f8f (the record of that push, documents only), 7438c6a (the gate verdicts,
+  `scripts/bench-llamacpp.py` and the benchmark record), b07655e (finding 22, Qwen4),
+  9af1007 (**code**: the Metal attention kernel in segments, speed step 1) and the record
+  commit after it. They go out with the next approved push, after both CI scripts on the
+  head; neither CI script has run on 9af1007.
 - **Gate 4** ("End-to-end integration test serves 8 concurrent streaming requests sharing a
   4k-token system prompt, verifying prefix-cache hits and clean shutdown"): **the test passes**
   on the CPU and Metal backends (macOS; CPU also on Linux) and on Vulkan through MoltenVK. It
@@ -975,13 +977,15 @@ Read from the kernels, as likely causes, **not yet tested one by one**:
   again for every one of its 512 tokens; a one-token call on a 4,864-column row is 896 threads
   each walking the row alone (170 microseconds a call against 50 for the wider matrices).
 
-### The plan for speed (proposed 2026-12-11; the owner has not yet said yes to it)
+### The plan for speed (owner, 2026-12-11: "Speed work first", asked whether to do it before Qwen4 support)
 
 Metal first, because it is the backend that can be measured here; each step keeps the Gate 3
 parity tests green, gets its mutations, and ends with the benchmark above run again.
 
-1. Attention kernel: one pass over the keys (a running maximum), a token's context spread
-   over several thread groups with a small combining step, loops over constants.
+1. **Done in a first form (9af1007, see below).** Attention kernel: one pass over the keys
+   (a running maximum), a token's context spread over several thread groups with a small
+   combining step. Left for later: a kernel that computes several query tokens against a
+   block of keys at once (prefill attention is still 193 ms a pass at a 3,300-token context).
 2. Matrix kernel for prefill: decode a block of weights once and apply it to a tile of tokens.
 3. Matrix kernel for decode: a long row shared out across a SIMD group.
 4. Default cache size from `--context` x `--parallel` (memory).
@@ -989,10 +993,65 @@ parity tests green, gets its mutations, and ends with the benchmark above run ag
    about), parity run on MoltenVK and llvmpipe.
 6. CPU reference backend on several threads, still the numerical reference.
 
+### Step 1: the Metal attention kernel in segments (2026-12-11, commit 9af1007, local)
+
+`shaders/metal/paged_attention.metal` now holds `paged_attention_v2` and
+`paged_attention_combine` (its header describes the arithmetic); `metal/mod.rs` has the cut
+(`Segments::for_batch`), the partial-results buffer (two segments for every token of the
+largest batch: 4.3 MiB for this model at the default batch) and the second kernel call;
+`metal/gpu.rs` the kernel list. Vulkan and the CPU reference are untouched.
+
+Checked on 9af1007's code (macOS, working tree):
+
+- `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets -- -D warnings`
+  clean; `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p engine-backend` clean.
+- `cargo test --workspace`: **289 passed, 0 failed, 24 ignored** (286 before; the three new
+  ones are the long-context parity test and two unit tests of the cut).
+- New `long_contexts_are_attended_in_segments` (`tests/metal_parity.rs`): 602-token prompts in
+  one batch, one-token decode steps, rows of long and short context in one batch, heads of 16
+  and 64 dimensions, both pool types and block sizes. Largest logit difference 3.7e-5.
+- Real model (`VORTEX_TEST_MODEL=...qwen2.5-0.5b-instruct-q4_k_m.gguf cargo test --release
+  -p engine-backend --test real_model_parity -- --ignored --nocapture metal`): `f32` keys and
+  values 4.15e-5 (4.4e-5 before), half floats 5.86e-3 (5.5e-3 before; finding 10), same token
+  at 13 of 13 steps.
+- `cargo test --release -p engine-scheduler --locked --test zero_alloc`: 1 passed.
+- Mutations (`scripts/mutation-check.py 33 34 35 36 37 92 93 94 95 96 97`): **11 caught, 0
+  not caught**; sources restored. Six are new (92 to 97); 97 is caught by the unit tests only
+  (the kernel itself does not need a segment to be whole blocks).
+- `vortex bench`, one request with a 4,003-token system prompt: the same output digest as
+  before the change (`8c6a66770947a7cb`).
+- **Not run:** either CI script (they run before a push), the Linux leg, the Vulkan tests
+  (no Vulkan or shared code changed).
+
+Benchmark again (11:50 to 11:52 PST, same command, GPU only, medians of 3 alternating runs;
+compute scaled 10.6x over 12 processes just before, memory pressure normal):
+
+| Workload | Measure | vortex before | vortex now | llama.cpp now |
+| :--- | :--- | ---: | ---: | ---: |
+| single | prompt tokens/s | 863 | 1,231 | 10,854 |
+| | decode tokens/s at that context | 19.4 | 90.8 | 331.2 |
+| shared | wall time | 12.21 s | 5.95 s | 4.35 s |
+| | first token, median / last | 5.20 / 5.20 s | 3.56 / 3.56 s | 1.81 / 3.27 s |
+| shared-again | wall time | 7.55 s | 2.68 s | 1.41 s |
+| | generated tokens/s, all 8 | 120.7 | 345.7 | 687.7 |
+| short | generated tokens/s, all 8 | 197 | 196 | 422 |
+| memory | | 871 MiB | 769 MiB | 1,496 MiB |
+
+The footprint fell by 100 MiB; why was not looked into (the old kernel kept 256 floats of
+private memory for every thread, which is a guess, not a finding).
+
+Profile again (the temporary patch, applied by a script for the build and restored straight
+after; never committed): attention is 2.4 ms of a decode pass at a 4,040-token context (41.6
+before) and 13 ms rising to 193 ms of a 512-token prefill pass (32 rising to 479). **The
+matrix kernel is now the larger part of both**: 288 ms of every prefill pass and 7.8 ms of
+every decode pass. Rounds of 64, 128 and 256 positions and one, two or four segments a
+token were tried: prefill attention moved by under 20 %, decode attention was best at 64.
+
 ## In flight / interrupted
 
-**Nothing is in flight.** Phase 4's work is done and pushed; the speed work (see "After
-Phase 4: speed") has a benchmark and a profile and waits for the owner's word on its plan.
+**Nothing is in flight.** Phase 4's work is done and pushed. The speed work (see "After
+Phase 4: speed") is approved ("Speed work first"); its step 1 is done and committed locally,
+step 2 (the matrix kernel for prefill) is next and not started.
 (Owner, 2026-12-11:
 "Yes, start Phase 4", on the plan below; the
 approval covers adding the `tokio` and `axum` crates and downloading Qwen2.5-0.5B-Instruct's
@@ -1250,8 +1309,10 @@ metadata, TLS, tool calling.
    `vortex-engine/` needs both CI scripts on the new head before it is pushed.
 4. Owner: the Phase 4 decisions listed in findings 18, 20 and 21, and whether Gate 4 is
    called passed with Vulkan proven on MoltenVK only.
-5. **Next: the speed plan** in "After Phase 4: speed", step 1 first (the Metal attention
-   kernel), once the owner says yes to the plan. After each step: `cargo test --workspace`,
+5. **Next: step 2 of the speed plan** in "After Phase 4: speed" (the Metal matrix kernel for
+   prefill: decode a block of weights once and apply it to a tile of tokens), then step 3.
+   Qwen4 support (finding 22) comes after the speed work, by the owner's choice. After each
+   step: `cargo test --workspace`,
    the Metal and Vulkan parity tests, the mutation check for the changed kernel, and
    `scripts/bench-llamacpp.py` again on a free machine.
 6. If asked for: an AVX2 or AVX-512 path (finding 13); matrices split across buffers for
