@@ -8,18 +8,18 @@ are logged in the repository's [docs/OPS_LOG.md](../../docs/OPS_LOG.md).
 "Standalone workspace"). It is not a member of the root workspace and shares no code with the
 existing engine under `crates/engine/`; two files were ported from it by copying (see Phase 1).
 
-## Where it stopped (2026-12-10)
+## Where it stopped (2026-12-10, after Phase 2)
 
-- Branch `claude/vortex-engine-llm-inference-d56b96`, based on `main` 9664ee1. It is pushed to
-  origin (owner, 2026-12-10: "Yes, run CI and push") once `scripts/ci-local.sh` and
-  `vortex-engine/scripts/ci-local.sh` both pass on the head; `git ls-remote origin
-  refs/heads/claude/vortex-engine-llm-inference-d56b96` equal to the local head means that
-  happened. No pull request is open, and the branch is not merged into `main`.
-- **Phase 1 is done and Gate 1 passes** on macOS and Linux (see below). Commits: 8ec516b (the
-  workspace and Phase 1), a2afe2d (removes six unused workspace dependency entries and makes the
-  CI script fail on any warning), then this record. The build image is detached.
-- Nothing uncommitted. Phase 2 has not been started and needs the owner's go-ahead (see "Open
-  decisions").
+- Branch `claude/vortex-engine-llm-inference-d56b96`, based on `main` 9664ee1. Origin has it at
+  80106f0 (Phase 1). **Phase 2 is committed locally and not pushed**: 82ede8f (the code) and the
+  commit that carries this record (documents and `scripts/mutation-check.py`). Pushing needs the
+  owner's word; before it, `scripts/ci-local.sh` and `vortex-engine/scripts/ci-local.sh` must
+  both pass on the head. No pull request is open, and the branch is not merged into `main`.
+- **Phase 1 is done and Gate 1 passes. Phase 2 is done and Gate 2 passes** on macOS and Linux
+  with the thread-pool I/O engine. The `io_uring` engine is built and linted on Linux but has
+  never run: see "Open findings" 1.
+- Nothing uncommitted. Phase 3 has not been started and needs the owner's go-ahead. The build
+  image is detached.
 
 ## Done and verified
 
@@ -81,32 +81,210 @@ On the working tree before the first commit, macOS arm64, Rust 1.92.0:
 block sizes (`crates/engine/core/src/dtype.rs`) and the GGUF header parser
 (`crates/engine/formats/src/gguf.rs`). Differences are listed at the top of each new file.
 
+### Phase 2: paged KV cache and protocol
+
+Owner's decisions for this phase (2026-12-10: "go with your recommendations for three picks an
+start phase 2"), which settle the first three "open decisions" of the Phase 1 record:
+
+1. **Direct I/O is used for the KV spill file only.** Model weights stay memory-mapped as in
+   Phase 1, so the zero-copy mapping that Metal uses is untouched. Timed against buffered I/O
+   below.
+2. **The block hash is XXH3-128, as specified, with a salt mixed in.** One user: the fixed
+   `HashDomain::SINGLE_USER_SALT`. A shared server gives each user a secret salt, and caches
+   with different salts share nothing.
+3. **Blocks are 16 tokens by default; 32 is a setting** (`KvConfig::block_tokens`).
+
+| Piece | Where | Proved by |
+|---|---|---|
+| Lock-free SPSC ring (Lamport; cache-padded counters; capacity rounded up to a power of two) | `engine-proto/src/spsc.rs` | 6 unit tests; `tests/two_threads.rs`: 2,000,000 values through a 64-slot ring arrive once and in order |
+| `ExecutionBatch`, `ExecutionResult` (the fields of §5.2), row layout, `push_row`, `validate` | `engine-proto/src/batch.rs` | 6 unit tests; `two_threads.rs`: batches and results recycled between two threads keep their buffers |
+| `EngineError::KvExhausted`, `EngineError::Protocol` | `engine-core/src/error.rs` | 1 unit test extended |
+| `BlockMeta`: 64 bytes, align 64, every offset of §5.1 asserted at compile time | `engine-kv/src/meta.rs` | const assertions, 3 unit tests |
+| Chained, salted XXH3-128 | `engine-kv/src/hash.rs` | 6 unit tests, one against the published XXH3-128 of the empty input |
+| Prefix index (fixed size, open addressing, backward-shift deletion) | `engine-kv/src/index.rs` | 3 unit tests, one against a `HashMap` model |
+| Leaf-first LRU heap per tier (depth descending, then tick ascending) | `engine-kv/src/heap.rs` | 3 unit tests |
+| Aligned pools, `Tier0Store`, `HostTier0` (unified, and a stand-in for device memory) | `engine-kv/src/pool.rs` | 6 unit tests |
+| `kv_cache.bin`: 4 KiB header, 4 KiB-aligned slots, Direct I/O, locked, refuses foreign files, deleted with its owner | `engine-kv/src/io/mod.rs` | `tests/io_engines.rs` (5 tests) |
+| I/O engines: thread pool (`pread`/`pwrite`), `io_uring` (Linux) | `engine-kv/src/io/threadpool.rs`, `uring.rs` | `tests/io_engines.rs`; the `io_uring` tests are `#[ignore]`d |
+| `KvCache`: sequences, prefix sharing, merge at seal, copy-on-write, forks | `engine-kv/src/cache.rs` | `tests/gate2_sharing.rs` (8 tests) |
+| Tiers, eviction, NVMe spill and restore, watermarks | `engine-kv/src/tiering.rs` | `tests/gate2_nvme.rs` (13 tests) |
+| `KvCache::audit`: every slot, pin, index entry and heap entry recomputed and compared | `engine-kv/src/audit.rs` | used after every step of the stress tests |
+| No allocation after construction | whole crate | `tests/zero_alloc.rs`: a counting allocator, 30,000 loop steps, twice |
+| Direct I/O against buffered I/O | `engine-kv/examples/spill_bench.rs` | run by hand, results below |
+
+**Gate 2** ("Stress tests prove 0 leaked blocks, prefix deduplication on shared prompts, and
+bit-exact KV round-trip through NVMe spill/restore").
+
+On the commit, with `VORTEX_CI_CACHE=/Volumes/LLMarioBuild/vortex-ci vortex-engine/scripts/ci-local.sh`
+(source from `git archive`, Rust 1.100.1, 2026-12-10 21:09 PST):
+
+- 82ede8f: macOS arm64 PASS, 126 passed, 0 failed, 0 ignored; Linux arm64 (Docker) PASS, 125
+  passed, 0 failed, 4 ignored (the four `io_uring` tests); fmt and clippy clean and 0 warning
+  lines on both. This is the run that proves Gate 2. Per crate on macOS: engine-core 24,
+  engine-weights 32, engine-proto 15 (12 unit, 3 `two_threads`), engine-kv 55 (21 unit, 13
+  `gate2_nvme`, 8 `gate2_sharing`, 7 `gate2_stress`, 5 `io_engines`, 1 `zero_alloc`). Linux runs
+  one test macOS does not (`io_uring_is_never_silently_replaced`) and lacks two that are for
+  macOS only.
+- On Linux the tests use real `O_DIRECT` (the container's file system accepts it) and the
+  thread-pool engine.
+- The commit that carries this record adds documents and `scripts/mutation-check.py` only. The
+  CI script is run on it after it is made; `<git common dir>/ci-local/vortex-<sha>.pass` for the
+  head of the branch means that run passed.
+- On the working tree before the commit, macOS arm64, Rust 1.92.0: `cargo fmt --all -- --check`
+  clean, `cargo clippy --workspace --all-targets -- -D warnings` no warnings, `cargo test
+  --workspace` 126 passed and 0 failed, `cargo doc` with `-D warnings` clean for the three crates
+  this phase touched. The engine-kv tests were run three times in a row with the same result.
+
+How each part of the gate is shown:
+
+- **0 leaked blocks.** `tests/gate2_stress.rs`: 2,500 random operations (begin on shared and
+  unshared prompts, prefill chunks, decode tokens, forks, releases, preemptions, maintenance,
+  polling) for each of 4 seeds, in 6 configurations: unified memory with and without NVMe,
+  32-token blocks with buffered I/O, device memory with a host tier with and without NVMe, and an
+  I/O depth of 1. `KvCache::audit` runs after every operation. At the end everything is released
+  and `audit_empty` requires every slot of every tier free, no block record in use, the index and
+  heaps empty. Each configuration also asserts that the paths it exists for were taken (spills,
+  restores, instant drops, tier-1 moves, copy-on-write, merges).
+- **Prefix deduplication.** `tests/gate2_sharing.rs`: 8 requests sharing a 4,096-token prompt
+  hold the same 256 blocks (`ref_count` 8, the same tier-0 slots), 280 blocks in all where 2,072
+  would be needed without sharing; the same when all 8 prefill at once (1,792 blocks merged at
+  seal); only equal prefixes share (a changed token, a shifted prefix); different salts share
+  nothing.
+- **Bit-exact NVMe round trip.** `tests/gate2_nvme.rs`: every block of five sequences is spilled;
+  `kv_cache.bin` is read through a second descriptor and each block compared byte for byte at its
+  `nvme_lba` (4 KiB-aligned, padding included); tier 0 is overwritten with other data; the
+  sequences are restored and every token's bytes compared again. Direct and buffered I/O, 16- and
+  32-token blocks, unified memory and device memory through tier 1 and a staging buffer.
+- KV contents are checked with a stand-in for the backend (`tests/common/mod.rs`): the bytes of a
+  token are a pseudo-random stream seeded by a hash of the token's whole prefix, so a block shared
+  with the wrong prefix, a tail written without being copied, or a block that came back changed
+  is a byte mismatch.
+- Invariant 4 (pinning): `pinned_blocks_are_never_evicted`, `prefetching_blocks_are_never_evicted`
+  (reads held back while another sequence takes every other slot), and the audit, which fails on
+  any pinned or prefetching block in an eviction heap.
+- Invariant 5 (no silent fallback): a failed write leaves its block in RAM and is returned as an
+  error; a failed read marks the sequences waiting for it `Failed`; `io_uring` that cannot start
+  is an error naming the cause, never the thread pool instead; buffered I/O is used only when
+  asked for and logs a `tracing::warn!`.
+
+**Mutation check** (`scripts/mutation-check.py`): the code was broken in 17 ways, one at a time,
+and the tests run each time. All 17 were noticed: two leaks, two pinning faults, copy-on-write
+skipped, the hash ignoring its parent, the hash ignoring the salt, eviction order reversed,
+restores read from the wrong offset, unaligned file offsets, demotion stopping at the wrong
+watermark, a failed read and a failed write treated as successes, a miscounted mirror, an
+allocation in the seal path, merging at seal disabled, and the ring accepting a value when full.
+The first version of the merge mutation changed only what happens when two different prefixes
+have the same 128-bit hash, which no test can produce, so nothing failed; it was re-aimed. That
+guard (`cache.rs`, `seal_next` and `begin_sequence`: same hash, different parent) is therefore
+not exercised by any test. The sources were restored and compared by checksum afterwards.
+
+**What the zero-allocation test found.** The first blocking wait for I/O on a thread allocated
+three times, inside `crossbeam-channel`'s blocking receive (a per-thread context made on first
+use), and never again. The completion queue is now a vector of fixed capacity behind a mutex and
+a condition variable that are used once at construction, and the test passes with 0.
+
+**Direct I/O against buffered I/O** (`spill_bench`, 2 MiB blocks, depth 8, modes alternating,
+medians; macOS, 2026-12-10). The machine was not free (a compute scaling check gave 9.6x where a
+free machine gives about 11x, swap 19.9 of 21.5 GB used, another project's containers running),
+so only the comparison between the two modes is meaningful, not the absolute speeds.
+
+| Drive, run size | Mode | Write | Write + sync | Read back | File cache growth |
+|---|---|---|---|---|---|
+| External SSD (PCIe), 512 MiB x 3 rounds | direct | 5,186 MiB/s | 4,955 MiB/s | 5,682 MiB/s | 0 MiB |
+| | buffered | 37,158 MiB/s | 2,985 MiB/s | 47,189 MiB/s | 512 MiB |
+| Internal SSD, 128 MiB x 5 rounds | direct | 9,334 MiB/s | 2,258 MiB/s | 5,669 MiB/s | 0 MiB |
+| | buffered | 23,453 MiB/s | 2,128 MiB/s | 45,159 MiB/s | 128 MiB |
+
+A buffered write returns when the data is in the kernel's cache, so its "write" column is a
+memory copy; "write + sync" is the comparable one, and there Direct I/O is as fast or faster.
+Buffered reads are fast because every spilled byte is still in RAM (the last column): spilling a
+block with buffered I/O frees no memory. That is the reason Direct I/O is the default for this
+file.
+
+**Licences and advisories** (`cargo deny --manifest-path Cargo.toml --config ../deny.toml check
+advisories licenses bans sources`, cargo-deny 0.20.2, run by hand in `vortex-engine/`): licenses
+ok, bans ok, sources ok, 106 third-party packages. The six crates this phase uses directly:
+`xxhash-rust` 0.8.21 (BSL-1.0), `crossbeam-utils` 0.8.23, `crossbeam-channel` 0.5.17, `io-uring`
+0.7.17, `libc` 0.2.191 (all MIT OR Apache-2.0), `tracing` 0.1.44 (MIT). Advisories fail: see
+"Open findings" 2.
+
 ## In flight / interrupted
 
 Nothing.
 
-## Open decisions (owner decides; each must be settled before the phase named)
+## Open findings and decisions (the owner decides each)
 
-The specification and this repository's own measured record disagree on these. Nothing in Phase 1
-depends on them.
+1. **`io_uring` has never run** (medium; before anything ships on Linux).
+   `engine-kv/src/io/uring.rs` compiles and passes clippy on Linux, but Docker's default seccomp
+   profile refuses `io_uring_setup` ("Operation not permitted" in the CI image), so its four
+   tests are `#[ignore]`d there and show as ignored in the Linux leg. Running them needs a
+   container started with seccomp relaxed (a security setting, so it is the owner's call) or a
+   Linux machine: `cargo test -p engine-kv -- --ignored`. Until then Linux is proven with the
+   thread-pool engine only, which has to be selected explicitly (`IoEngineKind::ThreadPool`);
+   the platform default on Linux is `io_uring` and fails loudly where it is forbidden.
+2. **RUSTSEC-2024-0436: `paste` is unmaintained** (low; not a vulnerability, not new).
+   `paste` 1.0.15 is a compile-time macro crate reached only through `tokenizers` 0.23.2, which
+   the specification names; it has been in `Cargo.lock` since Phase 1. cargo-deny reports no
+   safe upgrade. The repository's `deny.toml` already carries two entries of this kind, each by
+   the owner's decision; this one needs the same decision (an `ignore` entry with a reason, or
+   another tokenizer build).
+3. **Repository CI and this workspace** (low; was item 6). `scripts/ci-local.sh` does not run
+   this workspace, and neither it nor `vortex-engine/scripts/ci-local.sh` runs cargo-deny on
+   `vortex-engine/Cargo.lock`; the check above was run by hand. Until they are joined,
+   `vortex-engine/scripts/ci-local.sh` must be run on every commit that touches `vortex-engine/`
+   before it is pushed. Adding cargo-deny to it waits on item 2, because the advisories check
+   would fail.
+4. **Eviction order** (medium; affects speed, not correctness). §5.1's order, deepest block
+   first across the whole tier, is implemented as written (`engine-kv/src/heap.rs`, `before`). It
+   makes a long conversation that was used a moment ago lose its last blocks before a short one
+   that has been idle for an hour loses anything. Recommended: least recently used leaf first.
+   One comparator and its tests change.
+5. **`ExecutionBatch` has no sequence ids** (low; Phase 4). §5.2's `sampled_tokens` holds
+   `(seq_id, token)` but the batch carries nothing to name a sequence, so the id is defined as
+   the row's index in the batch (`engine-proto/src/batch.rs`, module documentation). The
+   scheduler maps rows to sequences.
+6. **`ComputeBackend` cannot copy a block from device to host** (medium; Phase 3 plan). §5.3
+   has `copy_kv_block_async` from host RAM to a device slot only. Moving a VRAM block down to
+   tier 1 needs the other direction. `engine-kv`'s seam is `Tier0Store` (`engine-kv/src/pool.rs`:
+   `upload`, `download`, `copy`, `host_ptr`, all synchronous for now); Phase 3 has to add a
+   download to the trait or leave VRAM blocks out of demotion.
+7. **Minimum Rust version is declared, not tested** (low). `rust-version = "1.85"`; no 1.85
+   toolchain is installed, CI uses 1.100.1 and the working tree 1.92.0. Either install 1.85 and
+   add a leg, or raise the declared version.
+8. **Phase 3: hardware for Gate 3** (was item 4). No Vulkan GPU and no x86 machine is available.
+   Software Vulkan in a Linux container should be able to prove numerical parity but not speed
+   (not tried). Whether AVX-512 code can be run at all on this Mac is unchecked.
+9. **Phase 4: n-gram speculation** (was item 5). `docs/engine/ROADMAP.md` records +225 % on
+   quoting and -10 % elsewhere, so "only behind an acceptance gate"; `CLAUDE.md` has no gate.
 
-1. **Phase 2: Direct I/O on macOS.** `CLAUDE.md` wants `F_NOCACHE` for the NVMe tier.
-   `docs/engine/ROADMAP.md` (verdicts table) records "Direct I/O, `F_NOCACHE`, DirectStorage:
-   discrete GPUs only; on unified memory it defeats the zero-copy mapping Metal uses".
-2. **Phase 2: block hash.** `CLAUDE.md` wants unsalted XXH3-128. The existing engine uses a
-   SHA-256 chain with a per-client salt slot (`crates/engine/kv/src/lib.rs`), chosen with a
-   prefix-cache side channel in mind. XXH3 is not collision-resistant against a chosen input.
-3. **Phase 2-3: block size.** `CLAUDE.md` defaults to 16 tokens; the existing engine uses 32 and
-   requires the block to be at least the attention kernel's tile.
-4. **Phase 3: hardware for Gate 3.** No Vulkan GPU and no x86 machine is available. Software
-   Vulkan in a Linux container should be able to prove numerical parity but not speed (not tried).
-   Whether AVX-512 code can be run at all on this Mac is unchecked.
-5. **Phase 4: n-gram speculation.** `ROADMAP.md` records +225 % on quoting and -10 % elsewhere, so
-   "only behind an acceptance gate"; `CLAUDE.md` has no gate.
-6. **Now: repository CI.** `scripts/ci-local.sh` (the repository's runner) does not run this
-   workspace, and its cargo-deny job does not read `vortex-engine/Cargo.lock`. Until the owner
-   wants them joined, `vortex-engine/scripts/ci-local.sh` must be run on every commit that touches
-   `vortex-engine/` before it is pushed.
+## How Phase 2 reads the specification where it is silent
+
+- **Watermarks.** At the critical mark, RAM copies of blocks already on NVMe are dropped at once.
+  The cache has no notion of priority, so it does not preempt: `MaintainReport::preempt_needed`
+  tells the scheduler to, when tier 0 is critical and holds nothing evictable or on its way out.
+  The NVMe tier has no watermark; a block there is deleted only when its slot is needed, and a
+  block in RAM gives up its mirror before any block that lives only on NVMe is deleted.
+- **Getting a slot never waits for the disk.** `append` uses only steps that finish at once (a
+  free slot, a copy down to tier 1, dropping a mirrored RAM copy, deleting a block when there is
+  no lower tier). With an NVMe tier, cached blocks that are not yet on NVMe are not thrown away
+  to make room: `append` returns `KvExhausted` and the scheduler retries after `maintain` and
+  `poll_io`. The scheduler must therefore call `maintain` every iteration.
+- **Sealing.** A block is hashed and indexed when its last token is committed. If an equal block
+  exists it is shared and the new copy freed. This assumes equal prefixes give equal KV bytes,
+  which holds within one hash domain (model, KV dtype, LoRA, salt).
+- **Batch rows.** Prefill rows first, then decode rows of one token; a row's tokens are adjacent
+  with consecutive positions; `block_table_offsets` has one more entry than there are rows.
+
+## Known limits of Phase 2 (by design, each an explicit error or documented, none silent)
+
+- `kv_cache.bin` is scratch: emptied when opened, deleted when the cache is dropped. Nothing
+  survives a restart. Blocks on NVMe carry no checksum.
+- unix only (`compile_error!` elsewhere): Direct I/O is written for `O_DIRECT` and `F_NOCACHE`.
+- Copies between tier 0 and tier 1 are synchronous. Tier 1 is `mlock`ed only when
+  `KvConfig::pin_tier1` is set, and a failed `mlock` is an error.
+- The SPSC ring has not been run under Miri or ThreadSanitizer (no nightly toolchain installed).
+- The Direct I/O timing is a program run by hand, not an assertion in CI.
+- Both CI legs run on arm64.
 
 ## Known limits of Phase 1 (by design, each an explicit error, none silent)
 
@@ -123,12 +301,13 @@ depends on them.
 
 ## Next steps, in order
 
-1. Owner: decide items 1-3 and 6 above, and whether and when this branch goes to `main`.
-2. Phase 2 (`engine-kv`, `engine-proto`), per `CLAUDE.md` §8 "Plan First": outline the files and
-   confirm the structs before writing code. Starting points: `BlockMeta` exactly as in §5.1 with
-   the compile-time size assertion; `ExecutionBatch` / `ExecutionResult` as in §5.2;
-   `engine_core::ensure_direct_io_aligned` for every `nvme_lba`.
-3. Gate 2: stress tests for 0 leaked blocks, prefix deduplication, bit-exact NVMe round trip.
+1. Owner: whether to push 82ede8f and the record commit (run both CI scripts on the head first);
+   findings 1, 2 and 4 above; whether and when this branch goes to `main`.
+2. Phase 3 (`engine-backend`) only on the owner's go-ahead, and per `CLAUDE.md` §8 "Plan First":
+   outline the files and confirm the traits before writing code. Settle findings 6 and 8 in that
+   plan. Starting points: `ComputeBackend` as in §5.3; `engine_kv::Tier0Store` is what a backend's
+   KV pool has to implement; `engine_proto::ExecutionBatch::rows` is how a backend walks a batch.
+3. Gate 3: Metal and Vulkan outputs within 1e-3 of the CPU reference.
 
 ## How to resume
 
@@ -141,6 +320,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 # Before any push: the same on the exact commit, macOS and Linux.
 VORTEX_CI_CACHE=/Volumes/LLMarioBuild/vortex-ci scripts/ci-local.sh
+
+# Phase 2 extras
+cargo test -p engine-kv -- --ignored          # the io_uring tests; Linux where io_uring is allowed
+scripts/mutation-check.py                     # about 5 minutes; the tree must be clean afterwards
+cargo deny --manifest-path Cargo.toml --config ../deny.toml check advisories licenses bans sources
+cargo run --release -p engine-kv --example spill_bench -- --dir <a directory on the drive to measure>
 ```
 
 Inputs: none outside the repository. Every model and tokenizer file the tests use is generated by
