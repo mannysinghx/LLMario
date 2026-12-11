@@ -57,6 +57,22 @@ pub enum EngineError {
         backend: &'static str,
         reason: String,
     },
+
+    /// A KV tier cannot hand out a block right now: every slot is pinned by a running sequence
+    /// or is part of a transfer that has not finished. This is flow control, not a fault. The
+    /// caller polls the cache's I/O and retries, or preempts a sequence. The variant holds no
+    /// heap data, so returning it from the decode loop allocates nothing.
+    #[error("KV cache exhausted: {tier} needs {needed} more, {free} available")]
+    KvExhausted {
+        tier: &'static str,
+        needed: u32,
+        free: u32,
+    },
+
+    /// A caller broke the contract of an engine interface: a stale handle, a batch whose fields
+    /// disagree, tokens committed that were never appended.
+    #[error("protocol violation: {0}")]
+    Protocol(String),
 }
 
 impl EngineError {
@@ -102,6 +118,16 @@ mod tests {
         assert_eq!(
             e.to_string(),
             "nvme_lba (4097) is not aligned to 4096 bytes"
+        );
+
+        let e = EngineError::KvExhausted {
+            tier: "tier 0",
+            needed: 3,
+            free: 1,
+        };
+        assert_eq!(
+            e.to_string(),
+            "KV cache exhausted: tier 0 needs 3 more, 1 available"
         );
     }
 

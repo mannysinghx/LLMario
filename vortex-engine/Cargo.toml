@@ -26,7 +26,12 @@ publish = false
 # workspace dependency nothing uses.
 engine-core = { path = "crates/engine-core" }
 
-# Versions checked on crates.io on 2026-12-10; every licence is MIT and/or Apache-2.0.
+# Versions checked on crates.io on 2026-12-10. Every licence is MIT and/or Apache-2.0, except
+# xxhash-rust, which is BSL-1.0 (Boost; on the repository's deny.toml allow-list).
+crossbeam-channel = "0.5.17"
+crossbeam-utils = "0.8.23"
+io-uring = "0.7.17"
+libc = "0.2.191"
 memmap2 = "0.9.12"
 safetensors = "0.8.0"
 serde = { version = "1.0.230", features = ["derive"] }
@@ -37,6 +42,8 @@ thiserror = "2.0.21"
 # they pull in two C/C++ libraries (Oniguruma and esaxx) and a progress bar; `fancy-regex` is the
 # pure-Rust regex engine the crate offers instead.
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+tracing = "0.1.44"
+xxhash-rust = { version = "0.8.21", features = ["xxh3"] }
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
