@@ -1139,6 +1139,28 @@ metadata, TLS, tool calling.
     Homebrew, cargo or `/usr/local` binaries links to it. To put it back: `brew install
     openssl@4`.
 
+22. **Qwen4 as the test model** (owner, 2026-12-11: "let use the latest QWEB 4 model for
+    testing etc"; the owner decides how). Qwen4-35B-A3B is on the external drive already, no
+    download needed: `/Volumes/ARGUS5/AIPROJECTS/LLMario-models/qwen4-35b-a3b-gguf-ud-q4_k_xl/`
+    (Unsloth UD-Q4_K_XL, two GGUF parts, 36.2 GB). **vortex-engine cannot load it today**, and
+    says so (`vortex bench` on it: "split sets are not read yet"). Read from the file's header
+    2026-12-11, what stands between the engine and this model:
+    - a split GGUF set (the loader reads one file);
+    - `general.architecture = qwen4exp`; `engine-core/src/arch.rs` accepts `llama` and
+      `qwen2`. It is not a plain transformer: 41 layers, recurrent (`ssm_*`) layers with full
+      attention every fourth layer, 256 experts of which 8 are used plus a shared expert,
+      hyper-connections (`hc_*`), an attention indexer (`indexer.*`, top 2,048), hashed n-gram
+      per-layer embeddings (`ple_*`, a 160-million-row table), key and query norms, and a
+      next-token-prediction head (`nextn.*`);
+    - tensor formats Q5_K and IQ4_NL, which the decoder and the kernels do not have;
+    - a Jinja chat template (11 KB); the server has two built-in templates;
+    - no backend runs experts at all yet (the loader only indexes their slices).
+    Homebrew's llama.cpp 0.5.0 has `qwen4exp` in its library (not run by this work), and a
+    build 13132 is on the drive, so llama.cpp can serve as the reference for it. Not loaded
+    here: 36 GB on a Mac with about 32 GB free would have pushed other programs into swap.
+    The kernel work in "After Phase 4: speed" carries over (Qwen4 still multiplies matrices
+    and attends); support for the architecture is a project of its own, larger than a phase.
+
 ## How Phase 2 reads the specification where it is silent
 
 - **Watermarks.** At the critical mark, RAM copies of blocks already on NVMe are dropped at once.
