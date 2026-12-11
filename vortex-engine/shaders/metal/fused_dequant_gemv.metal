@@ -1,185 +1,82 @@
-// fused_dequant_gemv: `y[t][r] = (row r of W) . x[t] (+ bias[r])`, decoding W from its stored
-// format on the fly. One kernel per format; one thread per output element.
+// fused_dequant_gemv: `y[t][r] = (row r of W) . x[t] (+ bias[r])` for a few tokens, decoding W
+// from its stored format on the fly. One kernel per format. The backend uses these for
+// batches of up to GEMV_TOKENS tokens and fused_dequant_gemm for larger ones; the two give
+// the same bits (the order of summation is in dequant.metal).
 //
-// The block layouts are ggml's; crates/engine-backend/src/dequant.rs is the reference decoder.
-// Where a block has a common scale, the kernel sums `quant * x` and scales once, which is the
-// same number up to rounding.
+// One threadgroup (one SIMD group) computes `group_rows` rows for up to GEMV_TOKENS tokens:
+//
+//   1. the (row, span) pairs are dealt out to the threads; a thread decodes a span's weights
+//      once and sums it against every token's activations, into threadgroup memory;
+//   2. the (row, token) pairs are dealt out likewise; a thread adds a row's spans in order.
+//
+// So a long row is shared by the whole group, and the weights are decoded once for all the
+// group's tokens.
 
-struct GemvParams {
-    ulong weight_offset;  // bytes, into the weights buffer
-    uint rows;
-    uint cols;
-    uint row_bytes;
-    uint tokens;
-    uint has_bias;
-    uint bias_offset;     // in floats, into the vectors buffer
-};
+#define GEMV_TOKENS 8
+// Span sums in threadgroup memory: group_rows * spans of a row * GEMV_TOKENS at most.
+#define GEMV_PARTS 4096
 
-static float dot_f32(device const uchar *w, device const float *x, uint n) {
-    float s = 0.0f;
-    for (uint i = 0; i < n; i++) {
-        s += ld_f32(w + 4u * i) * x[i];
-    }
-    return s;
+#define GEMV_KERNEL(NAME, DEQ16)                                                          \
+kernel void NAME(                                                                         \
+    constant GemvParams &p [[buffer(0)]],                                                 \
+    device const uchar *weights [[buffer(1)]],                                            \
+    device const float *x [[buffer(2)]],                                                  \
+    device float *y [[buffer(3)]],                                                        \
+    device const float *vectors [[buffer(4)]],                                            \
+    uint3 group [[threadgroup_position_in_grid]],                                         \
+    ushort lane [[thread_index_in_threadgroup]])                                          \
+{                                                                                         \
+    threadgroup float part[GEMV_PARTS];                                                   \
+    uint spans = (p.cols + SPAN - 1u) / SPAN;                                             \
+    uint r0 = group.x * p.group_rows;                                                     \
+    uint nr = min(p.rows - r0, p.group_rows);                                             \
+    uint t0 = group.y * GEMV_TOKENS;                                                      \
+    uint nt = min(p.tokens - t0, uint(GEMV_TOKENS));                                      \
+    for (uint unit = lane; unit < nr * spans; unit += p.width) {                          \
+        uint c0 = (unit % spans) * SPAN;                                                  \
+        device const uchar *row = weights + p.weight_offset                               \
+            + ulong(r0 + unit / spans) * p.row_bytes;                                     \
+        float w[SPAN];                                                                    \
+        DEQ16(row, c0, p.cols, w);                                                        \
+        if (c0 + 16u < p.cols) {                                                          \
+            DEQ16(row, c0 + 16u, p.cols, w + 16);                                         \
+        } else {                                                                          \
+            for (uint i = 16u; i < SPAN; i++) {                                           \
+                w[i] = 0.0f;                                                              \
+            }                                                                             \
+        }                                                                                 \
+        /* Past the end of the row the weights are zeros; the activation read there */   \
+        /* is the row's last, and counts for nothing. */                                  \
+        uint last = min(uint(SPAN), p.cols - c0) - 1u;                                    \
+        for (uint t = 0; t < nt; t++) {                                                   \
+            device const float *xs = x + ulong(t0 + t) * p.cols + c0;                     \
+            float sum = 0.0f;                                                             \
+            for (uint i = 0; i < SPAN; i++) {                                             \
+                sum = fma(w[i], xs[min(i, last)], sum);                                   \
+            }                                                                             \
+            part[unit * GEMV_TOKENS + t] = sum;                                           \
+        }                                                                                 \
+    }                                                                                     \
+    threadgroup_barrier(mem_flags::mem_threadgroup);                                      \
+    for (uint cell = lane; cell < nr * nt; cell += p.width) {                             \
+        uint r = cell / nt;                                                               \
+        uint t = cell % nt;                                                               \
+        float acc = 0.0f;                                                                 \
+        for (uint s = 0; s < spans; s++) {                                                \
+            acc += part[(r * spans + s) * GEMV_TOKENS + t];                               \
+        }                                                                                 \
+        if (p.has_bias != 0u) {                                                           \
+            acc += vectors[p.bias_offset + r0 + r];                                       \
+        }                                                                                 \
+        y[ulong(t0 + t) * p.rows + r0 + r] = acc;                                         \
+    }                                                                                     \
 }
 
-static float dot_f16(device const uchar *w, device const float *x, uint n) {
-    float s = 0.0f;
-    for (uint i = 0; i < n; i++) {
-        s += ld_f16(w + 2u * i) * x[i];
-    }
-    return s;
-}
-
-static float dot_bf16(device const uchar *w, device const float *x, uint n) {
-    float s = 0.0f;
-    for (uint i = 0; i < n; i++) {
-        s += ld_bf16(w + 2u * i) * x[i];
-    }
-    return s;
-}
-
-// Q4_0: d (half), 16 bytes of nibbles. Element j is the low nibble of byte j, element j + 16
-// the high nibble; value = (nibble - 8) * d.
-static float dot_q4_0(device const uchar *w, device const float *x, uint n) {
-    float s = 0.0f;
-    for (uint b = 0; b < n / 32u; b++, w += 18, x += 32) {
-        float part = 0.0f;
-        for (uint j = 0; j < 16u; j++) {
-            uint q = w[2u + j];
-            part += float(int(q & 0xFu) - 8) * x[j];
-            part += float(int(q >> 4) - 8) * x[j + 16u];
-        }
-        s += part * ld_f16(w);
-    }
-    return s;
-}
-
-// Q5_0: d (half), 32 fifth bits (u32), 16 bytes of nibbles; value = (5-bit - 16) * d.
-static float dot_q5_0(device const uchar *w, device const float *x, uint n) {
-    float s = 0.0f;
-    for (uint b = 0; b < n / 32u; b++, w += 22, x += 32) {
-        uint qh = ld_u32(w + 2);
-        float part = 0.0f;
-        for (uint j = 0; j < 16u; j++) {
-            uint q = w[6u + j];
-            uint x0 = (q & 0xFu) | (((qh >> j) << 4) & 0x10u);
-            uint x1 = (q >> 4) | ((qh >> (j + 12u)) & 0x10u);
-            part += float(int(x0) - 16) * x[j];
-            part += float(int(x1) - 16) * x[j + 16u];
-        }
-        s += part * ld_f16(w);
-    }
-    return s;
-}
-
-// Q8_0: d (half), 32 signed bytes; value = byte * d.
-static float dot_q8_0(device const uchar *w, device const float *x, uint n) {
-    float s = 0.0f;
-    for (uint b = 0; b < n / 32u; b++, w += 34, x += 32) {
-        float part = 0.0f;
-        for (uint j = 0; j < 32u; j++) {
-            part += float(as_type<char>(w[2u + j])) * x[j];
-        }
-        s += part * ld_f16(w);
-    }
-    return s;
-}
-
-// Q4_K: d, dmin (halves), 12 bytes holding eight 6-bit (scale, min) pairs, 128 bytes of
-// nibbles. Sub-block s (32 elements) = d * scale_s * nibble - dmin * min_s.
-static float dot_q4_k(device const uchar *w, device const float *x, uint n) {
-    float s = 0.0f;
-    for (uint b = 0; b < n / 256u; b++, w += 144, x += 256) {
-        float d = ld_f16(w);
-        float dmin = ld_f16(w + 2);
-        device const uchar *sc = w + 4;
-        device const uchar *qs = w + 16;
-        for (uint sub = 0; sub < 8u; sub++) {
-            uint scale;
-            uint minimum;
-            if (sub < 4u) {
-                scale = sc[sub] & 63u;
-                minimum = sc[sub + 4u] & 63u;
-            } else {
-                scale = (sc[sub + 4u] & 0xFu) | ((uint(sc[sub - 4u]) >> 6) << 4);
-                minimum = (uint(sc[sub + 4u]) >> 4) | ((uint(sc[sub]) >> 6) << 4);
-            }
-            device const uchar *q = qs + (sub / 2u) * 32u;
-            uint shift = 4u * (sub % 2u);
-            device const float *xs = x + sub * 32u;
-            float dot = 0.0f;
-            float sum = 0.0f;
-            for (uint l = 0; l < 32u; l++) {
-                dot += float((uint(q[l]) >> shift) & 0xFu) * xs[l];
-                sum += xs[l];
-            }
-            s += d * float(scale) * dot - dmin * float(minimum) * sum;
-        }
-    }
-    return s;
-}
-
-// Q6_K: 128 bytes of low nibbles, 64 bytes of high bit pairs, 16 signed scales, d (half).
-// Sixteen elements share a scale; value = d * scale * (6-bit - 32).
-static float dot_q6_k(device const uchar *w, device const float *x, uint n) {
-    float s = 0.0f;
-    for (uint b = 0; b < n / 256u; b++, w += 210, x += 256) {
-        device const uchar *sc = w + 192;
-        float d = ld_f16(w + 208);
-        float part = 0.0f;
-        for (uint h = 0; h < 2u; h++) {
-            device const uchar *ql = w + h * 64u;
-            device const uchar *qh = w + 128u + h * 32u;
-            device const float *xs = x + h * 128u;
-            for (uint is = 0; is < 2u; is++) {
-                float a1 = 0.0f, a2 = 0.0f, a3 = 0.0f, a4 = 0.0f;
-                for (uint l = is * 16u; l < is * 16u + 16u; l++) {
-                    uint lo0 = ql[l];
-                    uint lo1 = ql[l + 32u];
-                    uint hi = qh[l];
-                    a1 += float(int((lo0 & 0xFu) | ((hi & 3u) << 4)) - 32) * xs[l];
-                    a2 += float(int((lo1 & 0xFu) | (((hi >> 2) & 3u) << 4)) - 32) * xs[l + 32u];
-                    a3 += float(int((lo0 >> 4) | (((hi >> 4) & 3u) << 4)) - 32) * xs[l + 64u];
-                    a4 += float(int((lo1 >> 4) | (((hi >> 6) & 3u) << 4)) - 32) * xs[l + 96u];
-                }
-                device const uchar *scales = sc + h * 8u + is;
-                part += float(as_type<char>(scales[0])) * a1;
-                part += float(as_type<char>(scales[2])) * a2;
-                part += float(as_type<char>(scales[4])) * a3;
-                part += float(as_type<char>(scales[6])) * a4;
-            }
-        }
-        s += d * part;
-    }
-    return s;
-}
-
-#define GEMV_KERNEL(NAME, DOT)                                                      \
-kernel void NAME(                                                                   \
-    constant GemvParams &p [[buffer(0)]],                                           \
-    device const uchar *weights [[buffer(1)]],                                      \
-    device const float *x [[buffer(2)]],                                            \
-    device float *y [[buffer(3)]],                                                  \
-    device const float *vectors [[buffer(4)]],                                      \
-    uint2 id [[thread_position_in_grid]])                                           \
-{                                                                                   \
-    if (id.x >= p.rows || id.y >= p.tokens) {                                       \
-        return;                                                                     \
-    }                                                                               \
-    device const uchar *row = weights + p.weight_offset + ulong(id.x) * p.row_bytes; \
-    float acc = DOT(row, x + ulong(id.y) * p.cols, p.cols);                         \
-    if (p.has_bias != 0u) {                                                         \
-        acc += vectors[p.bias_offset + id.x];                                       \
-    }                                                                               \
-    y[ulong(id.y) * p.rows + id.x] = acc;                                           \
-}
-
-GEMV_KERNEL(fused_dequant_gemv_f32, dot_f32)
-GEMV_KERNEL(fused_dequant_gemv_f16, dot_f16)
-GEMV_KERNEL(fused_dequant_gemv_bf16, dot_bf16)
-GEMV_KERNEL(fused_dequant_gemv_q4_0, dot_q4_0)
-GEMV_KERNEL(fused_dequant_gemv_q5_0, dot_q5_0)
-GEMV_KERNEL(fused_dequant_gemv_q8_0, dot_q8_0)
-GEMV_KERNEL(fused_dequant_gemv_q4_k, dot_q4_k)
-GEMV_KERNEL(fused_dequant_gemv_q6_k, dot_q6_k)
+GEMV_KERNEL(fused_dequant_gemv_f32, deq16_f32)
+GEMV_KERNEL(fused_dequant_gemv_f16, deq16_f16)
+GEMV_KERNEL(fused_dequant_gemv_bf16, deq16_bf16)
+GEMV_KERNEL(fused_dequant_gemv_q4_0, deq16_q4_0)
+GEMV_KERNEL(fused_dequant_gemv_q5_0, deq16_q5_0)
+GEMV_KERNEL(fused_dequant_gemv_q8_0, deq16_q8_0)
+GEMV_KERNEL(fused_dequant_gemv_q4_k, deq16_q4_k)
+GEMV_KERNEL(fused_dequant_gemv_q6_k, deq16_q6_k)

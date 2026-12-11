@@ -1,31 +1,25 @@
 // paged_attention_v2: every token attends over positions 0..=position of its own sequence,
 // reading keys and values from the paged KV pool through the sequence's block table.
 //
-// A token's context is cut into segments of `seg_tokens` positions, and one threadgroup of
-// `width` threads (one SIMD group) computes one (segment, head, token), so a single decode
-// token over a long context keeps many groups busy, not one.
+// A token's context is cut into segments of SEGMENT positions, and one threadgroup of `width`
+// threads (one SIMD group) computes one (segment, head, token), so a single decode token over
+// a long context keeps many groups busy, not one. A group reads every key of its segment once:
 //
-// A group walks its segment in chunks of CHUNK positions, reading every key once:
+//   1. scores: thread i scores positions i, i + width, ... of the segment into threadgroup
+//      memory, and the group finds the largest, m;
+//   2. the scores become the weights exp(score - m), whose sum is s;
+//   3. values: thread i owns the output dimensions i, i + width, ... and sums, for each, the
+//      segment's weighted values into o.
 //
-//   1. scores: thread i scores the chunk's positions i, i + width, ... into threadgroup memory;
-//   2. the running maximum `m` moves up to the chunk's largest score. What has been summed so
-//      far was weighted by exp(score - old m), so it is multiplied by exp(old m - new m);
-//   3. the scores become the weights exp(score - m), and their sum is added to `s`;
-//   4. values: thread i owns the output dimensions i, i + width, ... and adds, for each, the
-//      chunk's weighted values to `o`.
+// The group writes (m, s, o) to `partial`. paged_attention_combine brings the segments of each
+// (head, token) to their common maximum, adds them in order and divides.
 //
-// After the last chunk the group holds, for its segment, m, s = sum of exp(score - m) and
-// o = sum of exp(score - m) * value. With one segment per token it writes o / s, the
-// attention output. With several it writes (m, s, o) to `partial`, and paged_attention_combine
-// brings the segments of each (head, token) to their common maximum and divides.
-//
-// This is the softmax of the CPU reference with the sums taken in a different order.
+// This is the softmax of the CPU reference with the sums taken in a different order. The
+// order depends on the token's own context and on nothing else in the batch, so a token's
+// output is the same, bit for bit, whatever else is computed with it.
 
-#define MAX_HEAD_DIM 256
-// Positions scored per round; threadgroup memory holds one float for each.
-#define CHUNK 64
-// Output dimensions one thread can own: MAX_HEAD_DIM / the narrowest SIMD group (32).
-#define MAX_LANE_DIMS 8
+// Positions per segment; threadgroup memory holds one float for each.
+#define SEGMENT 64
 
 struct AttnParams {
     ulong slot_bytes;   // bytes between pool slots
@@ -38,10 +32,10 @@ struct AttnParams {
     uint block_tokens;
     uint f16;           // 1: the pool holds half floats; 0: floats
     uint width;
-    uint tokens;
+    uint tokens;        // tokens of this call
     float scale;
-    uint seg_tokens;    // positions per segment: a multiple of block_tokens
-    uint segs;          // segments a token has room for in `partial`; 1: write the output
+    uint first_token;   // the call's first token in the batch
+    uint segs;          // segments a token has room for in `partial`
     uint _pad;
 };
 
@@ -77,119 +71,89 @@ static inline float dot_key(device const float *q, device const uchar *key, uint
 kernel void paged_attention_v2(
     constant AttnParams &p [[buffer(0)]],
     device const float *q [[buffer(1)]],
-    device float *out [[buffer(2)]],
+    device float *partial [[buffer(2)]],
     device const uchar *pool [[buffer(3)]],
     device const uint *positions [[buffer(4)]],
     device const uint *table_offsets [[buffer(5)]],
     device const uint *block_tables [[buffer(6)]],
-    device float *partial [[buffer(7)]],
     uint3 group [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]])
 {
     uint seg = group.x;
     uint head = group.y;
-    uint token = group.z;
+    uint token = p.first_token + group.z;
     uint context = positions[token] + 1u;
-    uint first = seg * p.seg_tokens;
+    uint first = seg * SEGMENT;
     if (first >= context) {
         // Nothing of this token's context is in the segment; the combine step does not read it.
         return;
     }
-    uint last = min(first + p.seg_tokens, context);
+    uint last = min(first + SEGMENT, context);
     uint elem = p.f16 != 0u ? 2u : 4u;
     uint token_elems = p.token_bytes / elem;
     // Query head h reads key/value head h / (heads / kv_heads).
     ulong head_offset = ulong(head / (p.heads / p.kv_heads)) * p.head_dim * elem;
     device const float *qh = q + (ulong(token) * p.heads + head) * p.head_dim;
     device const uint *table = block_tables + table_offsets[token];
+    threadgroup float weights[SEGMENT];
 
-    threadgroup float weights[CHUNK];
-    float o[MAX_LANE_DIMS];
-    for (uint k = 0; k < MAX_LANE_DIMS; k++) {
-        o[k] = 0.0f;
-    }
+    // 1. Scores, and the largest of them.
     float m = -INFINITY;
+    for (uint j = first + lane; j < last; j += p.width) {
+        ulong at = ulong(table[j / p.block_tokens]) * p.slot_bytes
+            + ulong(j % p.block_tokens) * p.token_bytes + head_offset;
+        float score = dot_key(qh, pool + at + p.key_base, p.head_dim, p.f16) * p.scale;
+        weights[j - first] = score;
+        m = max(m, score);
+    }
+    m = simd_max(m);
+
+    // 2. Weights, and their sum.
     float s = 0.0f;
-
-    for (uint c0 = first; c0 < last; c0 += CHUNK) {
-        uint c1 = min(c0 + CHUNK, last);
-
-        // 1. Scores, and the largest of them.
-        float top = -INFINITY;
-        for (uint j = c0 + lane; j < c1; j += p.width) {
-            ulong at = ulong(table[j / p.block_tokens]) * p.slot_bytes
-                + ulong(j % p.block_tokens) * p.token_bytes + head_offset;
-            float score = dot_key(qh, pool + at + p.key_base, p.head_dim, p.f16) * p.scale;
-            weights[j - c0] = score;
-            top = max(top, score);
-        }
-        top = simd_max(top);
-
-        // 2. The running maximum, and what the sums so far are worth against it.
-        float raised = max(m, top);
-        float carry = exp(m - raised);
-        m = raised;
-
-        // 3. Weights, and their sum.
-        float sum = 0.0f;
-        for (uint j = c0 + lane; j < c1; j += p.width) {
-            float w = exp(weights[j - c0] - m);
-            weights[j - c0] = w;
-            sum += w;
-        }
-        s = s * carry + simd_sum(sum);
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-
-        // 4. Values, a block of the pool at a time.
-        for (uint k = 0, d = lane; d < p.head_dim; k++, d += p.width) {
-            float acc = 0.0f;
-            for (uint j = c0; j < c1;) {
-                uint in_block = j % p.block_tokens;
-                uint run = min(p.block_tokens - in_block, c1 - j);
-                ulong at = ulong(table[j / p.block_tokens]) * p.slot_bytes
-                    + ulong(in_block) * p.token_bytes + head_offset + p.value_base;
-                threadgroup const float *w = weights + (j - c0);
-                if (p.f16 != 0u) {
-                    device const half *v = (device const half *)(pool + at) + d;
-                    for (uint t = 0; t < run; t++) {
-                        acc += w[t] * float(v[t * token_elems]);
-                    }
-                } else {
-                    device const float *v = (device const float *)(pool + at) + d;
-                    for (uint t = 0; t < run; t++) {
-                        acc += w[t] * v[t * token_elems];
-                    }
-                }
-                j += run;
-            }
-            o[k] = o[k] * carry + acc;
-        }
-        // The next round's scores go where these weights are still being read.
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (uint j = first + lane; j < last; j += p.width) {
+        float w = exp(weights[j - first] - m);
+        weights[j - first] = w;
+        s += w;
     }
+    s = simd_sum(s);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (p.segs == 1u) {
-        device float *dst = out + (ulong(token) * p.heads + head) * p.head_dim;
-        float inverse = 1.0f / s;
-        for (uint k = 0, d = lane; d < p.head_dim; k++, d += p.width) {
-            dst[d] = o[k] * inverse;
-        }
-        return;
-    }
     device float *dst = partial
-        + ((ulong(token) * p.heads + head) * p.segs + seg) * (p.head_dim + 2u);
+        + ((ulong(group.z) * p.heads + head) * p.segs + seg) * (p.head_dim + 2u);
     if (lane == 0) {
         dst[0] = m;
         dst[1] = s;
     }
-    for (uint k = 0, d = lane; d < p.head_dim; k++, d += p.width) {
-        dst[2u + d] = o[k];
+    // 3. Values, a block of the pool at a time.
+    for (uint d = lane; d < p.head_dim; d += p.width) {
+        float acc = 0.0f;
+        for (uint j = first; j < last;) {
+            uint in_block = j % p.block_tokens;
+            uint run = min(p.block_tokens - in_block, last - j);
+            ulong at = ulong(table[j / p.block_tokens]) * p.slot_bytes
+                + ulong(in_block) * p.token_bytes + head_offset + p.value_base;
+            threadgroup const float *w = weights + (j - first);
+            if (p.f16 != 0u) {
+                device const half *v = (device const half *)(pool + at) + d;
+                for (uint t = 0; t < run; t++) {
+                    acc += w[t] * float(v[t * token_elems]);
+                }
+            } else {
+                device const float *v = (device const float *)(pool + at) + d;
+                for (uint t = 0; t < run; t++) {
+                    acc += w[t] * v[t * token_elems];
+                }
+            }
+            j += run;
+        }
+        dst[2u + d] = acc;
     }
 }
 
 // paged_attention_combine: the attention output of each (head, token) from its segments'
 // (m, s, o). Segment i's sums were taken against its own maximum m_i; exp(m_i - M) brings them
-// to the largest, M. One thread per (dimension, head, token).
+// to the largest, M (and is exactly 1 for the segment that holds it). One thread per
+// (dimension, head, token).
 kernel void paged_attention_combine(
     constant AttnParams &p [[buffer(0)]],
     device const float *partial [[buffer(1)]],
@@ -199,14 +163,14 @@ kernel void paged_attention_combine(
 {
     uint d = id.x;
     uint head = id.y;
-    uint token = id.z;
-    if (d >= p.head_dim || head >= p.heads || token >= p.tokens) {
+    if (d >= p.head_dim || head >= p.heads || id.z >= p.tokens) {
         return;
     }
+    uint token = p.first_token + id.z;
     uint context = positions[token] + 1u;
-    uint segs = (context + p.seg_tokens - 1u) / p.seg_tokens;
+    uint segs = (context + SEGMENT - 1u) / SEGMENT;
     uint stride = p.head_dim + 2u;
-    device const float *base = partial + (ulong(token) * p.heads + head) * p.segs * stride;
+    device const float *base = partial + (ulong(id.z) * p.heads + head) * p.segs * stride;
 
     float largest = -INFINITY;
     for (uint i = 0; i < segs; i++) {
@@ -216,7 +180,7 @@ kernel void paged_attention_combine(
     float o = 0.0f;
     for (uint i = 0; i < segs; i++) {
         device const float *part = base + i * stride;
-        float worth = exp(part[0] - largest);
+        float worth = part[0] == largest ? 1.0f : exp(part[0] - largest);
         s += worth * part[1];
         o += worth * part[2u + d];
     }

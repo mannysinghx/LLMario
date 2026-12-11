@@ -1,5 +1,6 @@
 // vortex-engine Metal kernels. The files of this directory are joined in the order
-// common, rmsnorm, rope, fused_dequant_gemv, paged_attention, misc and compiled at start-up
+// common, rmsnorm, rope, dequant, fused_dequant_gemv, fused_dequant_gemm, paged_attention,
+// misc and compiled at start-up
 // as one library; a kernel that fails to compile is an error, never a quiet change of backend.
 //
 // Every kernel reproduces the arithmetic of the CPU reference backend

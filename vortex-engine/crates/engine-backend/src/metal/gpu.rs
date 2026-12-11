@@ -35,9 +35,17 @@ pub(super) enum Kernel {
     GemvQ8_0,
     GemvQ4K,
     GemvQ6K,
+    GemmF32,
+    GemmF16,
+    GemmBf16,
+    GemmQ4_0,
+    GemmQ5_0,
+    GemmQ8_0,
+    GemmQ4K,
+    GemmQ6K,
 }
 
-const KERNEL_NAMES: [&str; 15] = [
+const KERNEL_NAMES: [&str; 23] = [
     "fused_rmsnorm_residual",
     "rope_inplace",
     "kv_store",
@@ -53,14 +61,27 @@ const KERNEL_NAMES: [&str; 15] = [
     "fused_dequant_gemv_q8_0",
     "fused_dequant_gemv_q4_k",
     "fused_dequant_gemv_q6_k",
+    "fused_dequant_gemm_f32",
+    "fused_dequant_gemm_f16",
+    "fused_dequant_gemm_bf16",
+    "fused_dequant_gemm_q4_0",
+    "fused_dequant_gemm_q5_0",
+    "fused_dequant_gemm_q8_0",
+    "fused_dequant_gemm_q4_k",
+    "fused_dequant_gemm_q6_k",
 ];
+
+/// Threads in a threadgroup of a [`Grid::Tiles`] call (`GEMM_THREADS` in the shaders).
+pub(super) const TILE_THREADS: usize = 128;
 
 /// The kernels' source: the files of `shaders/metal`, joined.
 pub(super) const SHADER_SOURCE: &str = concat!(
     include_str!("../../../../shaders/metal/common.metal"),
     include_str!("../../../../shaders/metal/rmsnorm.metal"),
     include_str!("../../../../shaders/metal/rope.metal"),
+    include_str!("../../../../shaders/metal/dequant.metal"),
     include_str!("../../../../shaders/metal/fused_dequant_gemv.metal"),
+    include_str!("../../../../shaders/metal/fused_dequant_gemm.metal"),
     include_str!("../../../../shaders/metal/paged_attention.metal"),
     include_str!("../../../../shaders/metal/misc.metal"),
 );
@@ -80,6 +101,8 @@ struct Pipeline {
     state: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
     /// Threads of one SIMD group: the size of the threadgroups the kernel is dispatched with.
     width: usize,
+    /// The most threads a threadgroup of the kernel may have.
+    max_group: usize,
 }
 
 pub(super) struct Gpu {
@@ -148,7 +171,12 @@ impl Gpu {
                     log: describe(&e),
                 })?;
             let width = state.threadExecutionWidth();
-            pipelines.push(Pipeline { state, width });
+            let max_group = state.maxTotalThreadsPerThreadgroup();
+            pipelines.push(Pipeline {
+                state,
+                width,
+                max_group,
+            });
         }
         // SAFETY: `sysconf` with a valid name has no preconditions.
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
@@ -172,6 +200,11 @@ impl Gpu {
     /// Threads of one SIMD group of `kernel`.
     pub(super) fn width(&self, kernel: Kernel) -> usize {
         self.pipelines[kernel as usize].width
+    }
+
+    /// The most threads a threadgroup of `kernel` may have.
+    pub(super) fn max_group(&self, kernel: Kernel) -> usize {
+        self.pipelines[kernel as usize].max_group
     }
 
     fn check_len(&self, len: usize) -> Result<()> {
@@ -297,6 +330,8 @@ pub(super) enum Grid {
     Threads(usize, usize, usize),
     /// One whole SIMD group per point of a `(x, y, z)` grid.
     Groups(usize, usize, usize),
+    /// One threadgroup of [`TILE_THREADS`] threads per point of a `(x, y, z)` grid.
+    Tiles(usize, usize, usize),
 }
 
 /// One command buffer being filled.
@@ -360,6 +395,20 @@ impl Pass<'_> {
                         depth,
                     },
                     group,
+                );
+            }
+            Grid::Tiles(width, height, depth) => {
+                self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize {
+                        width,
+                        height,
+                        depth,
+                    },
+                    MTLSize {
+                        width: TILE_THREADS,
+                        height: 1,
+                        depth: 1,
+                    },
                 );
             }
         }

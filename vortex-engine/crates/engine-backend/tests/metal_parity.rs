@@ -54,11 +54,13 @@ fn the_pool_is_host_memory() {
     assert_eq!(store.host_ptr(3), Some(be.kv_pool().unwrap().slot_ptr(3)));
 }
 
-/// Contexts long enough for the attention kernel to cut them into segments and to walk a
-/// segment in more than one round: a prompt fed in one batch (few segments a token), decode
-/// steps over it (many), and a batch whose rows have a long and a short context, where the
-/// short one's later segments are empty. Heads of 16 dimensions (half the kernel's threads own
-/// none) and of 64 (each owns two), half-float and float pools, blocks of 16 and 32 tokens.
+/// Contexts long enough for the attention kernel to cut them into several segments: a prompt
+/// fed in one batch, decode steps over it, and a batch whose rows have a long and a short
+/// context, where the short one's later segments are empty. Heads of 16 dimensions (half the
+/// kernel's threads own none) and of 64 (each owns two), half-float and float pools, blocks of
+/// 16 and 32 tokens. With room for 1,024 tokens a batch, the buffer of partial results holds
+/// every segment of the prompt's 602 tokens; with room for 608 it does not, and the kernels
+/// are called twice a layer, the second time from a token that is not the batch's first.
 #[test]
 fn long_contexts_are_attended_in_segments() {
     use common::parity::{Twin, options};
@@ -79,15 +81,15 @@ fn long_contexts_are_attended_in_segments() {
         vocab: 48,
         ..small.clone()
     };
-    for (spec, block_tokens, kv_dtype) in [
-        (small.clone(), 16, KvDtype::F16),
-        (small, 32, KvDtype::F32),
-        (wide_heads.clone(), 32, KvDtype::F16),
-        (wide_heads, 16, KvDtype::F32),
+    for (spec, block_tokens, kv_dtype, max_batch_tokens) in [
+        (small.clone(), 16, KvDtype::F16, MOST),
+        (small, 32, KvDtype::F32, 608),
+        (wide_heads.clone(), 32, KvDtype::F16, 608),
+        (wide_heads, 16, KvDtype::F32, MOST),
     ] {
         let model = write_gguf(&spec);
         let opts = BackendOptions {
-            max_batch_tokens: MOST,
+            max_batch_tokens,
             max_context: MOST,
             ..options(block_tokens, kv_dtype)
         };

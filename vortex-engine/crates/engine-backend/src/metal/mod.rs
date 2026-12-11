@@ -6,7 +6,7 @@
 //! | step | kernel |
 //! | :--- | :--- |
 //! | residual add and RMS norm | `fused_rmsnorm_residual` |
-//! | every matrix product, from the stored weight format | `fused_dequant_gemv_<format>` |
+//! | every matrix product, from the stored weight format | `fused_dequant_gemv_<format>` for up to 8 tokens, `fused_dequant_gemm_<format>` for more |
 //! | rotary embedding of queries and keys | `rope_inplace` |
 //! | keys and values into the paged pool | `kv_store` |
 //! | attention over the pool, through the block tables | `paged_attention_v2`, `paged_attention_combine` |
@@ -28,20 +28,24 @@
 //! the next token is chosen on the host from the shared logits buffer, by the same code as the
 //! CPU backend (so a NaN is reported the same way).
 //!
-//! # Attention in segments
+//! # The same result whatever else is in the batch
 //!
-//! A token's context is cut into segments (`Segments`) that the GPU computes side by side,
-//! each to a partial result that a second kernel combines. A batch of few tokens gets many
-//! short segments, so that one decode token over a long context keeps the GPU busy; a batch
-//! of many tokens gets one segment per token and no second kernel. The partial results live
-//! in a buffer made once, `PARTIAL_SLOTS_PER_TOKEN` segments for every token of the largest
-//! batch.
+//! A token's logits depend on its own sequence and not, in any bit, on the other rows of the
+//! batch or on how many there are. So every kernel takes its sums in an order that the token
+//! alone decides:
+//!
+//! - Attention cuts a token's context into segments of `SEGMENT` positions, one threadgroup
+//!   each, so that one decode token over a long context keeps the GPU busy; a second kernel
+//!   adds the segments up in order. The partial results live in a buffer made once, and a
+//!   batch whose segments do not all fit it is computed some tokens at a time.
+//! - The two families of matrix kernels (one for a few tokens, one for many) sum a row in the
+//!   same order, a span of 32 columns at a time with fused multiply-adds, so it does not
+//!   matter which of them a batch's size picks.
 //!
 //! # Not yet done
 //!
-//! The matrix-product kernels use one thread per output element and decode the weight row for
-//! every token of a prefill batch; `f32`, `f16` and `bf16` weights are read a byte at a time so
-//! that an unaligned tensor is not a special case. Both are correct and neither is fast.
+//! The weight decoders read a byte at a time, so that an unaligned tensor is not a special
+//! case; that is correct and not fast.
 
 mod gpu;
 
@@ -54,56 +58,61 @@ use crate::{BackendOptions, BufferHandle, ComputeBackend, FenceId, argmax};
 use engine_core::{EngineError, Result};
 use engine_proto::{ExecutionBatch, ExecutionResult};
 use engine_weights::Dtype;
-use gpu::{Buf, Gpu, Grid, Kernel, Pass, fault};
+use gpu::{Buf, Gpu, Grid, Kernel, Pass, TILE_THREADS, fault};
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Instant;
 
 const NAME: &str = "metal";
 
-/// The largest head the attention kernel has room for (`MAX_HEAD_DIM` in the shader).
-const MAX_HEAD_DIM: u32 = 256;
+/// The tile of `fused_dequant_gemm`: rows by tokens (`GEMM_ROWS`, `GEMM_TOKENS` in the shader).
+const GEMM_ROWS: usize = 64;
+const GEMM_TOKENS: usize = 32;
 
-/// Output dimensions one thread of the attention kernel can own (`MAX_LANE_DIMS` in the
-/// shader): a head of `head_dim` needs `head_dim / width` of them.
-const MAX_LANE_DIMS: u32 = 8;
+/// Tokens one threadgroup of `fused_dequant_gemv` computes (`GEMV_TOKENS` in the shader); a
+/// larger batch goes to `fused_dequant_gemm`.
+const GEMV_TOKENS: usize = 8;
 
-/// The shortest segment worth a threadgroup of its own, where a context is cut at all
-/// (`CHUNK` in the shader: one round of the kernel's loop). A multiple of both block sizes.
-const MIN_SEG_TOKENS: u32 = 64;
+/// Span sums a threadgroup of `fused_dequant_gemv` has room for (`GEMV_PARTS` in the shader),
+/// and the columns of a span (`SPAN`).
+const GEMV_PARTS: usize = 4096;
+const SPAN: usize = 32;
 
-/// Segments the partial buffer holds for every token of the largest batch.
-const PARTIAL_SLOTS_PER_TOKEN: usize = 2;
+/// Spans a thread of `fused_dequant_gemv` is given, about, where the kernel runs 32 threads
+/// abreast. Measured on an M4 Max with Qwen2.5-0.5B: 4 was the fastest of 1, 4, 8 and 16 for
+/// eight decode rows a batch and the second fastest for one.
+const GEMV_SPANS_PER_THREAD: usize = 4;
 
-/// How a batch's attention is cut up.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct Segments {
-    /// Positions per segment: a multiple of the block size, and of [`MIN_SEG_TOKENS`] where
-    /// there is more than one segment.
-    seg_tokens: u32,
-    /// Segments of the longest context in the batch. 1: the kernel writes the output itself.
-    segs: u32,
+/// Rows one threadgroup of `fused_dequant_gemv` computes for a matrix of `cols` columns: a
+/// few spans a thread, and never more than its span sums have room for. 0: a row is too
+/// long for the kernel.
+fn gemv_group_rows(cols: usize) -> usize {
+    let spans = cols.div_ceil(SPAN).max(1);
+    let most = GEMV_PARTS / (spans * GEMV_TOKENS);
+    (32 * GEMV_SPANS_PER_THREAD / spans).max(1).min(most)
 }
 
-impl Segments {
-    /// For a batch of `tokens` tokens whose longest context is `longest` positions, with room
-    /// for `slots` partial results: as many segments per token as there is room for, each a
-    /// whole number of the kernel's rounds.
-    fn for_batch(tokens: usize, longest: u32, block_tokens: u32, slots: usize) -> Segments {
-        let room = u32::try_from(slots / tokens.max(1))
-            .unwrap_or(u32::MAX)
-            .max(1);
-        let wanted = room.min(longest.div_ceil(MIN_SEG_TOKENS)).max(1);
-        let seg_tokens = if wanted == 1 {
-            longest.next_multiple_of(block_tokens)
-        } else {
-            longest.div_ceil(wanted).next_multiple_of(MIN_SEG_TOKENS)
-        };
-        Segments {
-            seg_tokens,
-            segs: longest.div_ceil(seg_tokens).max(1),
+/// Positions in one segment of a token's context (`SEGMENT` in the shader).
+const SEGMENT: u32 = 64;
+
+/// Segments the partial buffer has room for, for every token of the largest batch. (It always
+/// has room for the segments of one token at the longest context.)
+const PARTIAL_SLOTS_PER_TOKEN: usize = 8;
+
+/// The tokens of one call of the attention kernels: as many of `positions`, from the first,
+/// as a partial buffer of `slots` (token, segment) pairs holds, every token being given the
+/// segments of the longest context among them. Returns how many tokens, and those segments.
+fn attention_call(positions: &[u32], slots: usize) -> (usize, u32) {
+    let (mut tokens, mut segs) = (0usize, 0u32);
+    for &position in positions {
+        let most = segs.max(position / SEGMENT + 1);
+        if (tokens + 1).saturating_mul(most as usize) > slots {
+            break;
         }
+        tokens += 1;
+        segs = most;
     }
+    (tokens, segs)
 }
 
 // The parameter structs of the kernels; the shaders declare the same fields in the same order.
@@ -140,6 +149,8 @@ struct GemvParams {
     tokens: u32,
     has_bias: u32,
     bias_offset: u32,
+    group_rows: u32,
+    width: u32,
 }
 
 #[repr(C)]
@@ -157,7 +168,7 @@ struct AttnParams {
     width: u32,
     tokens: u32,
     scale: f32,
-    seg_tokens: u32,
+    first_token: u32,
     segs: u32,
     _pad: u32,
 }
@@ -178,7 +189,7 @@ struct KvStoreParams {
 
 const _: () = assert!(size_of::<NormParams>() == 32);
 const _: () = assert!(size_of::<RopeParams>() == 16);
-const _: () = assert!(size_of::<GemvParams>() == 32);
+const _: () = assert!(size_of::<GemvParams>() == 40);
 const _: () = assert!(size_of::<AttnParams>() == 72);
 const _: () = assert!(size_of::<KvStoreParams>() == 48);
 
@@ -197,6 +208,21 @@ fn gemv_kernel(dtype: Dtype) -> Result<Kernel> {
                 "the Metal backend has no kernel for weight format {other}"
             )));
         }
+    })
+}
+
+/// The tile kernel of the format whose one-element kernel is `gemv`.
+fn gemm_kernel(dtype: Dtype) -> Result<Kernel> {
+    Ok(match gemv_kernel(dtype)? {
+        Kernel::GemvF32 => Kernel::GemmF32,
+        Kernel::GemvF16 => Kernel::GemmF16,
+        Kernel::GemvBf16 => Kernel::GemmBf16,
+        Kernel::GemvQ4_0 => Kernel::GemmQ4_0,
+        Kernel::GemvQ5_0 => Kernel::GemmQ5_0,
+        Kernel::GemvQ8_0 => Kernel::GemmQ8_0,
+        Kernel::GemvQ4K => Kernel::GemmQ4K,
+        Kernel::GemvQ6K => Kernel::GemmQ6K,
+        other => return Err(fault(format!("{other:?} is not a matrix kernel"))),
     })
 }
 
@@ -267,28 +293,28 @@ impl MetalBackend {
         let cfg = weights.config();
         opts.validate(cfg.max_position_embeddings)?;
         let layout = KvLayout::for_model(cfg, opts.block_tokens, opts.kv_dtype)?;
-        if cfg.head_dim() > MAX_HEAD_DIM {
-            return Err(EngineError::Unsupported(format!(
-                "attention heads of {} dimensions; the Metal attention kernel is built for up \
-                 to {MAX_HEAD_DIM}",
-                cfg.head_dim()
-            )));
-        }
         for m in weights.matrices() {
-            gemv_kernel(m.dtype)?;
+            gemm_kernel(m.dtype)?;
+            if gemv_group_rows(m.cols) == 0 {
+                return Err(EngineError::Unsupported(format!(
+                    "a weight matrix of {} columns; the Metal matrix kernels are built for up \
+                     to {}",
+                    m.cols,
+                    GEMV_PARTS / GEMV_TOKENS * SPAN
+                )));
+            }
         }
         let gpu = Gpu::new()?;
-        let width = gpu.width(Kernel::Attention) as u32;
-        if cfg.head_dim() > width * MAX_LANE_DIMS {
-            return Err(EngineError::Unsupported(format!(
-                "attention heads of {} dimensions on `{}`, whose kernels run {width} threads \
-                 abreast; the Metal attention kernel is built for up to {MAX_LANE_DIMS} \
-                 dimensions a thread",
-                cfg.head_dim(),
-                gpu.name()
-            )));
+        for m in weights.matrices() {
+            let most = gpu.max_group(gemm_kernel(m.dtype)?);
+            if most < TILE_THREADS {
+                return Err(EngineError::Unsupported(format!(
+                    "`{}` runs threadgroups of at most {most} threads; the Metal matrix \
+                     kernels are written for {TILE_THREADS}",
+                    gpu.name()
+                )));
+            }
         }
-
         // The model file, shared as it is mapped. A mapping covers whole pages, so its length
         // rounded up to a page is still mapped (the tail past the end of the file reads as
         // zeros).
@@ -306,7 +332,8 @@ impl MetalBackend {
         let t = opts.max_batch_tokens;
         let rows = opts.max_batch_rows;
         let table_capacity = rows * opts.max_context.div_ceil(opts.block_tokens as usize);
-        let partial_slots = t * PARTIAL_SLOTS_PER_TOKEN;
+        let partial_slots =
+            (t * PARTIAL_SLOTS_PER_TOKEN).max(opts.max_context.div_ceil(SEGMENT as usize));
         let heads = cfg.num_attention_heads as usize;
 
         let mut vectors: Vec<f32> = Vec::new();
@@ -423,6 +450,13 @@ impl MetalBackend {
         bias: Option<u32>,
         tokens: usize,
     ) -> Result<()> {
+        let few = tokens <= GEMV_TOKENS;
+        let kernel = if few {
+            gemv_kernel(m.dtype)?
+        } else {
+            gemm_kernel(m.dtype)?
+        };
+        let group_rows = gemv_group_rows(m.cols);
         let params = GemvParams {
             weight_offset: m.offset as u64,
             rows: m.rows as u32,
@@ -431,9 +465,16 @@ impl MetalBackend {
             tokens: tokens as u32,
             has_bias: u32::from(bias.is_some()),
             bias_offset: bias.unwrap_or(0),
+            group_rows: group_rows as u32,
+            width: self.gpu.width(kernel) as u32,
+        };
+        let grid = if few {
+            Grid::Groups(m.rows.div_ceil(group_rows), tokens.div_ceil(GEMV_TOKENS), 1)
+        } else {
+            Grid::Tiles(m.rows.div_ceil(GEMM_ROWS), tokens.div_ceil(GEMM_TOKENS), 1)
         };
         pass.run(
-            gemv_kernel(m.dtype)?,
+            kernel,
             &params,
             &[
                 (&self.weights_buf, 0),
@@ -441,7 +482,7 @@ impl MetalBackend {
                 (y, 0),
                 (&self.bufs.vectors, 0),
             ],
-            Grid::Threads(m.rows, tokens, 1),
+            grid,
         );
         Ok(())
     }
@@ -460,9 +501,6 @@ impl MetalBackend {
         let f16 = u32::from(layout.dtype == KvDtype::F16);
         let half_split = u32::from(self.weights.rope_pairing() == RopePairing::HalfSplit);
         let slot_bytes = self.pool()?.slot_bytes() as u64;
-        // The same cut for every layer: it depends on the batch alone.
-        let longest = batch.positions.iter().max().map_or(1, |&p| p + 1);
-        let cut = Segments::for_batch(t, longest, layout.block_tokens, self.partial_slots);
 
         let norm = |first: usize, count: usize, to: usize, has_delta: bool, weight: u32| {
             let params = NormParams {
@@ -534,44 +572,53 @@ impl MetalBackend {
                 &[(&b.k, 0), (&b.v, 0), (pool_buf, 0), (&b.slot_mapping, 0)],
                 Grid::Threads(kv_dim, t, 1),
             );
-            let attention = AttnParams {
-                slot_bytes,
-                key_base,
-                value_base,
-                token_bytes: layout.token_bytes() as u32,
-                heads,
-                kv_heads,
-                head_dim,
-                block_tokens: layout.block_tokens,
-                f16,
-                width: self.gpu.width(Kernel::Attention) as u32,
-                tokens: t as u32,
-                scale: 1.0 / (head_dim as f32).sqrt(),
-                seg_tokens: cut.seg_tokens,
-                segs: cut.segs,
-                _pad: 0,
-            };
-            pass.run(
-                Kernel::Attention,
-                &attention,
-                &[
-                    (&b.q, 0),
-                    (&b.attn, 0),
-                    (pool_buf, 0),
-                    (&b.positions, 0),
-                    (&b.table_offsets, 0),
-                    (&b.block_tables, 0),
-                    (&b.partial, 0),
-                ],
-                Grid::Groups(cut.segs as usize, heads as usize, t),
-            );
-            if cut.segs > 1 {
+            // As many tokens a call as the partial buffer holds the segments of.
+            let mut first = 0;
+            while first < t {
+                let (count, segs) = attention_call(&batch.positions[first..t], self.partial_slots);
+                if count == 0 {
+                    return Err(fault(format!(
+                        "position {} has more segments than the {} the attention buffer holds",
+                        batch.positions[first], self.partial_slots
+                    )));
+                }
+                let attention = AttnParams {
+                    slot_bytes,
+                    key_base,
+                    value_base,
+                    token_bytes: layout.token_bytes() as u32,
+                    heads,
+                    kv_heads,
+                    head_dim,
+                    block_tokens: layout.block_tokens,
+                    f16,
+                    width: self.gpu.width(Kernel::Attention) as u32,
+                    tokens: count as u32,
+                    scale: 1.0 / (head_dim as f32).sqrt(),
+                    first_token: first as u32,
+                    segs,
+                    _pad: 0,
+                };
+                pass.run(
+                    Kernel::Attention,
+                    &attention,
+                    &[
+                        (&b.q, 0),
+                        (&b.partial, 0),
+                        (pool_buf, 0),
+                        (&b.positions, 0),
+                        (&b.table_offsets, 0),
+                        (&b.block_tables, 0),
+                    ],
+                    Grid::Groups(segs as usize, heads as usize, count),
+                );
                 pass.run(
                     Kernel::AttentionCombine,
                     &attention,
                     &[(&b.partial, 0), (&b.attn, 0), (&b.positions, 0)],
-                    Grid::Threads(head_dim as usize, heads as usize, t),
+                    Grid::Threads(head_dim as usize, heads as usize, count),
                 );
+                first += count;
             }
 
             self.gemv(pass, &lw.o, &b.attn, &b.proj, lv.o_bias, t)?;
@@ -762,54 +809,68 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_batch_of_few_tokens_gets_many_segments_and_a_full_one_gets_one() {
-        let slots = 576 * PARTIAL_SLOTS_PER_TOKEN;
-        // One decode token over 4,040 positions: 64 segments of 64.
-        let one = Segments::for_batch(1, 4040, 16, slots);
-        assert_eq!((one.seg_tokens, one.segs), (64, 64));
-        // Eight decode rows: still as many as the context is worth.
-        assert_eq!(Segments::for_batch(8, 4040, 16, slots), one);
-        // A prefill chunk of 512 tokens: two segments each is what there is room for.
-        let prefill = Segments::for_batch(512, 4040, 16, slots);
-        assert_eq!((prefill.seg_tokens, prefill.segs), (2048, 2));
-        // The largest batch: one segment, so the kernel writes the output itself.
-        let full = Segments::for_batch(576, 4040, 16, 576);
-        assert_eq!((full.seg_tokens, full.segs), (4048, 1));
-        // A context of one round or less is one segment however few the tokens.
-        assert_eq!(Segments::for_batch(1, 64, 32, slots).segs, 1);
-        let two = Segments::for_batch(1, 100, 32, slots);
-        assert_eq!((two.seg_tokens, two.segs), (64, 2));
-        assert_eq!(
-            Segments::for_batch(1, 1, 16, slots),
-            Segments {
-                seg_tokens: 16,
-                segs: 1
-            }
-        );
+    fn a_call_takes_the_tokens_whose_segments_fit() {
+        // One decode token over 4,040 positions: 64 segments.
+        assert_eq!(attention_call(&[4039], 4608), (1, 64));
+        // A context of one segment or less, and the first position past it.
+        assert_eq!(attention_call(&[0], 64), (1, 1));
+        assert_eq!(attention_call(&[63], 64), (1, 1));
+        assert_eq!(attention_call(&[64], 64), (1, 2));
+        // A prefill chunk at positions 3,500 to 4,011 and 4,608 slots. Positions up to 3,583
+        // have 56 segments, and 82 tokens of 56 fit (83 do not). The next call starts at
+        // 3,582: up to 3,647 is 57 segments, past it 58, of which 79 tokens fit.
+        let chunk: Vec<u32> = (3500..4012).collect();
+        assert_eq!(attention_call(&chunk, 4608), (82, 56));
+        assert_eq!(attention_call(&chunk[82..], 4608), (79, 58));
+        // Short rows all fit; a long one after them ends the call where it would not.
+        assert_eq!(attention_call(&[0, 1, 2, 3], 8), (4, 1));
+        assert_eq!(attention_call(&[0, 1, 2, 200], 8), (3, 1));
+        assert_eq!(attention_call(&[200, 0, 1, 2], 8), (2, 4));
+        // No room for even one token is the caller's error to report.
+        assert_eq!(attention_call(&[640], 8), (0, 0));
+        assert_eq!(attention_call(&[], 8), (0, 0));
     }
 
     #[test]
-    fn segments_cover_the_context_and_fit_the_partial_buffer() {
-        for block_tokens in [16, 32] {
-            for tokens in [1usize, 2, 7, 64, 511, 576] {
-                for slots in [576usize, 1152, 5000] {
-                    for longest in (1..=9000u32).step_by(37).chain([64, 65, 128, 4096, 32768]) {
-                        let cut = Segments::for_batch(tokens, longest, block_tokens, slots);
-                        let what = format!("{tokens} tokens, {longest} positions: {cut:?}");
-                        assert_eq!(cut.seg_tokens % block_tokens, 0, "{what}");
-                        assert!(cut.segs >= 1, "{what}");
-                        assert!(
-                            cut.segs as u64 * cut.seg_tokens as u64 >= longest as u64,
-                            "{what}"
-                        );
-                        // No segment is empty for the longest context.
-                        assert!((cut.segs - 1) * cut.seg_tokens < longest, "{what}");
-                        assert!(tokens * cut.segs as usize <= slots.max(tokens), "{what}");
-                        if cut.segs > 1 {
-                            assert_eq!(cut.seg_tokens % MIN_SEG_TOKENS, 0, "{what}");
-                        }
-                    }
+    fn a_group_of_the_small_batch_kernel_fits_its_span_sums() {
+        // 896 columns are 28 spans: 4 rows make 112 spans for 32 threads.
+        assert_eq!(gemv_group_rows(896), 4);
+        // 4,864 columns are 152 spans: one row is already more than 4 a thread.
+        assert_eq!(gemv_group_rows(4864), 1);
+        // A short row: 2 spans, 64 rows.
+        assert_eq!(gemv_group_rows(64), 64);
+        assert_eq!(gemv_group_rows(33), 64);
+        // The longest row the span sums have room for, and the first that is too long.
+        assert_eq!(gemv_group_rows(16384), 1);
+        assert_eq!(gemv_group_rows(16385), 0);
+        for cols in 1..=16384usize {
+            let rows = gemv_group_rows(cols);
+            assert!(rows >= 1, "{cols} columns");
+            assert!(
+                rows * cols.div_ceil(SPAN) * GEMV_TOKENS <= GEMV_PARTS,
+                "{cols} columns: {rows} rows"
+            );
+        }
+    }
+
+    #[test]
+    fn calls_cover_every_token_within_the_buffer() {
+        for slots in [64usize, 100, 1152, 4608] {
+            for (start, len) in [(0u32, 1usize), (0, 576), (3000, 512), (4000, 96)] {
+                // A prefill row, then decode rows of other sequences, short and long.
+                let mut positions: Vec<u32> = (start..start + len as u32).collect();
+                positions.extend([5, 4095, 0, 2047]);
+                let mut first = 0;
+                while first < positions.len() {
+                    let (count, segs) = attention_call(&positions[first..], slots);
+                    let what = format!("{slots} slots, from {first}: {count} of {segs}");
+                    assert!(count >= 1, "{what}");
+                    assert!(count * segs as usize <= slots, "{what}");
+                    let longest = positions[first..first + count].iter().max().unwrap();
+                    assert_eq!(segs, longest / SEGMENT + 1, "{what}");
+                    first += count;
                 }
+                assert_eq!(first, positions.len());
             }
         }
     }
