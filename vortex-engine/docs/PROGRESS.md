@@ -39,9 +39,10 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   `git ls-remote` shows the branch at f3fd0d0 and `main` unchanged at 9664ee1. **Local, not
   pushed:** 1327f8f (the record of that push, documents only), 7438c6a (the gate verdicts,
   `scripts/bench-llamacpp.py` and the benchmark record), b07655e (finding 22, Qwen4),
-  9af1007 (**code**: the Metal attention kernel in segments, speed step 1) and the record
+  9af1007 (**code**: the Metal attention kernel in segments, speed step 1), baed842 (its
+  record), 3e901a8 (**code**: the Metal matrix kernels, speed steps 2 and 3) and the record
   commit after it. They go out with the next approved push, after both CI scripts on the
-  head; neither CI script has run on 9af1007.
+  head; neither CI script has run on 9af1007 or 3e901a8.
 - **Gate 4** ("End-to-end integration test serves 8 concurrent streaming requests sharing a
   4k-token system prompt, verifying prefix-cache hits and clean shutdown"): **the test passes**
   on the CPU and Metal backends (macOS; CPU also on Linux) and on Vulkan through MoltenVK. It
@@ -982,12 +983,16 @@ Read from the kernels, as likely causes, **not yet tested one by one**:
 Metal first, because it is the backend that can be measured here; each step keeps the Gate 3
 parity tests green, gets its mutations, and ends with the benchmark above run again.
 
-1. **Done in a first form (9af1007, see below).** Attention kernel: one pass over the keys
-   (a running maximum), a token's context spread over several thread groups with a small
-   combining step. Left for later: a kernel that computes several query tokens against a
-   block of keys at once (prefill attention is still 193 ms a pass at a 3,300-token context).
-2. Matrix kernel for prefill: decode a block of weights once and apply it to a tile of tokens.
-3. Matrix kernel for decode: a long row shared out across a SIMD group.
+1. **Done in a first form (9af1007, changed again in 3e901a8, see below).** Attention
+   kernel: each key read once, a token's context spread over several thread groups with a
+   small combining step. Left for later: a kernel that computes several query tokens against
+   a block of keys at once (prefill attention is 10 ms rising to 118 ms a pass, now the
+   larger part of a prefill pass at long contexts).
+2. **Done (3e901a8, see below).** Matrix kernel for prefill: decode a block of weights once
+   and apply it to a tile of tokens. 288 ms a pass became 69 ms.
+3. **Done in a first form (3e901a8).** Matrix kernel for decode: a few rows shared out
+   across a SIMD group. 7.8 ms a token became 6.6 ms; decoding the weights is now most of
+   it (see "what is left" below).
 4. Default cache size from `--context` x `--parallel` (memory).
 5. The same three kernels in Vulkan's GLSL (which also shortens the loops that finding 21 is
    about), parity run on MoltenVK and llvmpipe.
@@ -1047,11 +1052,127 @@ matrix kernel is now the larger part of both**: 288 ms of every prefill pass and
 every decode pass. Rounds of 64, 128 and 256 positions and one, two or four segments a
 token were tried: prefill attention moved by under 20 %, decode attention was best at 64.
 
+### Steps 2 and 3: the Metal matrix kernels (2026-12-11, commit 3e901a8, local)
+
+What changed, all in `engine-backend`'s Metal backend and `shaders/metal`:
+
+- `dequant.metal` (new): the weight decoders, sixteen weights at a time, and **the one order
+  of summation** both matrix kernels keep to: a row is cut into spans of 32 columns; a span's
+  sum takes its columns in order with fused multiply-adds; the spans are added in order, the
+  bias last.
+- `fused_dequant_gemm.metal` (new), for batches of more than 8 tokens: a threadgroup of 128
+  threads computes a tile of 64 rows by 32 tokens a span at a time; the tile's weights are
+  decoded once into threadgroup memory, and each thread adds the span to its own 4 rows by 4
+  tokens.
+- `fused_dequant_gemv.metal` (rewritten), for up to 8 tokens: one SIMD group computes a few
+  rows (4 spans a thread, about), decoding each span once for all its tokens.
+- `paged_attention.metal`: **the segments are now 64 positions whatever else is in the
+  batch** (in 9af1007 the cut depended on how many tokens the batch had). A batch whose
+  segments do not all fit the partial-results buffer (8 segments for every token of the
+  largest batch, and never fewer than one token's at the longest context: 17 MiB for this
+  model) is computed some tokens at a time. The second kernel always runs.
+- `metal/mod.rs`, `metal/gpu.rs`: the choice of kernel, the tile dispatch, the per-call loop.
+
+**Why one order of summation.** `several_decode_rows_of_one_sequence` (Phase 3) requires a
+token's logits to be the same, bit for bit, whatever else is in its batch. With a tile kernel
+for large batches and another kernel for small ones, that holds only if both add in the same
+order. The first tile kernel written here used Metal's SIMD-group matrices
+(`simdgroup_multiply_accumulate`), whose order of summation is not documented: it passed the
+test only when it was used for every batch size, and at one token it took 16.8 ms a pass
+against the old kernel's 7.8 ms. The kernels committed spell the order out instead. This is
+finding 23: the spelt-out tile kernel is slower than the SIMD-group one.
+
+Checked on 3e901a8's code (macOS, working tree, before the commit):
+
+- `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets -- -D warnings`
+  clean; `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p engine-backend` clean.
+- `cargo test --workspace`: **290 passed, 0 failed, 24 ignored** (41 suites).
+- `cargo test -p engine-backend --test metal_parity`: 12 passed. Among them the bit-for-bit
+  test above (a one-token batch, which the small kernel computes, against the same token in
+  a batch of 27, which the tile kernel computes) and every weight format against the CPU
+  reference. `long_contexts_are_attended_in_segments` now also runs with room for 608
+  tokens a batch, where a 602-token batch needs two attention calls a layer.
+- Real model (the command under step 1): `f32` keys and values 2.55e-5 (4.15e-5 after step
+  1), half floats 5.48e-3 (finding 10), same token at 13 of 13 steps.
+- `cargo test --release -p engine-scheduler --locked --test zero_alloc`: 1 passed.
+- Mutations (`scripts/mutation-check.py 33 34 35 36 37 92 93 94 95 96 97 98 99 100 101 102
+  103 104`): **18 caught, 0 not caught**; sources restored. 35, 37 and 92 to 97 were
+  rewritten for the new code and 98 to 104 are new (104 in all). 96 (an attention call that
+  starts at the wrong token) was **not caught at first**: no test had a batch that needed two
+  calls; the 608-token case above was added for it. 104 (the small kernel adds a span
+  backwards) is caught by the bit-for-bit test alone.
+- `vortex bench`, one request with a 4,003-token system prompt: the same output digest as
+  before both steps (`8c6a66770947a7cb`), 1.44 s (3.54 s after step 1, 6.07 s before).
+- **Not run:** either CI script (they run before a push), the Linux leg, the Vulkan tests
+  (no Vulkan or shared code changed).
+
+Benchmark again (12:32 to 12:33 PST, same command, GPU only, medians of 3 alternating runs;
+compute scaled 10.7x over 12 processes just before, memory pressure normal; all six servers
+exited 0):
+
+| Workload | Measure | vortex at the start | after step 1 | now | llama.cpp now |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| single | prompt tokens/s | 863 | 1,231 | 3,358 | 10,258 |
+| | decode tokens/s at that context | 19.4 | 90.8 | 102.7 | 313.3 |
+| shared | wall time | 12.21 s | 5.95 s | **4.13 s** | 4.19 s |
+| | first token, median / last | 5.20 / 5.20 s | 3.56 / 3.56 s | 1.31 / 1.31 s | 1.74 / 3.10 s |
+| shared-again | wall time | 7.55 s | 2.68 s | 2.75 s | 1.19 s |
+| | generated tokens/s, all 8 | 120.7 | 345.7 | 331.3 | 803.8 |
+| short | generated tokens/s, all 8 | 197 | 196 | 212 | 408 |
+| memory | | 871 MiB | 769 MiB | 785 MiB | 1,486 MiB |
+
+Eight requests sharing a new 4,004-token prompt now finish as fast as on llama.cpp, with
+every first token at 1.3 s. Where all eight decode together over a cached prompt
+(shared-again) nothing was gained: the small kernel is no faster than the old one at eight
+rows a batch.
+
+Profile (same temporary patch as before; never committed), one request:
+
+| | at the start | after step 1 | now |
+| :--- | ---: | ---: | ---: |
+| prefill pass of 512 tokens: matrices | 294 ms | 288 ms | 69 ms |
+| prefill pass: attention, first to last pass | 32 to 479 ms | 13 to 193 ms | 10 to 118 ms |
+| decode pass at 4,040 context: matrices | 8.1 ms | 7.8 ms | 6.6 ms |
+| decode pass: attention | 41.6 ms | 2.4 ms | 1.8 ms |
+| decode pass: everything else | 1.2 ms | 1.2 ms | 1.2 ms |
+
+Eight decode rows a pass (eight requests at once): matrices 15.9 ms, attention 4.0 ms, other
+1.2 ms.
+
+What was tried and measured on the way (each a profile of the same request):
+
+- Tile kernel on SIMD-group matrices: 45 ms a prefill pass, 16.8 ms a one-token pass.
+- Spelt-out tile kernel, each thread 4 rows by 4 tokens, weights read one float at a time
+  from threadgroup memory: 91 ms; four floats at a time: 69 ms (committed).
+- Each thread 8 rows by 4 tokens (tile of 64 by 64): 127 ms with the rows one after another,
+  79 ms with them interleaved.
+- Multiply and add in place of fused multiply-add: 69 ms, and the same bits.
+- With the weight decoding made trivial: 62 ms, so about 7 ms of the 69 is decoding.
+- Small kernel as first written (the span's length as the loop bound): 15.0 ms a one-token
+  pass; with a fixed bound: 7.0 ms. With only one multiply-add a span: 4.8 ms, so most of a
+  decode pass's matrix time is decoding weights and per-span overhead, not multiplying.
+- Rows a threadgroup of the small kernel (spans a thread 1, 4, 8, 16, as many as fit): one
+  row a pass 9.0, 6.6, 6.1, 6.9, 6.9 ms; eight rows a pass 18.8, 15.9, 16.8, 20.0, 20.0 ms.
+  4 is committed.
+- Partial-results buffer of 2, 8, 32 segments a token of the largest batch: prefill
+  attention 144, 117, 117 ms at the last full pass. 8 is committed.
+
+**What is left**, by what the profile says is largest:
+
+- Decode: the weight decoders read a byte at a time and decode every weight to a float
+  before multiplying (about 5 of the 6.6 ms). Reading words, and for the block formats
+  summing the quantised values against the activations and scaling once a block, would cut
+  it; the second changes the order of summation in both kernels.
+- Prefill: attention (10 to 118 ms a pass) is now larger than the matrices (69 ms) at long
+  contexts; then the tile kernel itself (finding 23).
+- Eight rows decoding together: matrices 15.9 ms, attention 4.0 ms a pass.
+
 ## In flight / interrupted
 
 **Nothing is in flight.** Phase 4's work is done and pushed. The speed work (see "After
-Phase 4: speed") is approved ("Speed work first"); its step 1 is done and committed locally,
-step 2 (the matrix kernel for prefill) is next and not started.
+Phase 4: speed") is approved ("Speed work first"); its steps 1 to 3 are done and committed
+locally (3 in a first form), nothing is half-written, and step 4 (the default cache size) is
+next and not started.
 (Owner, 2026-12-11:
 "Yes, start Phase 4", on the plan below; the
 approval covers adding the `tokio` and `axum` crates and downloading Qwen2.5-0.5B-Instruct's
@@ -1220,6 +1341,23 @@ metadata, TLS, tool calling.
     The kernel work in "After Phase 4: speed" carries over (Qwen4 still multiplies matrices
     and attends); support for the architecture is a project of its own, larger than a phase.
 
+23. **The same bits whatever else is in the batch, or a faster prefill** (medium; found
+    2026-12-11 in speed step 2; the owner decides). The Metal backend guarantees that a
+    token's logits do not depend, in any bit, on the other rows of its batch
+    (`several_decode_rows_of_one_sequence`, `crates/engine-backend/tests/common/parity.rs`),
+    so that a request's output does not change with what else the server is doing. Keeping
+    that across two matrix kernels means both spell out their order of summation
+    (`shaders/metal/dequant.metal`). A tile kernel on Metal's SIMD-group matrices measured
+    45 ms a 512-token prefill pass against 69 ms for the spelt-out one, but Metal does not
+    document the order it adds in, so the small-batch kernel cannot be made to match it.
+    Choices: (a) keep the guarantee, as committed; (b) give it up on Metal (a token's logits
+    would then differ in the last bits with the size of its batch, as they do in llama.cpp)
+    and take the faster tile kernel: by the profile above the eight prefill passes of a
+    4,000-token prompt would take about 0.96 s of GPU time in place of 1.15 s (not
+    benchmarked end to end); (c) keep it and look for a
+    faster spelt-out kernel. The first form is kept in no file: it is in this session's
+    history only, and is short to write again from the description under steps 2 and 3.
+
 ## How Phase 2 reads the specification where it is silent
 
 - **Watermarks.** At the critical mark, RAM copies of blocks already on NVMe are dropped at once.
@@ -1309,10 +1447,12 @@ metadata, TLS, tool calling.
    `vortex-engine/` needs both CI scripts on the new head before it is pushed.
 4. Owner: the Phase 4 decisions listed in findings 18, 20 and 21, and whether Gate 4 is
    called passed with Vulkan proven on MoltenVK only.
-5. **Next: step 2 of the speed plan** in "After Phase 4: speed" (the Metal matrix kernel for
-   prefill: decode a block of weights once and apply it to a tile of tokens), then step 3.
-   Qwen4 support (finding 22) comes after the speed work, by the owner's choice. After each
-   step: `cargo test --workspace`,
+5. **Next in the speed plan** ("After Phase 4: speed"): steps 1 to 3 are done on Metal
+   (3e901a8). Then, in the plan's order, step 4 (default cache size from `--context` x
+   `--parallel`), step 5 (the same kernels in Vulkan's GLSL), step 6 (CPU on several
+   threads); "what is left" under steps 2 and 3 lists what would make Metal faster still
+   (the weight decoders first), and finding 23 is the owner's. Qwen4 support (finding 22)
+   comes after the speed work, by the owner's choice. After each step: `cargo test --workspace`,
    the Metal and Vulkan parity tests, the mutation check for the changed kernel, and
    `scripts/bench-llamacpp.py` again on a free machine.
 6. If asked for: an AVX2 or AVX-512 path (finding 13); matrices split across buffers for
