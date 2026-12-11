@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Local CI for vortex-engine: the three commands of CLAUDE.md §6 on one commit, on this Mac and
-# in a Linux container. CI for this repository runs on the local machine, never on GitHub.
+# Local CI for vortex-engine: the three commands of CLAUDE.md §6 and the device tests on one
+# commit, on this Mac and in a Linux container. CI for this repository runs on the local machine,
+# never on GitHub.
 #
 # Usage: vortex-engine/scripts/ci-local.sh [<commit>] [--only macos|linux] [--keep]
 #
@@ -15,6 +16,15 @@
 #   cargo fmt --all -- --check
 #   cargo clippy --workspace --all-targets --locked -- -D warnings
 #   cargo test --workspace --locked
+#   cargo test --release -p engine-backend --locked --test zero_alloc   (the decode loop allocates
+#       nothing; Metal's count is only asserted in a release build)
+#   the Vulkan device tests, which `cargo test` leaves ignored: the backend's own, its parity
+#       with the CPU reference, and its zero-allocation decode loop
+# The Linux leg also runs scripts/build-shaders.sh --check (the committed SPIR-V is what the
+# kernels' sources compile to). Vulkan on Linux is Mesa's software driver, in the image
+# vortex-ci-vulkan:<version>. On the Mac it is MoltenVK through the loader VORTEX_VULKAN_LOADER
+# names, or Homebrew's if that is unset (brew install molten-vk vulkan-loader); with neither, the
+# macOS leg does not run the Vulkan tests, and its result line and the pass record say so.
 # A leg also fails if its log has any line starting with "warning".
 #
 # How it works (the same conventions as the repository's scripts/ci-local.sh)
@@ -22,8 +32,10 @@
 #     is never built, so uncommitted changes cannot make a run pass or fail.
 #   - Toolchain: the Rust version of the local rust:1-bookworm image, on both legs. The image is
 #     pulled only if it is missing (VORTEX_CI_PULL=1 refreshes it). The Linux leg uses
-#     llmario-ci-rust:<version>, the image scripts/ci-local.sh builds (rustfmt, clippy, jq); it is
-#     built here with the same recipe if absent. The macOS leg needs that version in rustup.
+#     vortex-ci-vulkan:<version>: llmario-ci-rust:<version>, the image scripts/ci-local.sh builds
+#     (rustfmt, clippy, jq), plus Mesa's Vulkan drivers and the GLSL compiler. Both are built here
+#     if absent (the second downloads Debian packages). The macOS leg needs that Rust version in
+#     rustup.
 #   - Caches: the named volumes llmario-ci-cargo-home-cache (shared with scripts/ci-local.sh)
 #     and vortex-ci-linux-target-cache; on the Mac, $VORTEX_CI_CACHE/target-macos
 #     (default ~/Library/Caches/vortex-ci).
@@ -38,7 +50,13 @@ STEPS=(
   'cargo fmt --all -- --check'
   'cargo clippy --workspace --all-targets --locked -- -D warnings'
   'cargo test --workspace --locked'
+  'cargo test --release -p engine-backend --locked --test zero_alloc'
 )
+VULKAN_STEPS=(
+  'cargo test -p engine-backend --locked --lib --test vulkan_parity -- --ignored --test-threads=1'
+  'cargo test --release -p engine-backend --locked --test zero_alloc -- --ignored'
+)
+BREW_VULKAN_LOADER=/opt/homebrew/lib/libvulkan.dylib
 
 log() { printf '%s %s\n' "$(date -u +%H:%M:%S)" "$*"; }
 die() { echo "vortex ci-local: $*" >&2; exit 2; }
@@ -48,7 +66,7 @@ while [ $# -gt 0 ]; do
   case $1 in
     --only) [ $# -ge 2 ] || die "--only needs macos or linux"; ONLY=$2; shift 2 ;;
     --keep) KEEP=1; shift ;;
-    -h|--help) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,45p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     -*) die "unknown option $1" ;;
     *) COMMIT=$1; shift ;;
   esac
@@ -90,7 +108,14 @@ fi
 RUST_VERSION=$(docker run --rm "$BASE_IMAGE" rustc --version | awk '{print $2}')
 [ -n "$RUST_VERSION" ] || die "could not read the Rust version from $BASE_IMAGE"
 IMAGE="llmario-ci-rust:$RUST_VERSION"
+VULKAN_IMAGE="vortex-ci-vulkan:$RUST_VERSION"
 log "Rust $RUST_VERSION"
+
+# Which Vulkan loader the macOS leg uses, if any.
+MAC_VULKAN_LOADER="${VORTEX_VULKAN_LOADER:-}"
+if [ -z "$MAC_VULKAN_LOADER" ] && [ -e "$BREW_VULKAN_LOADER" ]; then
+  MAC_VULKAN_LOADER=$BREW_VULKAN_LOADER
+fi
 
 # counts <log>: "N passed, N failed, N ignored (N suites)" summed over the log's test results.
 counts() {
@@ -118,6 +143,15 @@ run_macos() {
       printf '\n==> [%s] %s\n' "$(date -u +%H:%M:%S)" "$step"
       bash -eo pipefail -c "$step"
     done
+    if [ -n "$MAC_VULKAN_LOADER" ]; then
+      export VORTEX_VULKAN_LOADER="$MAC_VULKAN_LOADER"
+      for step in "${VULKAN_STEPS[@]}"; do
+        printf '\n==> [%s] %s\n' "$(date -u +%H:%M:%S)" "$step"
+        bash -eo pipefail -c "$step"
+      done
+    else
+      printf '\n==> Vulkan tests not run: no Vulkan loader on this Mac\n'
+    fi
   )
 }
 
@@ -132,17 +166,25 @@ RUN rustup component add rustfmt clippy \\
  && rm -rf /var/lib/apt/lists/*
 EOF
   fi
+  if ! docker image inspect "$VULKAN_IMAGE" >/dev/null 2>&1; then
+    echo "building $VULKAN_IMAGE (Mesa Vulkan drivers, glslang, spirv-tools)"
+    docker build -q --label llmario-ci.image=1 -t "$VULKAN_IMAGE" - <<EOF
+FROM $IMAGE
+RUN apt-get update && apt-get install -y --no-install-recommends \\
+      mesa-vulkan-drivers libvulkan1 vulkan-tools glslang-tools spirv-tools
+EOF
+  fi
   docker run -d --name "$CONTAINER" \
     -v llmario-ci-cargo-home-cache:/cargo-home \
     -v vortex-ci-linux-target-cache:/target \
-    -e CARGO_HOME=/cargo-home -e CARGO_TARGET_DIR=/target \
+    -e CARGO_HOME=/cargo-home -e CARGO_TARGET_DIR=/target -e XDG_RUNTIME_DIR=/tmp \
     -e CARGO_TERM_COLOR=never -e CARGO_INCREMENTAL=0 -e CI=true \
     -e PATH=/cargo-home/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
-    "$IMAGE" sleep infinity >/dev/null
+    "$VULKAN_IMAGE" sleep infinity >/dev/null
   docker exec "$CONTAINER" mkdir -p /src
   git -C "$REPO" archive "$SHA" vortex-engine | docker exec -i "$CONTAINER" tar -xm -C /src
   docker exec "$CONTAINER" sh -c 'uname -sm; rustc --version'
-  for step in "${STEPS[@]}"; do
+  for step in 'scripts/build-shaders.sh --check' "${STEPS[@]}" "${VULKAN_STEPS[@]}"; do
     printf '\n==> [%s] %s\n' "$(date -u +%H:%M:%S)" "$step"
     docker exec "$CONTAINER" bash -eo pipefail -c "cd /src/vortex-engine && $step"
   done
@@ -161,7 +203,9 @@ for leg in $LEGS; do
   warnings=$(grep -c '^warning' "$leg_log" || true)
   if [ "$warnings" != 0 ]; then result=FAIL; fi
   if [ "$result" = FAIL ]; then failed=1; fi
-  line="$leg: $result, $(counts "$leg_log"), $warnings warning lines"
+  vulkan="Vulkan tests run"
+  if [ "$leg" = macos ] && [ -z "$MAC_VULKAN_LOADER" ]; then vulkan="Vulkan tests NOT run (no loader)"; fi
+  line="$leg: $result, $(counts "$leg_log"), $warnings warning lines, $vulkan"
   log "$line"
   summary="$summary$line
 "
