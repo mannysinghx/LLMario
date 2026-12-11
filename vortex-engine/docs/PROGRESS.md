@@ -8,7 +8,7 @@ are logged in the repository's [docs/OPS_LOG.md](../../docs/OPS_LOG.md).
 "Standalone workspace"). It is not a member of the root workspace and shares no code with the
 existing engine under `crates/engine/`; two files were ported from it by copying (see Phase 1).
 
-## Where it stopped (2026-12-11, Phase 4 in progress; see "In flight")
+## Where it stopped (2026-12-11, Phase 4's work done; its CI waits for Docker)
 
 - Branch `claude/vortex-engine-llm-inference-d56b96`, based on `main` 9664ee1. **Origin has
   Phases 1, 2 and 3 (56f5cbe)**: Phases 1 and 2 (74bff0a) were pushed 2026-12-10 about 22:20
@@ -32,8 +32,21 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   on two real 24-layer models the half-float difference is 3.2e-3 to 7.0e-3, above 1e-3, with
   the same token chosen at every step (finding 10); Vulkan has run on no vendor GPU driver and
   on no transfer-only queue (finding 8); the CPU reference has no AVX-512 path (finding 13).
-- **Phase 4 is in progress** (owner, 2026-12-11: "Yes, start Phase 4"). Its commits are
-  local; "In flight" below has the plan and which steps are done.
+- **Phase 4's work is done** (owner, 2026-12-11: "Yes, start Phase 4"): all seven steps of
+  the plan under "In flight". Its commits are **local, not pushed**: f9710ad (the Phase 3
+  push record), 46de93f, dc9f388, 989ed70, 8f70773, 3c69e23, e86201d, 1c2bebb, e345c64 (the
+  last code commit) and the record commit that carries this text.
+- **Gate 4** ("End-to-end integration test serves 8 concurrent streaming requests sharing a
+  4k-token system prompt, verifying prefix-cache hits and clean shutdown"): **the test passes**
+  on the CPU, Metal and Vulkan (MoltenVK) backends; see "Step 7" under "Done and verified".
+- **CI on e345c64 is not complete, so no push has been proposed.** Docker Desktop was not
+  running when CI was started (2026-12-11 08:46 PST; its socket directory was emptied at
+  08:20; this work did not stop it and did not start it: starting a service is the owner's
+  call). Without Docker `vortex-engine/scripts/ci-local.sh` runs nothing, not even its macOS
+  leg. Done instead: the macOS leg's nine steps by hand on a clean extract of e345c64 with
+  Rust 1.100.1, all passing. **Not run on e345c64: the Linux leg (Mesa's software Vulkan,
+  the Gate 4 test and the command-line tests in a container) and the repository's
+  `scripts/ci-local.sh`.** Phase 4's code has never run on Linux.
 - Nothing uncommitted at this commit. The build image is **attached** (since 2026-12-10 22:59
   PST) and was left attached; `hdiutil detach /Volumes/LLMarioBuild` detaches it.
 
@@ -421,7 +434,7 @@ PST; record `<git common dir>/ci-local/vortex-e8b13a8….pass`):
   ignored, linux-engine 4, macos-engine 4, macos-desktop 32 node tests, licences ok; the
   Windows legs cannot be reproduced on a Mac), record `56f5cbe….pass`.
 
-### Phase 4: scheduler, speculation and server (in progress)
+### Phase 4: scheduler, speculation and server (work done; the Linux CI leg is outstanding)
 
 Commands are run in `vortex-engine/` on macOS 27 (Apple M4 Max), Rust 1.92.0, debug build.
 
@@ -769,9 +782,29 @@ Commands are run in `vortex-engine/` on macOS 27 (Apple M4 Max), Rust 1.92.0, de
   - The mutation that makes a waiting stream ignore a vanished client was the reason for the
     new test above.
 
+- **The older mutations again** (`scripts/mutation-check.py 1 ... 53`, 2026-12-11 08:48 to
+  08:56 PST, because debug builds now optimize the backend): **45 caught, 0 not caught, 8 not
+  run.** The eight are the Vulkan kernel mutations (46 to 53): they recompile a shader with
+  the GLSL compiler in the Docker image, and Docker was not running. They were all caught on
+  2026-12-11 00:15 (before the profile change); rerun them when Docker is up:
+  `scripts/mutation-check.py 46 47 48 49 50 51 52 53`.
+- **CI on e345c64** (2026-12-11 08:46 to 08:48 PST):
+  - `vortex-engine/scripts/ci-local.sh`: **did not run** ("Docker is not running"; the script
+    reads its Rust version from the Docker image before either leg). No pass record exists
+    for e345c64.
+  - The macOS leg by hand: `git archive e345c64 vortex-engine` into an empty directory, the
+    script's environment (`RUSTUP_TOOLCHAIN=1.100.1`, `--locked`, `CARGO_INCREMENTAL=0`, the
+    target directory `/Volumes/LLMarioBuild/vortex-ci/target-macos`, MoltenVK through
+    Homebrew's loader), its five steps and four Vulkan steps in order: **all nine pass**;
+    `cargo test --workspace --locked` 283 passed, 0 failed, 21 ignored; the release-build
+    allocation tests 1 + 1 passed; the Vulkan steps 15, 1, 2 and 1 passed (the last is the
+    Gate 4 test on Vulkan); 0 warning lines. This is evidence, not a recorded pass.
+  - The Linux leg and the repository's `scripts/ci-local.sh`: **not run** (both need Docker).
+
 ## In flight / interrupted
 
-**Phase 4 is in progress** (owner, 2026-12-11: "Yes, start Phase 4", on the plan below; the
+**Phase 4's work is done; what is left is CI's Linux leg and the push.** (Owner, 2026-12-11:
+"Yes, start Phase 4", on the plan below; the
 approval covers adding the `tokio` and `axum` crates and downloading Qwen2.5-0.5B-Instruct's
 `tokenizer.json` from Hugging Face to `/Volumes/ARGUS5/AIPROJECTS/vortex-models/`). Starting it
 treats Gate 3 as passed on the parity tests; findings 8, 10 and 13 stay open. Commits are local
@@ -804,11 +837,9 @@ The approved plan, in order. A step is done when it says so here.
 6. **Command line: done** (see "Phase 4" under "Done and verified"). As planned:
    `engine-cli`: `vortex serve` and `vortex bench`, hand-written argument parser. Real-model
    check with the Qwen GGUF and its `tokenizer.json`.
-7. Gate 4 test (8 concurrent streaming requests sharing a system prompt of at least 4,000
-   tokens, over a loopback socket, on a tiny synthetic model: every stream ends with `[DONE]`
-   and matches the same request alone; seven of eight reuse the prompt's blocks; after shutdown
-   both engine threads have joined, no block is leaked or pinned, the cache file is gone),
-   mutation check for Phase 4, CI script and CI on the commit, records, one push proposal.
+7. **Gate 4 test, mutation check, CI script: done** (see "Step 7" under "Done and verified").
+   **Still to do: CI on the commit** (the Linux leg and the repository's script; they wait for
+   Docker), **then the one push proposal** (nothing has been pushed or proposed).
 
 Left out by the plan: `opentelemetry`, `clap`, Jinja templates, a tokenizer built from GGUF
 metadata, TLS, tool calling.
@@ -985,7 +1016,14 @@ metadata, TLS, tool calling.
    commit after it is local and goes out with the next approved push.
 2. Owner: whether Gate 3 is passed (findings 8, 10, 13), and findings 1, 2, 4, 7, 16; whether
    and when this branch goes to `main`.
-3. Phase 4: carry on with the first step of "In flight" that is not marked done.
+3. Phase 4, what is left: with Docker running, `VORTEX_CI_CACHE=/Volumes/LLMarioBuild/vortex-ci
+   vortex-engine/scripts/ci-local.sh e345c64` and the repository's `scripts/ci-local.sh` on
+   the head commit (from the repository root). Phase 4 has not run on Linux: expect to look at
+   the command-line tests (they run the built `vortex` and signal it with `kill`) and the
+   server tests (loopback sockets) in the container. Also rerun the eight Vulkan kernel
+   mutations (`scripts/mutation-check.py 46 47 48 49 50 51 52 53`). Fix what fails, rerun, record, then
+   propose ONE push of the local commits listed under "Where it stopped" and wait for the
+   owner's word. The push redeploys nothing (no workflow or service watches this branch).
 4. If asked for: an AVX2 or AVX-512 path (finding 13); Metal and Vulkan kernel speed (finding
    11); matrices split across buffers for small-limit Vulkan drivers (finding 14).
 
