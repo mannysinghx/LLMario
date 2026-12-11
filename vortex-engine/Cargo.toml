@@ -28,6 +28,7 @@ engine-backend = { path = "crates/engine-backend" }
 engine-core = { path = "crates/engine-core" }
 engine-kv = { path = "crates/engine-kv" }
 engine-proto = { path = "crates/engine-proto" }
+engine-scheduler = { path = "crates/engine-scheduler" }
 engine-weights = { path = "crates/engine-weights" }
 
 # Versions checked on crates.io on 2026-12-10. Every licence is MIT and/or Apache-2.0, except
@@ -36,7 +37,14 @@ engine-weights = { path = "crates/engine-weights" }
 # Vulkan loader when the backend is created, so building needs no Vulkan SDK.
 ash = { version = "0.38.0", default-features = false, features = ["std", "loaded"] }
 gpu-allocator = { version = "0.28.0", default-features = false, features = ["std", "vulkan"] }
+# The HTTP server (engine-server only; the engine itself runs on its own threads). Versions
+# checked on crates.io on 2026-12-11; both MIT. axum's default features are off: no form or
+# query extractors, no tracing or logging middleware. HTTP/1.1 and cleartext HTTP/2, no TLS.
+axum = { version = "0.8.9", default-features = false, features = ["http1", "http2", "json", "tokio"] }
 crossbeam-channel = "0.5.17"
+# The `Stream` trait, which axum's streaming responses are written against. axum depends on it
+# itself, so naming it here adds no package to the lock file. MIT OR Apache-2.0.
+futures-core = { version = "0.3.34", default-features = false }
 crossbeam-utils = "0.8.23"
 io-uring = "0.7.17"
 libc = "0.2.191"
@@ -58,6 +66,8 @@ thiserror = "2.0.21"
 # The latest stable release (1.0 is still a release candidate). Default features are off because
 # they pull in two C/C++ libraries (Oniguruma and esaxx) and a progress bar; `fancy-regex` is the
 # pure-Rust regex engine the crate offers instead.
+# No `macros` feature: the runtime is built by hand, so no procedural macro is compiled for it.
+tokio = { version = "1.54.1", default-features = false, features = ["rt-multi-thread", "net", "sync", "time", "signal"] }
 tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
 tracing = "0.1.44"
 xxhash-rust = { version = "0.8.21", features = ["xxh3"] }

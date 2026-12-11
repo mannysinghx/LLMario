@@ -7,13 +7,16 @@
 //! - [`Engine`]: the scheduler on a control thread and the backend on an execution thread, with
 //!   two lock-free rings between them. [`EngineHandle`] is what the server holds.
 //! - [`Sampler`]: temperature and top-p sampling, run on the execution thread.
+//! - [`launch`]: from a model file to a running engine.
 
 mod engine;
+mod launch;
 mod request;
 mod sampler;
 mod scheduler;
 
 pub use engine::{Engine, EngineHandle, EngineMetrics, ShutdownReport};
+pub use launch::{BackendChoice, EngineInfo, LaunchOptions, Launched, launch};
 pub use request::{
     Failure, FinishReason, GenerationRequest, Sampling, StreamEvent, TokenStream, Usage, Waker,
 };

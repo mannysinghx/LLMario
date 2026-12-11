@@ -567,6 +567,72 @@ Commands are run in `vortex-engine/` on macOS 27 (Apple M4 Max), Rust 1.92.0, de
   costs as much as a decode row, so it cannot; on a GPU it depends on how much of a batch's
   cost is per row. `vortex bench` (step 6) can compare.
 
+**Step 5, HTTP server** (2026-12-11; `crates/engine-server`, and `launch` in
+`crates/engine-scheduler`):
+
+- New crates, as approved: `axum` 0.8.9 (features `http1`, `http2`, `json`, `tokio`; no
+  default features) and `tokio` 1.54.1 (`rt-multi-thread`, `net`, `sync`, `time`, `signal`).
+  One more direct dependency, named in the session before it was added: `futures-core`
+  (MIT OR Apache-2.0), the home of the `Stream` trait axum's streaming response takes; axum
+  already brought it, so it adds no package. `Cargo.lock`: 125 to 160 packages.
+  `cargo deny --manifest-path Cargo.toml --config ../deny.toml check advisories licenses bans
+  sources` (cargo-deny 0.20.2): licences, bans and sources ok; advisories fail on `paste`
+  RUSTSEC-2024-0436 only, which is finding 2 and not new; `hashbrown` is now in the lock in
+  two versions (a warning).
+- `engine-scheduler/src/launch.rs`: `launch(model, cfg, opts) -> Launched { engine, info }`,
+  from a model file to a running engine. `BackendChoice::{Auto, Cpu, Metal, Vulkan}`; `Auto`
+  is Metal on macOS and Vulkan elsewhere and falls back to the CPU backend with a
+  `tracing::warn!` that says why (invariant 5); a backend asked for by name is an error if it
+  cannot be made. KV memory is given in bytes. The cache file is always
+  `<kv_dir>/vortex-kv-<process id>-<n>.bin`, never a path the user names, because opening it
+  empties it. `tests/launch.rs` (3 run, 1 ignored): CPU with a cache file (a bystander file
+  in the directory is untouched, two engines in one directory get a file each, both gone
+  after shutdown), Metal by name and by default, and refusals (too little KV memory for one
+  sequence, a context the model does not have, a cache file smaller than a block). The
+  Vulkan one is ignored by default and passes with the loader set.
+- `engine-server/src/template.rs`: `ChatTemplate::{ChatMl, Llama3}`, recognised from the
+  markers in the model's own template text (GGUF `tokenizer.chat_template`, or
+  `tokenizer_config.json` beside a safetensors file); a model with neither marker, or both,
+  is refused unless a template is named. No Jinja. **Difference from a model's own template:
+  no default system message is added** (Qwen's adds one when the conversation has none).
+- `api.rs`: the request body and its validation. Read: `messages` (system, developer, user,
+  assistant; text content, or parts of type text), `max_tokens` / `max_completion_tokens`,
+  `temperature` (0 to 2, default 1), `top_p` (default 1), `seed`, `stream`,
+  `stream_options.include_usage`, `stop` (up to four). Refused with a 400 that names the
+  parameter: tools and functions, `tool_choice` other than none, `n` other than 1,
+  `logprobs`, `logit_bias`, a `response_format` other than text, non-zero presence or
+  frequency penalty, tool messages, image parts. Unknown fields are ignored. Errors have
+  OpenAI's shape.
+- `stop.rs`: stop strings over text that arrives in pieces (holds back what could still
+  become one). `metrics.rs`: the `/metrics` page, Prometheus text written by hand (engine and
+  cache counters, per-tier slots, chat outcomes, a time-to-first-token histogram).
+- `lib.rs`: `open(setup, cfg, launch) -> (Arc<AppState>, EngineInfo)` (tokenizer, template,
+  the template's end-of-turn tokens added to the end-of-sequence tokens, engine), `router`,
+  `run(listener, state, shutdown)`. A reply is driven by the request's waker through a
+  `tokio::sync::Notify`; a stream is produced by its own task and sent as server-sent events
+  (`chat.completion.chunk`, a final chunk with `finish_reason`, an optional usage chunk,
+  `data: [DONE]`); a client that goes away cancels its request; a request without a seed
+  gets a fresh one; `max_tokens` is cut to what the context has left; a full queue is a 429;
+  a failure after the stream began is an error event and no `[DONE]`. On shutdown the engine
+  is stopped first, which ends every reply in flight, then the connections close.
+- `cargo test -p engine-server`: 18 unit tests and `tests/http.rs` (9 tests, about 1.3 s),
+  over a real loopback socket with a std-only HTTP/1.1 client, a tiny Qwen-shaped GGUF and a
+  byte-level `tokenizer.json` with ChatML's special tokens (`tests/support/mod.rs`). Replies,
+  greedy and sampled, equal a backend fed one token per batch with nothing in between;
+  streamed text equals the reply in one piece; a repeated prompt reports its cached tokens;
+  seeds, stop strings (also across a stream) and the model's own end of turn; every refusal
+  above; `/v1/models`, `/health`, `/metrics` values; a client hanging up in a stream and
+  during a one-piece reply (both cancelled, the server goes on); shutdown with a stream
+  running and a request queued (error event without `[DONE]`, a 503, report clean, cache file
+  gone, port closed); a full queue (429). Run 9 times in a row: 0 failures.
+- `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`
+  clean; `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p engine-scheduler -p engine-server`
+  clean; `cargo test --workspace`: 263 passed, 0 failed, 20 ignored;
+  `VORTEX_VULKAN_LOADER=/opt/homebrew/lib/libvulkan.dylib cargo test -p engine-scheduler
+  --test launch --test devices -- --ignored`: 2 passed.
+- Not yet checked: cleartext HTTP/2 (the feature is on; step 6 checks it with
+  `curl --http2-prior-knowledge` against the real model), and anything on Linux.
+
 ## In flight / interrupted
 
 **Phase 4 is in progress** (owner, 2026-12-11: "Yes, start Phase 4", on the plan below; the
@@ -594,7 +660,8 @@ The approved plan, in order. A step is done when it says so here.
    one batch; accepted tokens are committed, the rest rolled back. Off unless enabled, and it
    switches itself off per sequence when too few drafts are accepted. Output must be identical
    with it on or off.
-5. `engine-server`: `POST /v1/chat/completions` (SSE and not), `GET /metrics` (Prometheus
+5. **HTTP server: done** (see "Phase 4" under "Done and verified"). As planned:
+   `engine-server`: `POST /v1/chat/completions` (SSE and not), `GET /metrics` (Prometheus
    text, written by hand; no `opentelemetry`), `GET /v1/models`, `GET /health`. Built-in ChatML
    and Llama-3 chat templates, picked from the model's own template text. Unsupported request
    fields are a 400. HTTP/1.1 and cleartext HTTP/2 on `127.0.0.1` by default, no TLS.
@@ -743,6 +810,16 @@ metadata, TLS, tool calling.
   pure-Rust `fancy-regex` engine. Its speed against the default build has not been measured.
 - Neither CI leg compiles x86_64 code (both run on arm64). Phase 1 has no architecture-specific
   code.
+
+17. **A doc link in Phase 1 fails the whole-workspace doc build** (low; found 2026-12-11).
+    `crates/engine-weights/src/dtype.rs:13` links to the private item `TABLE`, so
+    `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps` over the whole workspace fails there. The
+    doc build is not part of CI and was run per crate before, which is why it was not seen.
+    One word to fix; left alone because it is outside Phase 4.
+18. **`futures-core` is a direct dependency beyond the two crates the Phase 4 approval
+    named** (owner may veto). It was already in the lock file through axum and adds no
+    package. Without it the server could not name the `Stream` trait its streaming reply
+    implements.
 
 ## Next steps, in order
 
