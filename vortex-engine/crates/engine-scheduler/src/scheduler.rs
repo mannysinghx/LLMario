@@ -1,0 +1,992 @@
+//! The scheduler: which sequences compute what in the next batch.
+//!
+//! [`Scheduler`] owns the KV cache and every request. It is driven by one thread, in a loop of
+//! two calls: [`build`](Scheduler::build) fills a [`Job`] with the next batch, the backend runs
+//! it, and [`complete`](Scheduler::complete) applies the result. It never touches the backend
+//! itself, so it can be tested without threads, and `Engine` can put the backend on a thread of
+//! its own.
+//!
+//! # A request's life
+//!
+//! A request's tokens are one list: the prompt, then what the model produced. `fed` of them
+//! have their keys and values in the cache. The request is **prefilling** while more than one
+//! token is not fed, and **decoding** when exactly the last one is not: feeding that token as a
+//! decode row yields the next.
+//!
+//! 1. **Queued.** [`submit`](Scheduler::submit) puts it in arrival order.
+//! 2. **Begun.** Admission calls `KvCache::begin_sequence`, which pins the cached blocks of the
+//!    prompt's longest known prefix and starts reading back those that are on NVMe.
+//!    `admission_lookahead` requests are begun beyond the `max_running` that compute, so their
+//!    restores overlap the running sequences' compute.
+//! 3. **Running.** Each batch takes at most `max_prefill_chunk` prompt tokens of a prefilling
+//!    sequence (a long prompt cannot stall the others) and one token of every decoding one.
+//! 4. **Finished**: an end-of-sequence token, `max_tokens`, a full context, cancellation or a
+//!    failure. Its sealed blocks stay in the cache for later requests.
+//!
+//! # Sharing a prefix that is still being computed
+//!
+//! Requests that arrive together with the same system prompt would each find nothing cached and
+//! each compute it. Admission therefore holds a request back while a begun sequence is still
+//! computing tokens the two have in common, and begins it once those blocks are sealed, so it
+//! reuses them.
+//!
+//! # When tier 0 is full
+//!
+//! `KvCache::append` never waits for the disk. If it cannot give a sequence its blocks, the
+//! sequence sits the batch out. If nothing at all can run and no eviction is in flight, the
+//! youngest begun sequence is preempted (released, and begun again later from its tokens, most
+//! of which are then cached blocks); a request that cannot run even alone is failed.
+//!
+//! # No allocation while decoding
+//!
+//! Every table here is sized in [`Scheduler::new`], and a request brings its own buffers
+//! (`GenerationRequest::new`). `build` and `complete` allocate nothing unless a batch fails.
+
+use crate::request::{Failure, FinishReason, GenerationRequest, Sampling, StreamEvent, Usage};
+use engine_core::{EngineConfig, EngineError, Result};
+use engine_kv::{KvCache, SeqId, SeqStatus, Tier0Store};
+use engine_proto::{ExecutionBatch, ExecutionResult};
+use std::sync::atomic::Ordering;
+
+/// How the token of one decode row is chosen.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RowSampling {
+    pub temperature: f32,
+    pub top_p: f32,
+    /// A number in `[0, 1)` fixed by the request's seed and the token's position: the row's one
+    /// random choice.
+    pub draw: f32,
+}
+
+/// One batch on its way to the backend and back. Jobs are made once and reused.
+pub struct Job {
+    pub batch: ExecutionBatch,
+    /// One entry per decode row, in row order.
+    pub sampling: Vec<RowSampling>,
+    /// Filled by whoever runs the batch: the token of each decode row.
+    pub result: ExecutionResult,
+    /// Set by whoever runs the batch, if it failed.
+    pub error: Option<EngineError>,
+}
+
+impl Job {
+    /// A job with room for the largest batch `cfg` allows.
+    pub fn new(cfg: &EngineConfig) -> Job {
+        let rows = cfg.max_batch_rows as usize;
+        let blocks = cfg.max_context.div_ceil(cfg.kv_block_tokens) as usize;
+        Job {
+            batch: ExecutionBatch::with_capacity(
+                cfg.max_batch_tokens as usize,
+                rows,
+                rows * blocks,
+            ),
+            sampling: Vec::with_capacity(rows),
+            result: ExecutionResult::with_capacity(rows),
+            error: None,
+        }
+    }
+
+    fn clear(&mut self) {
+        self.batch.clear();
+        self.sampling.clear();
+        self.result.clear();
+        self.error = None;
+    }
+}
+
+/// Counters since the scheduler was created.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct SchedulerStats {
+    pub submitted: u64,
+    /// Requests that ended with `Stop` or `Length`.
+    pub completed: u64,
+    pub cancelled: u64,
+    pub failed: u64,
+    pub batches: u64,
+    pub failed_batches: u64,
+    /// Prompt tokens computed (prefill rows).
+    pub prefill_tokens: u64,
+    /// Decode rows computed.
+    pub decode_tokens: u64,
+    /// Tokens delivered to streams.
+    pub generated_tokens: u64,
+    /// Prompt tokens that were not computed because their blocks were cached.
+    pub cached_prompt_tokens: u64,
+    /// Requests held back until a running sequence had sealed blocks they share.
+    pub waited_for_prefix: u64,
+    /// Sequences begun ahead of their turn to compute.
+    pub begun_ahead: u64,
+    pub preemptions: u64,
+    /// Sequences started again because a block could not be read back from NVMe.
+    pub restarts: u64,
+    pub io_errors: u64,
+}
+
+struct Slot {
+    req: Option<GenerationRequest>,
+    seq: Option<SeqId>,
+    /// One of the `max_running` sequences that take part in batches.
+    running: bool,
+    /// Has rows in the batch in flight.
+    busy: bool,
+    /// Tokens whose keys and values are committed in the cache.
+    fed: usize,
+    arrival: u64,
+    emitted: u32,
+    cached_tokens: u32,
+    begun_before: bool,
+    /// The sequence this request waits for: its slot, its arrival number, and how many tokens
+    /// it must have fed before this request is begun.
+    follow: Option<(u32, u64, usize)>,
+    /// Events were pushed since the stream's reader was last woken.
+    notify: bool,
+}
+
+impl Slot {
+    fn empty() -> Slot {
+        Slot {
+            req: None,
+            seq: None,
+            running: false,
+            busy: false,
+            fed: 0,
+            arrival: 0,
+            emitted: 0,
+            cached_tokens: 0,
+            begun_before: false,
+            follow: None,
+            notify: false,
+        }
+    }
+}
+
+/// A row decided on while planning a batch.
+#[derive(Clone, Copy)]
+struct Planned {
+    slot: u32,
+    /// Position of the row's first token.
+    first: u32,
+    n: u32,
+    decode: bool,
+    /// Where the row's KV slots start in `kv_slots`.
+    at: u32,
+}
+
+/// A row of the batch in flight.
+#[derive(Clone, Copy)]
+struct FlightRow {
+    slot: u32,
+    n: u32,
+    decode: bool,
+}
+
+pub struct Scheduler<T: Tier0Store> {
+    cache: KvCache<T>,
+    block_tokens: usize,
+    max_prefill_chunk: usize,
+    max_batch_tokens: usize,
+    max_batch_rows: usize,
+    max_context: usize,
+    max_running: usize,
+    max_begun: usize,
+    vocab: u32,
+    eos: Vec<u32>,
+    slots: Box<[Slot]>,
+    free: Vec<u32>,
+    /// Live slots in arrival order.
+    order: Vec<u32>,
+    next_arrival: u64,
+    next_batch: u64,
+    /// The id of the batch in flight.
+    in_flight: Option<u64>,
+    flight: Vec<FlightRow>,
+    planned: Vec<Planned>,
+    /// KV slots of the batch being planned, one per token.
+    kv_slots: Vec<u32>,
+    /// Requests to end once the loop that found them is over.
+    doomed: Vec<(u32, FinishReason)>,
+    /// Where the decode rows of the next batch start in `order`, so that when rows run short
+    /// the same sequences do not go without every time.
+    rotate: usize,
+    /// Set by a preemption: nothing is begun until a sequence finishes, or the preempted one
+    /// would take its blocks straight back.
+    hold_admission: bool,
+    stats: SchedulerStats,
+}
+
+fn internal(what: &str) -> EngineError {
+    EngineError::Backend {
+        backend: "scheduler",
+        reason: format!("internal error: {what}"),
+    }
+}
+
+/// A number in `[0, 1)` that depends only on `seed` and `position` (splitmix64).
+pub(crate) fn draw(seed: u64, position: u64) -> f32 {
+    let mut z = seed
+        .wrapping_add(position.wrapping_mul(0x9E37_79B9_7F4A_7C15))
+        .wrapping_add(0x9E37_79B9_7F4A_7C15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    z ^= z >> 31;
+    (z >> 40) as f32 / (1u64 << 24) as f32
+}
+
+fn row_sampling(sampling: Sampling, position: usize) -> RowSampling {
+    RowSampling {
+        temperature: sampling.temperature,
+        top_p: sampling.top_p,
+        draw: draw(sampling.seed, position as u64),
+    }
+}
+
+fn common_prefix(a: &[u32], b: &[u32]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+impl<T: Tier0Store> Scheduler<T> {
+    /// A scheduler over `cache` for a model with `vocab` tokens, of which `eos` end a sequence.
+    /// The cache must have been built for `cfg`: see [`kv_limits`](Self::kv_limits).
+    pub fn new(cfg: &EngineConfig, cache: KvCache<T>, vocab: u32, eos: &[u32]) -> Result<Self> {
+        cfg.validate()?;
+        let (max_sequences, max_blocks_per_seq, max_unsealed_tokens) = Self::kv_limits(cfg);
+        let kv = cache.config();
+        if cache.block_tokens() != cfg.kv_block_tokens
+            || kv.max_sequences < max_sequences
+            || kv.max_blocks_per_seq < max_blocks_per_seq
+            || kv.max_unsealed_tokens < max_unsealed_tokens
+        {
+            return Err(EngineError::Config(format!(
+                "the KV cache (blocks of {} tokens, {} sequences, {} blocks per sequence, {} \
+                 unsealed tokens) is too small for this configuration, which needs blocks of {} \
+                 tokens, {max_sequences} sequences, {max_blocks_per_seq} blocks per sequence and \
+                 {max_unsealed_tokens} unsealed tokens",
+                cache.block_tokens(),
+                kv.max_sequences,
+                kv.max_blocks_per_seq,
+                kv.max_unsealed_tokens,
+                cfg.kv_block_tokens,
+            )));
+        }
+        if vocab == 0 {
+            return Err(EngineError::Config("the vocabulary is empty".to_owned()));
+        }
+        let max_begun = (cfg.max_running + cfg.admission_lookahead) as usize;
+        let slots = cfg.max_queued as usize + max_begun;
+        Ok(Scheduler {
+            cache,
+            block_tokens: cfg.kv_block_tokens as usize,
+            max_prefill_chunk: cfg.max_prefill_chunk as usize,
+            max_batch_tokens: cfg.max_batch_tokens as usize,
+            max_batch_rows: cfg.max_batch_rows as usize,
+            max_context: cfg.max_context as usize,
+            max_running: cfg.max_running as usize,
+            max_begun,
+            vocab,
+            eos: eos.to_vec(),
+            slots: (0..slots).map(|_| Slot::empty()).collect(),
+            free: (0..slots as u32).rev().collect(),
+            order: Vec::with_capacity(slots),
+            next_arrival: 0,
+            next_batch: 1,
+            in_flight: None,
+            flight: Vec::with_capacity(cfg.max_batch_rows as usize),
+            planned: Vec::with_capacity(cfg.max_batch_rows as usize),
+            kv_slots: vec![0; cfg.max_batch_tokens as usize],
+            doomed: Vec::with_capacity(slots),
+            rotate: 0,
+            hold_admission: false,
+            stats: SchedulerStats::default(),
+        })
+    }
+
+    /// What `KvConfig` must allow for `cfg`: `(max_sequences, max_blocks_per_seq,
+    /// max_unsealed_tokens)`.
+    pub fn kv_limits(cfg: &EngineConfig) -> (u32, u32, u32) {
+        (
+            cfg.max_running + cfg.admission_lookahead,
+            cfg.max_context.div_ceil(cfg.kv_block_tokens),
+            // A sequence's unsealed tokens: up to a block less one already there, then the
+            // largest chunk, the prompt's last token and a draft.
+            cfg.kv_block_tokens + cfg.max_prefill_chunk + 1 + cfg.speculation.max_draft,
+        )
+    }
+
+    pub fn cache(&self) -> &KvCache<T> {
+        &self.cache
+    }
+
+    pub fn stats(&self) -> SchedulerStats {
+        self.stats
+    }
+
+    /// Requests not yet finished.
+    pub fn live(&self) -> usize {
+        self.order.len()
+    }
+
+    /// Requests waiting to be begun.
+    pub fn queued(&self) -> usize {
+        self.order
+            .iter()
+            .filter(|&&s| self.slots[s as usize].seq.is_none())
+            .count()
+    }
+
+    /// Whether another request can be submitted.
+    pub fn has_room(&self) -> bool {
+        !self.free.is_empty()
+    }
+
+    /// Whether a batch is being computed (`build` returned true and `complete` has not been
+    /// called for it).
+    pub fn in_flight(&self) -> bool {
+        self.in_flight.is_some()
+    }
+
+    /// Whether the cache is reading or writing NVMe. When `build` has nothing to compute and
+    /// this is true, try again shortly.
+    pub fn io_pending(&self) -> bool {
+        self.cache.usage().io_pending > 0
+    }
+
+    /// Queues a request. An error means it was not taken (and is dropped): the prompt does not
+    /// fit the context, names a token the model does not have, or the queue is full.
+    pub fn submit(&mut self, request: GenerationRequest) -> Result<()> {
+        if request.tokens.len() >= self.max_context {
+            return Err(EngineError::Config(format!(
+                "a prompt of {} tokens leaves no room for output in a context of {}",
+                request.tokens.len(),
+                self.max_context
+            )));
+        }
+        if let Some(id) = request.tokens.iter().find(|&&id| id >= self.vocab) {
+            return Err(EngineError::Protocol(format!(
+                "the prompt holds token id {id}, the vocabulary has {} entries",
+                self.vocab
+            )));
+        }
+        let Some(s) = self.free.pop() else {
+            return Err(EngineError::KvExhausted {
+                tier: "request queue",
+                needed: 1,
+                free: 0,
+            });
+        };
+        let slot = &mut self.slots[s as usize];
+        *slot = Slot::empty();
+        slot.arrival = self.next_arrival;
+        slot.req = Some(request);
+        self.next_arrival += 1;
+        self.order.push(s);
+        self.stats.submitted += 1;
+        Ok(())
+    }
+
+    /// Collects finished NVMe transfers and begins waiting requests. Safe to call while a batch
+    /// is in flight: it touches no block of a sequence that has rows in that batch.
+    pub fn poll(&mut self) {
+        if let Err(e) = self.cache.poll_io() {
+            self.io_error(&e);
+        }
+        self.admit();
+    }
+
+    /// Fills `job` with the next batch. Returns false if there is nothing to compute right now:
+    /// no requests, or all of them wait for NVMe (see [`io_pending`](Self::io_pending)).
+    ///
+    /// An error means the scheduler's bookkeeping can no longer be trusted; the caller should
+    /// [`shutdown`](Self::shutdown).
+    pub fn build(&mut self, job: &mut Job) -> Result<bool> {
+        if self.in_flight.is_some() {
+            return Err(EngineError::Protocol(
+                "build called while a batch is in flight".to_owned(),
+            ));
+        }
+        self.cache.advance_tick();
+        let preempt_needed = match self.cache.maintain() {
+            Ok(report) => report.preempt_needed,
+            Err(e) => {
+                self.io_error(&e);
+                false
+            }
+        };
+        self.reap_cancelled();
+        if preempt_needed {
+            self.preempt_youngest();
+        }
+        self.admit();
+        loop {
+            let starved = self.plan(job)?;
+            if !self.flight.is_empty() {
+                break;
+            }
+            if !starved || self.io_pending() {
+                return Ok(false);
+            }
+            // Tier 0 is full of pinned blocks and nothing is on its way out.
+            if !self.preempt_youngest() {
+                let lone = self
+                    .order
+                    .iter()
+                    .copied()
+                    .find(|&s| self.slots[s as usize].seq.is_some());
+                match lone {
+                    Some(s) => {
+                        tracing::warn!(
+                            "a request does not fit the KV cache even alone and is failed"
+                        );
+                        self.finish(s as usize, FinishReason::Failed(Failure::CacheTooSmall));
+                        self.admit();
+                    }
+                    None => return Ok(false),
+                }
+            }
+        }
+        for row in &self.flight {
+            self.slots[row.slot as usize].busy = true;
+        }
+        self.in_flight = Some(job.batch.batch_id);
+        self.stats.batches += 1;
+        Ok(true)
+    }
+
+    /// Applies the result of the batch [`build`](Self::build) last filled: commits what was
+    /// computed, delivers the new tokens and ends the requests that are done. If `job.error` is
+    /// set, or the result does not answer the batch, every request in the batch is failed.
+    ///
+    /// An error means the scheduler's bookkeeping can no longer be trusted; the caller should
+    /// [`shutdown`](Self::shutdown).
+    pub fn complete(&mut self, job: &Job) -> Result<()> {
+        let Some(id) = self.in_flight.take() else {
+            return Err(EngineError::Protocol(
+                "complete called with no batch in flight".to_owned(),
+            ));
+        };
+        if job.batch.batch_id != id {
+            self.in_flight = Some(id);
+            return Err(EngineError::Protocol(format!(
+                "batch {id} is in flight, the job holds batch {}",
+                job.batch.batch_id
+            )));
+        }
+        for row in &self.flight {
+            self.slots[row.slot as usize].busy = false;
+        }
+        let failure = match &job.error {
+            Some(e) => Some(e.to_string()),
+            None => job
+                .result
+                .validate_for(&job.batch)
+                .err()
+                .map(|e| e.to_string()),
+        };
+        if let Some(reason) = failure {
+            tracing::error!(
+                batch = id,
+                "the batch failed, and with it its requests: {reason}"
+            );
+            self.stats.failed_batches += 1;
+            for i in 0..self.flight.len() {
+                let s = self.flight[i].slot as usize;
+                self.finish(s, FinishReason::Failed(Failure::Engine));
+            }
+            self.flight.clear();
+            return Ok(());
+        }
+
+        let mut decoded = 0usize;
+        for i in 0..self.flight.len() {
+            let row = self.flight[i];
+            let s = row.slot as usize;
+            let token = if row.decode {
+                decoded += 1;
+                Some(job.result.sampled_tokens[decoded - 1].1)
+            } else {
+                None
+            };
+            // An earlier row of this batch may have ended the request.
+            let (Some(seq), true) = (self.slots[s].seq, self.slots[s].req.is_some()) else {
+                continue;
+            };
+            self.cache.commit(seq, row.n as usize)?;
+            self.slots[s].fed += row.n as usize;
+            match token {
+                None => self.stats.prefill_tokens += u64::from(row.n),
+                Some(token) => {
+                    self.stats.decode_tokens += 1;
+                    self.emit(s, token);
+                }
+            }
+        }
+        for i in 0..self.flight.len() {
+            let slot = &mut self.slots[self.flight[i].slot as usize];
+            if std::mem::take(&mut slot.notify) {
+                if let Some(wake) = slot.req.as_ref().and_then(|r| r.wake.as_ref()) {
+                    wake();
+                }
+            }
+        }
+        self.flight.clear();
+        Ok(())
+    }
+
+    /// Ends every request with [`Failure::Shutdown`] and releases its blocks.
+    ///
+    /// The backend must not be computing a batch: releasing a sequence lets the cache reuse
+    /// the blocks that batch reads and writes. A batch that was built and never run, or whose
+    /// result is no longer wanted, is simply forgotten.
+    pub fn shutdown(&mut self) {
+        self.in_flight = None;
+        self.flight.clear();
+        while let Some(&s) = self.order.first() {
+            self.slots[s as usize].busy = false;
+            self.finish(s as usize, FinishReason::Failed(Failure::Shutdown));
+        }
+    }
+
+    /// Gives the cache back, for whoever wants to inspect or drop it after a shutdown.
+    pub fn into_cache(mut self) -> KvCache<T> {
+        self.shutdown();
+        self.cache
+    }
+
+    fn io_error(&mut self, e: &EngineError) {
+        self.stats.io_errors += 1;
+        tracing::warn!("KV cache I/O: {e}");
+    }
+
+    /// Delivers a new token of request `s`, or ends the request if the token says so.
+    fn emit(&mut self, s: usize, token: u32) {
+        if self.eos.contains(&token) {
+            self.finish(s, FinishReason::Stop);
+            return;
+        }
+        let slot = &mut self.slots[s];
+        let Some(req) = slot.req.as_mut() else {
+            return;
+        };
+        if token >= self.vocab || req.tokens.len() == req.tokens.capacity() {
+            tracing::error!(token, "a decode row produced a token that cannot be kept");
+            self.finish(s, FinishReason::Failed(Failure::Engine));
+            return;
+        }
+        req.tokens.push(token);
+        slot.emitted += 1;
+        slot.notify = true;
+        self.stats.generated_tokens += 1;
+        if req.events.push(StreamEvent::Token(token)).is_err() {
+            tracing::error!("a token stream was full, which its size rules out");
+            self.finish(s, FinishReason::Failed(Failure::Engine));
+            return;
+        }
+        if slot.emitted >= req.max_tokens || req.tokens.len() >= self.max_context {
+            self.finish(s, FinishReason::Length);
+        }
+    }
+
+    /// Ends request `s`: releases its sequence, sends the final event and frees the slot.
+    fn finish(&mut self, s: usize, reason: FinishReason) {
+        let slot = &mut self.slots[s];
+        let Some(mut req) = slot.req.take() else {
+            return;
+        };
+        if let Some(seq) = slot.seq.take() {
+            if let Err(e) = self.cache.release(seq) {
+                tracing::error!("releasing a finished sequence: {e}");
+            }
+        }
+        let usage = Usage {
+            prompt_tokens: req.prompt_len,
+            cached_tokens: slot.cached_tokens,
+            completion_tokens: slot.emitted,
+        };
+        if req
+            .events
+            .push(StreamEvent::Done { reason, usage })
+            .is_err()
+        {
+            tracing::error!("a token stream was full, which its size rules out");
+        }
+        if let Some(wake) = &req.wake {
+            wake();
+        }
+        *slot = Slot::empty();
+        self.order.retain(|&x| x as usize != s);
+        self.free.push(s as u32);
+        self.hold_admission = false;
+        match reason {
+            FinishReason::Stop | FinishReason::Length => self.stats.completed += 1,
+            FinishReason::Cancelled => self.stats.cancelled += 1,
+            FinishReason::Failed(_) => self.stats.failed += 1,
+        }
+    }
+
+    fn finish_doomed(&mut self) {
+        while let Some((s, reason)) = self.doomed.pop() {
+            self.finish(s as usize, reason);
+        }
+    }
+
+    /// Ends the requests whose caller cancelled them or dropped their stream.
+    fn reap_cancelled(&mut self) {
+        let mut i = 0;
+        while i < self.order.len() {
+            let s = self.order[i] as usize;
+            let gone = self.slots[s]
+                .req
+                .as_ref()
+                .is_none_or(|r| r.cancel.load(Ordering::Acquire) || r.events.is_closed());
+            if gone {
+                self.finish(s, FinishReason::Cancelled);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    /// Releases the youngest begun sequence, to be begun again later. Returns false if there are
+    /// not two begun sequences: preempting the only one would free nothing it does not need.
+    fn preempt_youngest(&mut self) -> bool {
+        let mut begun = self
+            .order
+            .iter()
+            .rev()
+            .copied()
+            .filter(|&s| self.slots[s as usize].seq.is_some());
+        let (Some(youngest), Some(_)) = (begun.next(), begun.next()) else {
+            return false;
+        };
+        self.unbegin(youngest as usize);
+        self.hold_admission = true;
+        self.stats.preemptions += 1;
+        true
+    }
+
+    /// Releases request `s`'s sequence and puts the request back among the queued.
+    fn unbegin(&mut self, s: usize) {
+        let slot = &mut self.slots[s];
+        if let Some(seq) = slot.seq.take() {
+            if let Err(e) = self.cache.release(seq) {
+                tracing::error!("releasing a preempted sequence: {e}");
+            }
+        }
+        slot.running = false;
+        slot.fed = 0;
+        slot.follow = None;
+    }
+
+    /// Whether request `s` should wait before it is begun: a begun sequence is still computing
+    /// tokens that `s` starts with, and will leave them in the cache as sealed blocks.
+    fn must_follow(&mut self, s: usize) -> bool {
+        if let Some((leader, arrival, need)) = self.slots[s].follow {
+            let l = &self.slots[leader as usize];
+            if l.req.is_some() && l.arrival == arrival && l.seq.is_some() && l.fed < need {
+                return true;
+            }
+            self.slots[s].follow = None;
+        }
+        let b = self.block_tokens;
+        let Some(mine) = self.slots[s].req.as_ref().map(|r| &r.tokens[..]) else {
+            return false;
+        };
+        // Whole blocks of this request that a cached block could stand in for: its last token
+        // is always computed.
+        let limit = (mine.len() - 1) / b * b;
+        let mut best: Option<(u32, u64, usize)> = None;
+        for &o in &self.order {
+            let other = &self.slots[o as usize];
+            let (Some(_), Some(theirs)) = (other.seq, other.req.as_ref()) else {
+                continue;
+            };
+            if o as usize == s || other.fed >= limit {
+                continue;
+            }
+            let need = common_prefix(&mine[..limit], &theirs.tokens) / b * b;
+            if need > other.fed && best.is_none_or(|(_, _, most)| need > most) {
+                best = Some((o, other.arrival, need));
+            }
+        }
+        if best.is_some() {
+            self.slots[s].follow = best;
+            self.stats.waited_for_prefix += 1;
+        }
+        best.is_some()
+    }
+
+    /// Begins queued requests, oldest first, up to `max_running + admission_lookahead` begun
+    /// sequences, and lets the oldest begun ones compute.
+    fn admit(&mut self) {
+        let mut begun = self.slots.iter().filter(|s| s.seq.is_some()).count();
+        let mut running = self.slots.iter().filter(|s| s.running).count();
+        let held = self.hold_admission && begun > 0;
+        let mut i = 0;
+        while !held && i < self.order.len() && begun < self.max_begun {
+            let s = self.order[i] as usize;
+            i += 1;
+            if self.slots[s].seq.is_some() || self.must_follow(s) {
+                continue;
+            }
+            let Some(req) = self.slots[s].req.as_ref() else {
+                continue;
+            };
+            match self.cache.begin_sequence(&req.tokens) {
+                Ok((seq, matched)) => {
+                    let slot = &mut self.slots[s];
+                    slot.seq = Some(seq);
+                    slot.fed = matched;
+                    if !std::mem::replace(&mut slot.begun_before, true) {
+                        slot.cached_tokens = matched.min(req_prompt_len(slot)) as u32;
+                        self.stats.cached_prompt_tokens += u64::from(slot.cached_tokens);
+                    }
+                    begun += 1;
+                    // The oldest `max_running` begun sequences compute; this one is beyond
+                    // them.
+                    if begun > self.max_running {
+                        self.stats.begun_ahead += 1;
+                    }
+                }
+                // No free sequence or no room in tier 0: the request stays queued.
+                Err(EngineError::KvExhausted { .. }) => break,
+                Err(e) => {
+                    tracing::error!("beginning a sequence: {e}");
+                    self.finish(s, FinishReason::Failed(Failure::Engine));
+                    i -= 1;
+                }
+            }
+        }
+        for &s in &self.order {
+            if running >= self.max_running {
+                break;
+            }
+            let slot = &mut self.slots[s as usize];
+            if slot.seq.is_some() && !slot.running {
+                slot.running = true;
+                running += 1;
+            }
+        }
+    }
+
+    /// Whether running request `s` can take part in a batch now. A sequence whose blocks are
+    /// still coming back from NVMe cannot; one whose block could not be read is begun again.
+    fn ready(&mut self, s: usize) -> bool {
+        let slot = &self.slots[s];
+        let (Some(seq), true) = (slot.seq, slot.running) else {
+            return false;
+        };
+        match self.cache.status(seq) {
+            Ok(SeqStatus::Ready) => true,
+            Ok(SeqStatus::Restoring) => false,
+            Ok(SeqStatus::Failed) => {
+                tracing::warn!("a block could not be read back; its sequence starts again");
+                self.unbegin(s);
+                self.stats.restarts += 1;
+                false
+            }
+            Err(e) => {
+                tracing::error!("status of a sequence: {e}");
+                self.doomed
+                    .push((s as u32, FinishReason::Failed(Failure::Engine)));
+                false
+            }
+        }
+    }
+
+    /// Chooses the rows of the next batch, reserves their KV slots and writes the batch into
+    /// `job`. The rows are in `self.flight`. Returns whether a sequence had to sit out because
+    /// tier 0 could not give it blocks.
+    fn plan(&mut self, job: &mut Job) -> Result<bool> {
+        job.clear();
+        job.batch.batch_id = self.next_batch;
+        self.next_batch += 1;
+        self.flight.clear();
+        self.planned.clear();
+        let mut tokens_left = self.max_batch_tokens;
+        let mut rows_left = self.max_batch_rows;
+        let mut at = 0usize;
+        let mut starved = false;
+
+        // One token of every decoding sequence.
+        let live = self.order.len();
+        for k in 0..live {
+            if rows_left == 0 || tokens_left == 0 {
+                break;
+            }
+            let s = self.order[(k + self.rotate) % live] as usize;
+            if !self.ready(s) {
+                continue;
+            }
+            let slot = &self.slots[s];
+            let (Some(seq), Some(req)) = (slot.seq, slot.req.as_ref()) else {
+                continue;
+            };
+            if slot.fed + 1 != req.tokens.len() {
+                continue;
+            }
+            let fed = slot.fed;
+            match self
+                .cache
+                .append(seq, &req.tokens[fed..], &mut self.kv_slots[at..at + 1])
+            {
+                Ok(()) => {
+                    self.planned.push(Planned {
+                        slot: s as u32,
+                        first: fed as u32,
+                        n: 1,
+                        decode: true,
+                        at: at as u32,
+                    });
+                    at += 1;
+                    tokens_left -= 1;
+                    rows_left -= 1;
+                }
+                Err(EngineError::KvExhausted { .. }) => starved = true,
+                Err(e) => {
+                    tracing::error!("reserving KV slots: {e}");
+                    self.doomed
+                        .push((s as u32, FinishReason::Failed(Failure::Engine)));
+                }
+            }
+        }
+        self.rotate = self.rotate.wrapping_add(1);
+
+        // A chunk of every prefilling sequence, oldest first, while the batch has room.
+        for k in 0..live {
+            if rows_left == 0 || tokens_left == 0 {
+                break;
+            }
+            let s = self.order[k] as usize;
+            if !self.ready(s) {
+                continue;
+            }
+            let slot = &self.slots[s];
+            let (Some(seq), Some(req)) = (slot.seq, slot.req.as_ref()) else {
+                continue;
+            };
+            let fed = slot.fed;
+            let remaining = req.tokens.len() - 1 - fed;
+            if remaining == 0 {
+                continue;
+            }
+            let mut n = remaining.min(self.max_prefill_chunk).min(tokens_left);
+            loop {
+                // The prompt's last token rides along as a decode row when the chunk ends the
+                // prompt and the batch has room.
+                let with_last = n == remaining && tokens_left > n && rows_left >= 2;
+                let total = n + usize::from(with_last);
+                match self.cache.append(
+                    seq,
+                    &req.tokens[fed..fed + total],
+                    &mut self.kv_slots[at..at + total],
+                ) {
+                    Ok(()) => {
+                        self.planned.push(Planned {
+                            slot: s as u32,
+                            first: fed as u32,
+                            n: n as u32,
+                            decode: false,
+                            at: at as u32,
+                        });
+                        if with_last {
+                            self.planned.push(Planned {
+                                slot: s as u32,
+                                first: (fed + n) as u32,
+                                n: 1,
+                                decode: true,
+                                at: (at + n) as u32,
+                            });
+                        }
+                        at += total;
+                        tokens_left -= total;
+                        rows_left -= 1 + usize::from(with_last);
+                        break;
+                    }
+                    // Not enough free blocks for the whole chunk: a smaller one may fit.
+                    Err(EngineError::KvExhausted { .. }) if n > 1 => n /= 2,
+                    Err(EngineError::KvExhausted { .. }) => {
+                        starved = true;
+                        break;
+                    }
+                    Err(e) => {
+                        tracing::error!("reserving KV slots: {e}");
+                        self.doomed
+                            .push((s as u32, FinishReason::Failed(Failure::Engine)));
+                        break;
+                    }
+                }
+            }
+        }
+
+        // A request that is being ended takes no part in the batch. Its slots go back with its
+        // sequence.
+        if !self.doomed.is_empty() {
+            let doomed = &self.doomed;
+            self.planned
+                .retain(|p| !doomed.iter().any(|&(s, _)| s == p.slot));
+            self.finish_doomed();
+        }
+
+        // Prefill rows first, then decode rows.
+        for decode in [false, true] {
+            for p in self.planned.iter().filter(|p| p.decode == decode) {
+                let slot = &self.slots[p.slot as usize];
+                let (Some(seq), Some(req)) = (slot.seq, slot.req.as_ref()) else {
+                    return Err(internal("a planned row has no sequence"));
+                };
+                let (first, n, at) = (p.first as usize, p.n as usize, p.at as usize);
+                job.batch.push_row(
+                    p.first,
+                    &req.tokens[first..first + n],
+                    &self.kv_slots[at..at + n],
+                    self.cache.block_table(seq)?,
+                    decode,
+                )?;
+                if decode {
+                    job.sampling.push(row_sampling(req.sampling, first));
+                }
+                self.flight.push(FlightRow {
+                    slot: p.slot,
+                    n: p.n,
+                    decode,
+                });
+            }
+        }
+        Ok(starved)
+    }
+}
+
+fn req_prompt_len(slot: &Slot) -> usize {
+    slot.req.as_ref().map_or(0, |r| r.prompt_len as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draws_are_uniform_enough_and_repeatable() {
+        let mut buckets = [0u32; 10];
+        for position in 0..10_000u64 {
+            let x = draw(42, position);
+            assert!((0.0..1.0).contains(&x), "{x}");
+            assert_eq!(x, draw(42, position));
+            buckets[(x * 10.0) as usize] += 1;
+        }
+        // 1000 expected per bucket.
+        assert!(
+            buckets.iter().all(|&n| (850..1150).contains(&n)),
+            "{buckets:?}"
+        );
+        // Another seed gives another stream.
+        let same = (0..1000u64).filter(|&p| draw(1, p) == draw(2, p)).count();
+        assert!(same < 5, "{same}");
+    }
+
+    #[test]
+    fn common_prefixes() {
+        assert_eq!(common_prefix(&[1, 2, 3], &[1, 2, 4, 5]), 2);
+        assert_eq!(common_prefix(&[1, 2], &[1, 2, 3]), 2);
+        assert_eq!(common_prefix(&[], &[1]), 0);
+        assert_eq!(common_prefix(&[9], &[1]), 0);
+    }
+}

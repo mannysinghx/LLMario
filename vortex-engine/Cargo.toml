@@ -24,6 +24,7 @@ publish = false
 [workspace.dependencies]
 # Engine crates are listed here when another crate first depends on them: cargo warns about a
 # workspace dependency nothing uses.
+engine-backend = { path = "crates/engine-backend" }
 engine-core = { path = "crates/engine-core" }
 engine-kv = { path = "crates/engine-kv" }
 engine-proto = { path = "crates/engine-proto" }

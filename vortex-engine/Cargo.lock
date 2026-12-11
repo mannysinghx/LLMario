@@ -301,6 +301,16 @@ dependencies = [
 [[package]]
 name = "engine-scheduler"
 version = "0.1.0"
+dependencies = [
+ "engine-backend",
+ "engine-core",
+ "engine-kv",
+ "engine-proto",
+ "engine-weights",
+ "safetensors",
+ "tempfile",
+ "tracing",
+]
 
 [[package]]
 name = "engine-server"

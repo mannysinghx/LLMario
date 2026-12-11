@@ -450,6 +450,44 @@ Commands are run in `vortex-engine/` on macOS 27 (Apple M4 Max), Rust 1.92.0, de
   clean; `cargo test --workspace`: 184 passed, 0 failed, 18 ignored; Vulkan device tests on
   MoltenVK: 3 + 12 passed.
 
+**Step 2, scheduler core** (2026-12-11; `crates/engine-scheduler`):
+
+- `request.rs`: `GenerationRequest::new(prompt, max_tokens, sampling)` returns the request and
+  its `TokenStream` (a lock-free ring sized for the whole output, so the scheduler never waits
+  for a reader; dropping the stream cancels the request). `Sampling { temperature, top_p, seed
+  }`, `StreamEvent::{Token, Done { reason, usage }}`, `FinishReason`, `Failure`, `Usage`.
+- `scheduler.rs`: `Scheduler<T: Tier0Store>` owns the cache and the requests and is stepped by
+  `build(&mut Job)` and `complete(&Job)`; `poll()` (NVMe completions and admission) is safe
+  while a batch is in flight. A `Job` is the `ExecutionBatch`, one `RowSampling` per decode
+  row, the result and an error slot. The module documentation describes a request's life,
+  waiting for a shared prefix, and what happens when tier 0 is full.
+- How the specification's words were read: **chunked prefill** is at most `max_prefill_chunk`
+  prompt tokens of one sequence per batch, the prompt's last token riding with the last chunk
+  as a decode row; **NVMe admission lookahead** is `admission_lookahead` requests begun beyond
+  the `max_running` that compute, so their restores overlap compute. Added beyond the words: a
+  request waits to be begun while a begun sequence is still computing tokens the two share, so
+  requests that arrive together compute a common prompt once.
+- `cargo test -p engine-scheduler`: 5 unit tests and 18 in `tests/scheduler.rs` pass (about
+  45 s, debug). Every request's output is compared with a fresh CPU backend fed the prompt and
+  then one token per batch (`tests/rig/mod.rs`, which reuses `engine-backend`'s test kit by
+  path); the cache's full audit runs after every batch. Covered: chunk shapes (99 prompt
+  tokens as 24+24+24+24+3 with the last token as a decode row); five requests sharing batches;
+  a batch of 3 rows shared by 7 sequences; 8 requests arriving together with a 160-token
+  system prompt (70 prefix-hit blocks, 0 blocks computed twice, prefill tokens exactly the
+  first prompt plus the others' own text); a conversation's next turn; end-of-sequence; a full
+  context; refused submissions; sampling settings and repeatable draws on decode rows;
+  cancel and dropped streams; preemption with and without an NVMe tier (4 sequences needing
+  twice tier 0, outputs still exact); a request too large for tier 0 is failed, not starved;
+  blocks restored from NVMe for requests begun ahead; a failed batch fails only its requests;
+  misuse of `build`/`complete`; shutdown leaves the cache empty; and a seeded random mix of
+  bursts, cancellations and pressure (3 seeds: 17 to 48 preemptions, 41 to 81 restores, 8 or 9
+  waits for a prefix each, every output exact, cache empty at the end).
+- The first version of that random mix never preempted and waited for a prefix once in three
+  seeds; it was retuned (bursts, tier 0 of 16 slots) and now asserts that it reaches each.
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings` and
+  `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p engine-scheduler` clean;
+  `cargo test --workspace`: 207 passed, 0 failed, 18 ignored.
+
 ## In flight / interrupted
 
 **Phase 4 is in progress** (owner, 2026-12-11: "Yes, start Phase 4", on the plan below; the
@@ -461,7 +499,8 @@ until the one push proposal at the end.
 The approved plan, in order. A step is done when it says so here.
 
 1. **Groundwork: done** (see "Phase 4" under "Done and verified").
-2. Scheduler core in `engine-scheduler`, single-threaded and deterministic: sequences, batch
+2. **Scheduler core: done** (see "Phase 4" under "Done and verified"). As planned:
+   `engine-scheduler`, single-threaded and deterministic: sequences, batch
    building, chunked prefill (at most 512 prompt tokens of a sequence per batch), admission
    with lookahead (waiting requests are begun early so NVMe restores overlap compute; a request
    whose prompt shares a prefix with one still prefilling waits for those blocks to be sealed),
