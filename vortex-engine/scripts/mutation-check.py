@@ -273,6 +273,13 @@ M = [
   "            Grid::Tiles(m.rows.div_ceil(GEMM_ROWS), tokens.div_ceil(GEMM_TOKENS), 1)", "            Grid::Tiles(m.rows.div_ceil(GEMM_ROWS), tokens / GEMM_TOKENS, 1)", "metal"),
  ("metal: the two families of matrix kernels sum in different orders", "engine-backend", MTL+"fused_dequant_gemv.metal",
   "                sum = fma(w[i], xs[min(i, last)], sum);     ", "                sum = fma(w[31u - i], xs[min(31u - i, last)], sum); ", "metal"),
+ # After Phase 4, memory: tier 0 sized from the configuration where no size is given.
+ ("launch: the automatic pool is exactly what the sequences need, which is the critical mark", "engine-scheduler", SCH+"launch.rs",
+  "    let above = |blocks: u64| blocks * 100 / u64::from(critical_pct.max(1)) + 1;", "    let above = |blocks: u64| blocks * 100 / u64::from(critical_pct.max(1));"),
+ ("launch: the automatic pool is the larger of the need and the cap", "engine-scheduler", SCH+"launch.rs",
+  "    u32::try_from(full_house.min(cap)).unwrap_or(u32::MAX)", "    u32::try_from(full_house.max(cap)).unwrap_or(u32::MAX)"),
+ ("launch: a size that is given is not used", "engine-scheduler", SCH+"launch.rs",
+  "        Some(bytes) => blocks_for(bytes, slot_bytes),", "        Some(bytes) => blocks_for(bytes.max(1 << 30), slot_bytes),"),
 ]
 only = set(sys.argv[1:])
 originals = {}

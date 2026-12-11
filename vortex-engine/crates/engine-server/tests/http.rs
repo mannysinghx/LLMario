@@ -628,7 +628,7 @@ fn a_model_without_a_usable_template_or_tokenizer_is_refused() {
     };
     let launch = || LaunchOptions {
         backend: engine_scheduler::BackendChoice::Cpu,
-        kv_memory_bytes: 8 << 20,
+        kv_memory_bytes: Some(8 << 20),
         ..LaunchOptions::default()
     };
     let setup = ModelSetup {

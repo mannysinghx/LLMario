@@ -196,7 +196,7 @@ impl TestServer {
             &opts.cfg,
             &LaunchOptions {
                 backend: BackendChoice::Cpu,
-                kv_memory_bytes: 64 << 20,
+                kv_memory_bytes: Some(64 << 20),
                 ..LaunchOptions::default()
             },
         )
@@ -206,7 +206,7 @@ impl TestServer {
         drop(probe);
         let launch = LaunchOptions {
             backend: opts.backend,
-            kv_memory_bytes: u64::from(opts.tier0_blocks) * slot,
+            kv_memory_bytes: Some(u64::from(opts.tier0_blocks) * slot),
             kv_host_bytes: 32 * slot,
             kv_dir: (opts.file_blocks > 0).then(|| kv_dir.path().to_owned()),
             kv_file_bytes: u64::from(opts.file_blocks) * slot,

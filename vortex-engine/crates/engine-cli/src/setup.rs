@@ -41,7 +41,8 @@ pub const ENGINE_OPTS: &[Opt] = &[
     opt(
         "kv-memory-mb",
         "MB",
-        "memory for cached keys and values (default: 1024)",
+        "memory for cached keys and values (default: what --parallel sequences of --context \
+         tokens need, at most 1024 unless one sequence needs more)",
     ),
     opt(
         "kv-host-mb",
@@ -85,11 +86,20 @@ pub struct EngineSetup {
     pub launch: LaunchOptions,
 }
 
+/// The bytes of an option given in megabytes, if it was given.
+fn megabytes_given(parsed: &Parsed, name: &str) -> Result<Option<u64>, String> {
+    parsed
+        .number::<u64>(name)?
+        .map(|megabytes| {
+            megabytes
+                .checked_mul(1 << 20)
+                .ok_or_else(|| format!("`--{name} {megabytes}` is too large"))
+        })
+        .transpose()
+}
+
 fn megabytes(parsed: &Parsed, name: &str, default: u64) -> Result<u64, String> {
-    let megabytes: u64 = parsed.number_or(name, default)?;
-    megabytes
-        .checked_mul(1 << 20)
-        .ok_or_else(|| format!("`--{name} {megabytes}` is too large"))
+    Ok(megabytes_given(parsed, name)?.unwrap_or(default << 20))
 }
 
 impl EngineSetup {
@@ -137,7 +147,7 @@ impl EngineSetup {
         let launch = LaunchOptions {
             backend,
             kv_dtype,
-            kv_memory_bytes: megabytes(parsed, "kv-memory-mb", 1024)?,
+            kv_memory_bytes: megabytes_given(parsed, "kv-memory-mb")?,
             kv_host_bytes: megabytes(parsed, "kv-host-mb", 256)?,
             kv_dir: parsed.text("kv-dir").map(PathBuf::from),
             kv_file_bytes: megabytes(parsed, "kv-file-mb", 4096)?,
@@ -253,7 +263,7 @@ mod tests {
             LaunchOptions {
                 backend: BackendChoice::Cpu,
                 kv_dtype: KvDtype::F32,
-                kv_memory_bytes: 64 << 20,
+                kv_memory_bytes: Some(64 << 20),
                 kv_host_bytes: 8 << 20,
                 kv_dir: Some(PathBuf::from("/x")),
                 kv_file_bytes: 128 << 20,

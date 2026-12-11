@@ -2,7 +2,7 @@
 
 mod rig;
 
-use engine_core::{EngineConfig, EngineError, ModelArch};
+use engine_core::{EngineConfig, EngineError, ModelArch, Watermarks};
 use engine_scheduler::{
     BackendChoice, FinishReason, GenerationRequest, IoEngineKind, LaunchOptions, Launched,
     Sampling, launch,
@@ -23,7 +23,7 @@ fn cfg() -> EngineConfig {
 fn small(backend: BackendChoice) -> LaunchOptions {
     LaunchOptions {
         backend,
-        kv_memory_bytes: 4 << 20,
+        kv_memory_bytes: Some(4 << 20),
         kv_host_bytes: 1 << 20,
         // The platform's own way is `io_uring` on Linux, which the CI container forbids.
         io_engine: IoEngineKind::ThreadPool,
@@ -214,6 +214,29 @@ fn a_context_the_vulkan_device_cannot_compute_is_refused() {
     }
 }
 
+/// With no size given, tier 0 is what the configured sequences need: all of them at full
+/// length stay under the critical watermark, and one block fewer would not do.
+#[test]
+fn without_a_size_the_pool_is_what_the_sequences_need() {
+    let model = model();
+    let cfg = cfg();
+    let opts = LaunchOptions {
+        kv_memory_bytes: None,
+        ..small(BackendChoice::Cpu)
+    };
+    let launched = launch(&model.path, &cfg, &opts).unwrap();
+    let one_sequence = cfg.max_context.div_ceil(cfg.kv_block_tokens);
+    let needed = u64::from(one_sequence) * u64::from(cfg.max_running);
+    let blocks = u64::from(launched.info.tier0_blocks);
+    let critical = cfg.watermarks.critical_pct;
+    assert!(!Watermarks::reached(needed, blocks, critical), "{blocks}");
+    assert!(
+        Watermarks::reached(needed, blocks - 1, critical),
+        "{blocks}"
+    );
+    serves(&launched, &model, Which::Cpu);
+}
+
 #[test]
 fn what_cannot_work_is_refused_before_anything_starts() {
     let model = model();
@@ -225,7 +248,7 @@ fn what_cannot_work_is_refused_before_anything_starts() {
     };
     // Less KV memory than one full sequence needs.
     let tiny = LaunchOptions {
-        kv_memory_bytes: 8192,
+        kv_memory_bytes: Some(8192),
         ..small(BackendChoice::Cpu)
     };
     let message = error(&cfg(), &tiny);

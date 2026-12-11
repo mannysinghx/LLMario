@@ -47,8 +47,10 @@ impl BackendChoice {
 pub struct LaunchOptions {
     pub backend: BackendChoice,
     pub kv_dtype: KvDtype,
-    /// Memory for the KV blocks the backend computes on (tier 0), in bytes.
-    pub kv_memory_bytes: u64,
+    /// Memory for the KV blocks the backend computes on (tier 0), in bytes. `None`: what
+    /// `max_running` sequences of `max_context` tokens need, and at most
+    /// [`DEFAULT_KV_MEMORY_CAP`] where that is enough for one sequence.
+    pub kv_memory_bytes: Option<u64>,
     /// Vulkan only: host memory between the device and the file (tier 1), in bytes.
     pub kv_host_bytes: u64,
     /// A directory for the cache file (tier 2). `None`: blocks that leave memory are dropped.
@@ -73,7 +75,7 @@ impl Default for LaunchOptions {
         LaunchOptions {
             backend: BackendChoice::Auto,
             kv_dtype: KvDtype::F16,
-            kv_memory_bytes: 1 << 30,
+            kv_memory_bytes: None,
             kv_host_bytes: 256 << 20,
             kv_dir: None,
             kv_file_bytes: 4 << 30,
@@ -115,6 +117,28 @@ fn blocks_for(bytes: u64, slot_bytes: usize) -> u32 {
     u32::try_from(bytes / slot_bytes as u64).unwrap_or(u32::MAX)
 }
 
+/// The most tier 0 memory taken where [`LaunchOptions::kv_memory_bytes`] gives none, unless
+/// one sequence needs more.
+pub const DEFAULT_KV_MEMORY_CAP: u64 = 1 << 30;
+
+/// Tier 0 blocks where the options give no size: enough for `running` sequences of
+/// `one_sequence` blocks each to stay under the critical watermark (at which a sequence is
+/// preempted), but no more than [`DEFAULT_KV_MEMORY_CAP`] holds, unless one sequence needs
+/// more. With fewer blocks than every sequence at full length needs, the cache does what it
+/// does with any size that is given: it evicts, and at the critical mark preempts.
+fn automatic_tier0_blocks(
+    one_sequence: u32,
+    running: u32,
+    critical_pct: u8,
+    slot_bytes: usize,
+) -> u32 {
+    // The smallest pool that `blocks` blocks do not fill to the critical mark.
+    let above = |blocks: u64| blocks * 100 / u64::from(critical_pct.max(1)) + 1;
+    let full_house = above(u64::from(one_sequence) * u64::from(running));
+    let cap = (DEFAULT_KV_MEMORY_CAP / slot_bytes as u64).max(above(u64::from(one_sequence)));
+    u32::try_from(full_house.min(cap)).unwrap_or(u32::MAX)
+}
+
 /// Opens `model` and starts an engine for it.
 pub fn launch(model: &Path, cfg: &EngineConfig, opts: &LaunchOptions) -> Result<Launched> {
     cfg.validate()?;
@@ -129,13 +153,23 @@ pub fn launch(model: &Path, cfg: &EngineConfig, opts: &LaunchOptions) -> Result<
     let layout = KvLayout::for_model(&config, cfg.kv_block_tokens, opts.kv_dtype)?;
     let block_bytes = layout.block_bytes();
     let slot_bytes = slot_bytes_for(block_bytes)?;
-    let tier0_blocks = blocks_for(opts.kv_memory_bytes, slot_bytes);
     let one_sequence = cfg.max_context.div_ceil(cfg.kv_block_tokens);
+    let tier0_blocks = match opts.kv_memory_bytes {
+        Some(bytes) => blocks_for(bytes, slot_bytes),
+        None => automatic_tier0_blocks(
+            one_sequence,
+            cfg.max_running,
+            cfg.watermarks.critical_pct,
+            slot_bytes,
+        ),
+    };
     if tier0_blocks < one_sequence {
         return Err(EngineError::Config(format!(
             "{} bytes of KV memory hold {tier0_blocks} blocks of {slot_bytes} bytes; one \
              sequence of {} tokens needs {one_sequence}",
-            opts.kv_memory_bytes, cfg.max_context
+            opts.kv_memory_bytes
+                .unwrap_or(u64::from(tier0_blocks) * slot_bytes as u64),
+            cfg.max_context
         )));
     }
     let backend_opts = BackendOptions {
@@ -341,5 +375,34 @@ fn pool_missing(backend: &'static str) -> EngineError {
     EngineError::Backend {
         backend,
         reason: "the KV pool was allocated but cannot be shared with the cache".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_core::Watermarks;
+
+    #[test]
+    fn the_automatic_pool_is_what_the_sequences_need_and_no_more_than_the_cap() {
+        // Qwen2.5-0.5B, half floats: 196,608 bytes a block. 8 sequences of 4,512 tokens are
+        // 2,256 blocks; 2,375 is the smallest pool they do not fill to 95 %.
+        let blocks = automatic_tier0_blocks(282, 8, 95, 196_608);
+        assert_eq!(blocks, 2375);
+        assert!(!Watermarks::reached(2256, u64::from(blocks), 95));
+        assert!(Watermarks::reached(2256, u64::from(blocks) - 1, 95));
+        // The defaults (16 sequences of 4,096 tokens) on the same model: 4,312 blocks, 808 MiB.
+        assert_eq!(automatic_tier0_blocks(256, 16, 95, 196_608), 4312);
+        // Blocks of 2 MiB: every sequence at full length would need 8.4 GiB; the cap holds 512
+        // blocks, two sequences.
+        assert_eq!(automatic_tier0_blocks(256, 16, 95, 2 << 20), 512);
+        // Blocks of 8 MiB: the cap holds 128, fewer than one sequence, which gets what it
+        // needs to stay under the mark.
+        let one = automatic_tier0_blocks(256, 16, 95, 8 << 20);
+        assert_eq!(one, 270);
+        assert!(!Watermarks::reached(256, u64::from(one), 95));
+        // One sequence at a time, and a mark of 100 %.
+        assert_eq!(automatic_tier0_blocks(256, 1, 95, 196_608), 270);
+        assert_eq!(automatic_tier0_blocks(256, 2, 100, 196_608), 513);
     }
 }
