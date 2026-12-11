@@ -499,9 +499,32 @@ impl<'a> Pump<'a> {
                         FinishReason::Failed(why) => return Step::Failed(failure(why)),
                     };
                     self.end = Some((finish, usage));
-                    let held = self.stop.finish();
-                    if !held.is_empty() {
-                        return Step::Text(held);
+                    // What the decoder still held: the bytes of a character the reply was cut
+                    // in. Then what the stop matcher held.
+                    let mut last = String::new();
+                    if !self.stop.stopped() {
+                        match self.decoder.finish() {
+                            Ok(Some(tail)) => match self.stop.push(&tail) {
+                                Released::Text(text) => last = text,
+                                Released::Stopped(text) => {
+                                    last = text;
+                                    self.end = Some(("stop", usage));
+                                }
+                            },
+                            Ok(None) => {}
+                            Err(e) => {
+                                self.end = None;
+                                return Step::Failed(ApiError::server(
+                                    StatusCode::INTERNAL_SERVER_ERROR,
+                                    "tokenizer",
+                                    e.to_string(),
+                                ));
+                            }
+                        }
+                    }
+                    last.push_str(&self.stop.finish());
+                    if !last.is_empty() {
+                        return Step::Text(last);
                     }
                 }
                 None if self.tokens.is_abandoned() => {

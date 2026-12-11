@@ -256,6 +256,9 @@ pub fn reference(
     let (mut be, _) = host_backend(weights, opts, backend, slots);
     let be = be.as_mut();
     let mut driver = Driver::new(cfg.kv_block_tokens, slots);
+    // The driver's own batch holds 4,096 tokens; the prompt goes in as one row.
+    let whole = (cfg.max_context as usize).max(4096);
+    driver.batch = engine_proto::ExecutionBatch::with_capacity(whole, 64, whole);
     let mut sampler = Sampler::new(weights.config().vocab_size as usize);
     // The token that follows the one at `position`: every batch here has one decode row.
     let mut choose = |be: &dyn ComputeBackend, greedy: u32, position: usize| {

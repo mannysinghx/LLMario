@@ -82,3 +82,10 @@ undocumented_unsafe_blocks = "deny"
 [profile.release]
 lto = "thin"
 codegen-units = 1
+
+# The compute kernels are optimized in debug builds too. Unoptimized, the CPU backend takes over
+# a minute for the 4,000-token prompt of the Gate 4 test, and the scheduler's tests spend most
+# of their time in it. Debug assertions and overflow checks stay on, and Rust does not reorder
+# floating-point arithmetic at any optimization level, so results are the same.
+[profile.dev.package.engine-backend]
+opt-level = 2

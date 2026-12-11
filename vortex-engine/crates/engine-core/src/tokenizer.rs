@@ -84,6 +84,10 @@ impl Tokenizer {
     pub fn stream_decoder(&self, skip_special_tokens: bool) -> StreamDecoder<'_> {
         StreamDecoder {
             inner: self.inner.decode_stream(skip_special_tokens),
+            tokenizer: self,
+            skip_special_tokens,
+            ids: Vec::new(),
+            emitted: String::new(),
         }
     }
 }
@@ -92,8 +96,9 @@ impl Tokenizer {
 ///
 /// Decoding tokens one by one is not the same as decoding them together: a multi-byte character
 /// can be split across tokens, and some decoders alter spacing depending on the neighbours. The
-/// decoder therefore holds text back until it is certain, and the concatenation of everything it
-/// returns equals [`Tokenizer::decode`] over the same ids.
+/// decoder therefore holds text back until it is certain. What [`step`](Self::step) returned
+/// so far, followed by what [`finish`](Self::finish) returns at the end of the sequence, equals
+/// [`Tokenizer::decode`] over the same ids.
 pub struct StreamDecoder<'a> {
     inner: tokenizers::DecodeStream<
         'a,
@@ -103,13 +108,43 @@ pub struct StreamDecoder<'a> {
         PostProcessorWrapper,
         DecoderWrapper,
     >,
+    tokenizer: &'a Tokenizer,
+    skip_special_tokens: bool,
+    /// Every token fed so far, and the text returned for them: what `finish` needs to tell
+    /// what is still held back.
+    ids: Vec<u32>,
+    emitted: String,
 }
 
 impl StreamDecoder<'_> {
     /// Feeds the next token. Returns the text that became certain, or `None` when the token only
     /// completes part of a character.
     pub fn step(&mut self, id: u32) -> Result<Option<String>> {
-        self.inner.step(id).map_err(tok_err)
+        self.ids.push(id);
+        let piece = self.inner.step(id).map_err(tok_err)?;
+        if let Some(piece) = &piece {
+            self.emitted.push_str(piece);
+        }
+        Ok(piece)
+    }
+
+    /// The sequence has ended: returns the text that was still held back, if any. That is the
+    /// case when the sequence stops inside a multi-byte character (a token limit can cut one);
+    /// the bytes that never became a character come out as U+FFFD, as they do in
+    /// [`Tokenizer::decode`].
+    pub fn finish(&mut self) -> Result<Option<String>> {
+        let whole = self.tokenizer.decode(&self.ids, self.skip_special_tokens)?;
+        let rest = whole.strip_prefix(self.emitted.as_str()).unwrap_or("");
+        debug_assert!(
+            whole.starts_with(self.emitted.as_str()),
+            "streamed text {:?} is not the start of {whole:?}",
+            self.emitted
+        );
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        self.emitted.push_str(rest);
+        Ok(Some(rest.to_owned()))
     }
 }
 
@@ -250,6 +285,33 @@ mod tests {
         }
         assert_eq!(out, text);
         assert!(held_back > 0);
+        // Nothing was held back at the end.
+        assert_eq!(stream.finish().unwrap(), None);
+    }
+
+    /// A sequence cut inside a character: the bytes held back come out at the end, as the
+    /// replacement character one-shot decoding gives them.
+    #[test]
+    fn a_sequence_cut_inside_a_character_is_flushed_at_the_end() {
+        let t = tiny();
+        let ids = t.encode("hello 🌍", false).unwrap();
+        for cut in 1..=3 {
+            let ids = &ids[..ids.len() - cut];
+            let mut stream = t.stream_decoder(false);
+            let mut out = String::new();
+            for &id in ids {
+                if let Some(chunk) = stream.step(id).unwrap() {
+                    out.push_str(&chunk);
+                }
+            }
+            assert_eq!(out, "hello ", "cut {cut}");
+            let tail = stream.finish().unwrap().expect("held-back text");
+            assert!(tail.chars().all(|c| c == '\u{FFFD}'), "{tail:?}");
+            out.push_str(&tail);
+            assert_eq!(out, t.decode(ids, false).unwrap(), "cut {cut}");
+            // Once flushed, nothing more.
+            assert_eq!(stream.finish().unwrap(), None);
+        }
     }
 
     #[test]

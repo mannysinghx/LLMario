@@ -7,7 +7,7 @@ use engine_scheduler::Sampling;
 use serde_json::{Value, json};
 use std::io::Read;
 use std::time::{Duration, Instant};
-use support::{ServerOpts, TestServer, parse_response, send};
+use support::{LONG_REPLY, ServerOpts, TestServer, parse_response, send};
 
 fn user(text: &str) -> Value {
     json!([{"role": "user", "content": text}])
@@ -335,8 +335,11 @@ fn models_health_and_metrics() {
 /// A client that goes away in the middle of a stream: the engine stops computing for it.
 #[test]
 fn a_client_that_disconnects_cancels_its_request() {
-    let mut server = TestServer::start(ServerOpts::default());
-    let body = json!({"messages": user("Go on"), "max_tokens": 400, "stream": true, "seed": 1});
+    let mut server = TestServer::start(ServerOpts::long_context());
+    let limit = u64::from(LONG_REPLY);
+    let body = json!({
+        "messages": user("Go on"), "max_tokens": LONG_REPLY, "temperature": 0, "stream": true,
+    });
     let mut stream = send(
         server.addr,
         "POST",
@@ -369,10 +372,13 @@ fn a_client_that_disconnects_cancels_its_request() {
         std::thread::sleep(Duration::from_millis(5));
     }
     let metrics = server.state.engine().metrics();
-    assert!(metrics.scheduler.generated_tokens < 400, "{metrics:?}");
+    assert_eq!(metrics.scheduler.completed, 0, "{metrics:?}");
+    assert!(metrics.scheduler.generated_tokens < limit, "{metrics:?}");
     assert_eq!(metrics.usage.sequences, 0);
     // The same for a reply in one piece: hanging up while it is computed cancels it.
-    let body = json!({"messages": user("Go on and on"), "max_tokens": 400, "seed": 2});
+    let body = json!({
+        "messages": user("Go on and on"), "max_tokens": LONG_REPLY, "temperature": 0,
+    });
     let stream = send(
         server.addr,
         "POST",
@@ -396,7 +402,12 @@ fn a_client_that_disconnects_cancels_its_request() {
         );
         std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(server.state.engine().metrics().scheduler.generated_tokens < 800);
+    let metrics = server.state.engine().metrics();
+    assert_eq!(metrics.scheduler.completed, 0, "{metrics:?}");
+    assert!(
+        metrics.scheduler.generated_tokens < 2 * limit,
+        "{metrics:?}"
+    );
     // The server goes on serving.
     assert_eq!(
         server
@@ -412,6 +423,79 @@ fn a_client_that_disconnects_cancels_its_request() {
     assert!(server.shutdown().is_clean());
 }
 
+/// A stream with nothing to send yet, because its request waits its turn, still notices that
+/// its client has gone: the request is cancelled before it is ever computed.
+#[test]
+fn a_client_that_leaves_while_its_request_waits_is_noticed() {
+    let mut server = TestServer::start(ServerOpts {
+        cfg: EngineConfig {
+            max_running: 1,
+            admission_lookahead: 0,
+            ..ServerOpts::long_context().cfg
+        },
+        ..ServerOpts::long_context()
+    });
+    let engine = || server.state.engine().metrics();
+    let wait_for = |what: &str, done: &dyn Fn() -> bool| {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !done() {
+            assert!(Instant::now() < deadline, "{what}: {:?}", engine());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    // A long greedy reply holds the one place for several seconds.
+    let first_prompt = server.prompt_tokens(&[("user", "First")]).len() as u64;
+    let long = json!({
+        "messages": user("First"), "max_tokens": LONG_REPLY, "temperature": 0, "stream": true,
+    });
+    let first = send(
+        server.addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&long.to_string()),
+    );
+    wait_for("the first request computes", &|| {
+        engine().scheduler.generated_tokens > 0
+    });
+    let started = Instant::now();
+    let second = json!({"messages": user("Second, waiting"), "max_tokens": 8, "stream": true});
+    let waiting = send(
+        server.addr,
+        "POST",
+        "/v1/chat/completions",
+        Some(&second.to_string()),
+    );
+    wait_for("the second request is taken", &|| {
+        engine().scheduler.submitted == 2
+    });
+    drop(waiting);
+    wait_for("the second request is cancelled", &|| {
+        engine().scheduler.cancelled == 1
+    });
+    let metrics = engine();
+    // It never had a turn: only the first prompt was computed, and the first still runs.
+    assert_eq!(
+        metrics.scheduler.prefill_tokens,
+        first_prompt - 1,
+        "{metrics:?}"
+    );
+    assert_eq!(
+        (metrics.scheduler.completed, metrics.live),
+        (0, 1),
+        "{metrics:?}"
+    );
+    println!(
+        "noticed {:?} after the second request was sent; the first had {} tokens by then",
+        started.elapsed(),
+        metrics.scheduler.generated_tokens
+    );
+    drop(first);
+    wait_for("the first request is cancelled", &|| {
+        engine().scheduler.cancelled == 2
+    });
+    assert!(server.shutdown().is_clean());
+}
+
 /// Shutting down with replies in flight: a stream ends with an error event instead of
 /// `[DONE]`, a waiting reply gets a 503, and the engine leaves nothing behind.
 #[test]
@@ -420,14 +504,17 @@ fn shutdown_ends_replies_in_flight() {
         cfg: EngineConfig {
             max_running: 1,
             admission_lookahead: 0,
-            ..ServerOpts::default().cfg
+            ..ServerOpts::long_context().cfg
         },
-        ..ServerOpts::default()
+        ..ServerOpts::long_context()
     });
     assert_eq!(server.cache_files().len(), 1, "{:?}", server.cache_files());
     let addr = server.addr;
     let streaming = std::thread::spawn(move || {
-        let body = json!({"messages": user("A long one"), "max_tokens": 450, "stream": true});
+        let body = json!({
+            "messages": user("A long one"), "max_tokens": LONG_REPLY, "temperature": 0,
+            "stream": true,
+        });
         support::request(
             addr,
             "POST",
@@ -437,7 +524,9 @@ fn shutdown_ends_replies_in_flight() {
     });
     // One sequence runs at a time, so this one waits behind the stream.
     let waiting = std::thread::spawn(move || {
-        let body = json!({"messages": user("Another"), "max_tokens": 450});
+        let body = json!({
+            "messages": user("Another"), "max_tokens": LONG_REPLY, "temperature": 0,
+        });
         support::request(
             addr,
             "POST",
@@ -487,14 +576,17 @@ fn a_full_queue_answers_429() {
             max_running: 1,
             admission_lookahead: 0,
             max_queued: 1,
-            ..ServerOpts::default().cfg
+            ..ServerOpts::long_context().cfg
         },
-        ..ServerOpts::default()
+        ..ServerOpts::long_context()
     });
     let addr = server.addr;
     // One running, one waiting in the scheduler, one waiting to be taken: the fourth and later
     // find no room. Open more than that, each on its own connection, and keep them open.
-    let body = json!({"messages": user("Long"), "max_tokens": 450, "stream": true}).to_string();
+    let body = json!({
+        "messages": user("Long"), "max_tokens": LONG_REPLY, "temperature": 0, "stream": true,
+    })
+    .to_string();
     let mut open = Vec::new();
     let mut refused = 0;
     for _ in 0..8 {

@@ -8,7 +8,7 @@ Each mutation is a text replacement in one source file. The file is restored str
 test run, and every file again at the end, also when the script is interrupted. Run it on a
 clean tree all the same: afterwards `git status --short` must show nothing new. A mutation whose
 pattern no longer matches the source is reported as SKIPPED, and should then be rewritten, not
-dropped. One run of all of them takes about twenty minutes.
+dropped. One run of all of them takes about half an hour.
 
 Mutations of the Vulkan backend run its device tests, which need a Vulkan device: on a Mac,
 MoltenVK (`brew install molten-vk vulkan-loader`; the script sets VORTEX_VULKAN_LOADER to
@@ -28,6 +28,7 @@ import sys
 root = pathlib.Path(__file__).resolve().parent.parent
 KV, PROTO = "crates/engine-kv/src/", "crates/engine-proto/src/"
 BK, MTL, GLSL = "crates/engine-backend/src/", "shaders/metal/", "shaders/vulkan/"
+SCH, SRV, CLI = "crates/engine-scheduler/src/", "crates/engine-server/src/", "crates/engine-cli/src/"
 # A sixth field says what a mutation needs: "metal" (macOS), "vulkan" (the Vulkan device tests),
 # "glsl" (those, after recompiling the SPIR-V).
 M = [
@@ -150,6 +151,83 @@ M = [
   "        + (target % p.block_tokens) * p.token_words + word;", "        + word;", "glsl"),
  ("vulkan kernel: the residual is normalised but not added to the stream", "engine-backend", GLSL+"rmsnorm.comp",
   "            v += delta[src + i];\n            x[src + i] = v;", "            v += delta[src + i];", "glsl"),
+ # Phase 4: rollback, scheduler, speculation, sampler, launcher.
+ ("rollback: the blocks of rejected tokens are not released", "engine-kv", KV+"cache.rs",
+  "            let id = self.seqs[s].blocks[i];\n            self.unpin(id);\n        }\n        let seq = &mut self.seqs[s];\n        seq.blocks.truncate(keep);",
+  "            let _ = self.seqs[s].blocks[i];\n        }\n        let seq = &mut self.seqs[s];\n        seq.blocks.truncate(keep);"),
+ ("scheduler: a prefill chunk has no limit", "engine-scheduler", SCH+"scheduler.rs",
+  "remaining.min(self.max_prefill_chunk).min(tokens_left)", "remaining.min(tokens_left)"),
+ ("scheduler: a request does not wait for a prefix another is still computing", "engine-scheduler", SCH+"scheduler.rs",
+  "        if best.is_some() {\n            self.slots[s].follow = best;\n            self.stats.waited_for_prefix += 1;\n        }\n        best.is_some()",
+  "        let _ = best;\n        false"),
+ ("scheduler: an end-of-sequence token is delivered instead of ending the request", "engine-scheduler", SCH+"scheduler.rs",
+  "        if self.eos.contains(&token) {\n            self.finish(s, FinishReason::Stop);\n            return;\n        }\n        let slot = &mut self.slots[s];",
+  "        let slot = &mut self.slots[s];"),
+ ("scheduler: one token more than max_tokens", "engine-scheduler", SCH+"scheduler.rs",
+  "if slot.emitted >= req.max_tokens ||", "if slot.emitted > req.max_tokens ||"),
+ ("speculation: a draft row counts whatever token it was fed", "engine-scheduler", SCH+"scheduler.rs",
+  "if self.slots[s].chain.take() != Some(guess) {", "if self.slots[s].chain.take().is_none() {"),
+ ("speculation: rejected draft tokens stay in the cache", "engine-scheduler", SCH+"scheduler.rs",
+  "            self.cache.rollback(seq)?;\n        }", "            let _ = seq;\n        }"),
+ ("sampler: the temperature is ignored", "engine-scheduler", SCH+"sampler.rs",
+  "*weight = ((logit - max) / how.temperature).exp();", "*weight = (logit - max).exp();"),
+ ("sampler: top-p keeps every token", "engine-scheduler", SCH+"sampler.rs",
+  "let needed = f64::from(how.top_p) * total;", "let needed = total;"),
+ ("sampling: every position gets the same draw", "engine-scheduler", SCH+"scheduler.rs",
+  "    let mut z = seed\n        .wrapping_add(position.wrapping_mul(0x9E37_79B9_7F4A_7C15))", "    let _ = position;\n    let mut z = seed"),
+ ("engine: sampled rows take the likeliest token", "engine-scheduler", SCH+"engine.rs",
+  "Some((logits, token)) => *token = sampler.sample(logits, *how),",
+  "Some((logits, token)) => {\n                let _ = (&mut *sampler, how);\n                *token = crate::sampler::Sampler::greedy(logits);\n            }"),
+ ("engine: a failed batch is treated as computed", "engine-scheduler", SCH+"engine.rs",
+  "    if let Err(e) = backend.execute_batch_into(&job.batch, &mut job.result) {\n        job.error = Some(e);",
+  "    if let Err(e) = backend.execute_batch_into(&job.batch, &mut job.result) {\n        let _ = e;"),
+ ("launch: the cache file takes a fixed name in the directory it is given", "engine-scheduler", SCH+"launch.rs",
+  'dir.join(format!("vortex-kv-{}-{n}.bin", std::process::id()))', '{\n                let _ = n;\n                dir.join("kv_cache.bin")\n            }'),
+ ("launch: less KV memory than one sequence needs is accepted", "engine-scheduler", SCH+"launch.rs",
+  "if tier0_blocks < one_sequence {", "if tier0_blocks == 0 {"),
+ ("launch: extra end-of-sequence tokens are dropped", "engine-scheduler", SCH+"launch.rs",
+  "            eos.push(id);\n", "            let _ = id;\n"),
+ # Phase 4: server.
+ ("server: a stream ends without [DONE]", "engine-server", SRV+"lib.rs",
+  'ok = ok && events.send(Event::default().data("[DONE]")).await.is_ok();', "ok = ok && !events.is_closed();"),
+ ("server: tools are accepted and ignored", "engine-server", SRV+"api.rs",
+  '            return Err(ApiError::unsupported("tools", "tool calling"));', "            let _ = &self.tools;"),
+ ("server: n above 1 is accepted", "engine-server", SRV+"api.rs",
+  "if self.n.is_some_and(|n| n != 1) {", "if self.n.is_some_and(|n| n == 0) {"),
+ ("server: the request's seed is ignored", "engine-server", SRV+"lib.rs",
+  "seed: params.seed.unwrap_or_else(|| state.fresh_seed(number)),", "seed: state.fresh_seed(number),"),
+ ("server: requests without a seed all get the same one", "engine-server", SRV+"lib.rs",
+  "seed: params.seed.unwrap_or_else(|| state.fresh_seed(number)),", "seed: params.seed.unwrap_or(0),"),
+ ("server: stop strings are ignored", "engine-server", SRV+"lib.rs",
+  "stop: StopMatcher::new(generation.stops),", "stop: StopMatcher::new(Vec::new()),"),
+ ("server: a stop string does not stop the engine", "engine-server", SRV+"lib.rs",
+  "                            self.tokens.cancel();\n                            if !text.is_empty() {", "                            if !text.is_empty() {"),
+ ("server: the chat format's end-of-turn tokens do not end a reply", "engine-server", SRV+"lib.rs",
+  "            launch.extra_eos.push(id);", "            let _ = id;"),
+ ("server: bytes the decoder held back are dropped at the end of a reply", "engine-server", SRV+"lib.rs",
+  "                        match self.decoder.finish() {", "                        match Ok::<Option<String>, EngineError>(None) {"),
+ ("server: a stream with nothing to send does not notice that its client has gone", "engine-server", SRV+"lib.rs",
+  "                if events.is_closed() {\n                    state.metrics.client_gone", "                if false {\n                    state.metrics.client_gone"),
+ ("server: cached prompt tokens are reported as none", "engine-server", SRV+"lib.rs",
+  "        usage.cached_tokens,\n", "        0,\n"),
+ ("metrics: the cached-token counter shows computed tokens", "engine-server", SRV+"metrics.rs",
+  "        s.cached_prompt_tokens,\n    );", "        s.prefill_tokens,\n    );"),
+ ("template: ChatML has no line break after the role", "engine-server", SRV+"template.rs",
+  "                    out.push('\\n');\n                    out.push_str(&m.content);", "                    out.push_str(&m.content);"),
+ ("stop strings: text that may begin one is released at once", "engine-server", SRV+"stop.rs",
+  "                    keep = n;\n                    break;", "                    break;"),
+ ("decoder: text held back at the end of a sequence is never returned", "engine-core", "crates/engine-core/src/tokenizer.rs",
+  "        if rest.is_empty() {\n            return Ok(None);\n        }\n        self.emitted.push_str(rest);",
+  "        if !rest.is_empty() || rest.is_empty() {\n            return Ok(None);\n        }\n        self.emitted.push_str(rest);"),
+ # Phase 4: command line.
+ ("cli: an unknown option is ignored", "engine-cli", CLI+"args.rs",
+  '            return Err(format!("unknown option `--{name}`"));', "            continue;"),
+ ("cli: --speculate does not switch speculation on", "engine-cli", CLI+"setup.rs",
+  "            cfg.speculation.enabled = true;", "            cfg.speculation.enabled = false;"),
+ ("cli: serve listens on every interface by default", "engine-cli", CLI+"serve.rs",
+  "None => IpAddr::from([127, 0, 0, 1]),", "None => IpAddr::from([0, 0, 0, 0]),"),
+ ("cli: bench counts no cached tokens", "engine-cli", CLI+"bench.rs",
+  "    let cached = sum(|u| u.cached_tokens);", "    let cached = sum(|_| 0);"),
 ]
 only = set(sys.argv[1:])
 originals = {}

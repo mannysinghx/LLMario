@@ -122,6 +122,27 @@ impl Default for ServerOpts {
     }
 }
 
+/// Tokens in a reply that is meant to be still running when the test acts on it. Greedy, on a
+/// server with [`ServerOpts::long_context`], it takes on the order of a second, a thousand
+/// times a test's polling interval. A short reply is over in milliseconds, and a test that
+/// counted on catching it in flight would be counting on a slow machine.
+pub const LONG_REPLY: u32 = 4500;
+
+impl ServerOpts {
+    /// Room for a prompt and a reply of [`LONG_REPLY`] tokens.
+    pub fn long_context() -> ServerOpts {
+        ServerOpts {
+            cfg: EngineConfig {
+                max_context: 4608,
+                ..ServerOpts::default().cfg
+            },
+            tier0_blocks: 512,
+            max_positions: 5000,
+            ..ServerOpts::default()
+        }
+    }
+}
+
 pub struct TestServer {
     pub addr: SocketAddr,
     pub state: Arc<AppState>,
@@ -274,16 +295,23 @@ impl TestServer {
     }
 
     /// What the model produces for `prompt` with no server, scheduler or cache in between: a
-    /// fresh CPU backend fed the prompt and then one token per batch. Returns the tokens and
-    /// whether they ended with an end-of-sequence token.
+    /// fresh backend of the server's kind fed the prompt and then one token per batch. Returns
+    /// the tokens and whether they ended with an end-of-sequence token.
     pub fn reference(
         &self,
         prompt: &[u32],
         max_tokens: u32,
         sampling: Sampling,
     ) -> (Vec<u32>, bool) {
+        let backend = match self.info.backend {
+            "cpu" => Which::Cpu,
+            #[cfg(target_os = "macos")]
+            "metal" => Which::Metal,
+            "vulkan" => Which::Vulkan,
+            other => panic!("no reference for the {other} backend"),
+        };
         let opts = RigOpts {
-            backend: Which::Cpu,
+            backend,
             cfg: self.opts.cfg.clone(),
             eos: self.info.eos.clone(),
             kv_dtype: self.info.kv_dtype,

@@ -259,7 +259,7 @@ impl Drop for Server {
 #[cfg(unix)]
 #[test]
 fn serve_answers_and_stops_on_sigterm() {
-    let model = support::model_on_disk(1024);
+    let model = support::model_on_disk(5000);
     let dir = tempfile::tempdir().unwrap();
     let server = Server::start(&[
         "serve",
@@ -270,7 +270,7 @@ fn serve_answers_and_stops_on_sigterm() {
         "--port",
         "0",
         "--context",
-        "512",
+        "4608",
         "--kv-memory-mb",
         "4",
         "--kv-dir",
@@ -318,7 +318,8 @@ fn serve_answers_and_stops_on_sigterm() {
     let addr = server.addr;
     let long = std::thread::spawn(move || {
         let body = json!({
-            "messages": [{"role": "user", "content": "Go on"}], "max_tokens": 480, "stream": true,
+            "messages": [{"role": "user", "content": "Go on"}], "stream": true,
+            "max_tokens": support::LONG_REPLY, "temperature": 0,
         });
         support::request(
             addr,
