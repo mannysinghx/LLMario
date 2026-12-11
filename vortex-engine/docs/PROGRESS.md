@@ -8,24 +8,29 @@ are logged in the repository's [docs/OPS_LOG.md](../../docs/OPS_LOG.md).
 "Standalone workspace"). It is not a member of the root workspace and shares no code with the
 existing engine under `crates/engine/`; two files were ported from it by copying (see Phase 1).
 
-## Where it stopped (2026-12-11 early morning, inside Phase 3)
+## Where it stopped (2026-12-11, about 00:40 PST, end of Phase 3's work)
 
 - Branch `claude/vortex-engine-llm-inference-d56b96`, based on `main` 9664ee1. Origin has
   Phases 1 and 2 (74bff0a, pushed 2026-12-10 about 22:20 PST after both CI scripts passed on
-  it). **Phase 3 is local only**: four commits on top of 74bff0a (the CPU reference; the
-  llama.cpp check; the Metal backend; the Vulkan backend with this record). Nothing of Phase 3
-  is pushed, and a push needs the owner's word. No pull request is open; the branch is not
-  merged into `main`.
-- **Phase 3 is in progress** (owner, 2026-12-10: "Yes, start Phase 3"). Done: the
-  `ComputeBackend` trait, the CPU reference (scalar and NEON), its integration with the Phase 2
-  cache, the check against llama.cpp on two real models, the Metal backend and the Vulkan
-  backend, each with parity tests against the CPU reference. **Not done: the Phase 3 mutation
-  check, the CI script's Vulkan legs, and a CI run on the Phase 3 commits.** AVX-512 is
-  deferred (finding 13).
-- **Gate 3, as far as it has been run:** the parity tests pass for Metal and for Vulkan within
-  `1e-3` at every prefill and decode step, on the tests' models. On two real models the
-  backends agree within `1e-3` only with `f32` keys and values (finding 10; the owner decides
-  what the gate asks). The gate is not claimed until the mutation check and CI have run.
+  it). **Phase 3 is local only**: six commits on top of 74bff0a (badbe74 the CPU reference;
+  5bc401d the llama.cpp check; 93b3eee the Metal backend; 4ffc18a the Vulkan backend; e8b13a8
+  the mutation check and the CI script; and the commit that carries this record, documents
+  only). Nothing of Phase 3 is pushed, and a push needs the owner's word. No pull request is
+  open; the branch is not merged into `main`.
+- **Phase 3's work is done and waits for the owner** (owner, 2026-12-10: "Yes, start Phase
+  3"): the `ComputeBackend` trait, the CPU reference (scalar and NEON), its integration with
+  the Phase 2 cache, the check against llama.cpp on two real models, the Metal backend, the
+  Vulkan backend, parity tests of both against the CPU reference, the mutation check (36
+  mutations, all noticed) and CI on e8b13a8 (both legs pass). Not written: AVX-512 (finding 13).
+- **Gate 3** ("Numerical parity tests confirm Metal and Vulkan outputs match the CPU reference
+  within `1e-3` (FP16) across prefill and decode steps"): **the parity tests pass**, for Metal
+  and for Vulkan (on MoltenVK and on Mesa's software driver), with half-float and with `f32`
+  keys and values, at every prefill and decode step: largest difference 5.4e-4. Three things
+  are the owner's to weigh before the gate is called passed: on two real 24-layer models the
+  half-float difference is 3.2e-3 to 7.0e-3, above 1e-3, with the same token chosen at every
+  step (finding 10); Vulkan has run on no vendor GPU driver and on no transfer-only queue
+  (finding 8); the CPU reference has no AVX-512 path (finding 13).
+- **Phase 4 is not started** and needs the owner's go-ahead.
 - Nothing uncommitted at this commit. The build image is **attached** (since 2026-12-10 22:59
   PST).
 
@@ -366,12 +371,53 @@ queue `Separate`; `VORTEX_VULKAN_LOADER=/opt/homebrew/lib/libvulkan.dylib`) and 
   The 15 were then run on MoltenVK and on llvmpipe (2026-12-11, after the last code change):
   all pass on both.
 
+**Mutation check for Phase 3** (`scripts/mutation-check.py 18 19 ... 53`, 2026-12-11, on
+4ffc18a plus the script): the code was broken in 36 more ways, one at a time, and the tests run
+each time. **All 36 were noticed.** In the CPU reference (15): RoPE turned the other way and
+pairing the wrong elements, SwiGLU without its gate, RMSNorm without eps, the NEON dot product
+dropping its tail, unscaled attention, every head reading the first key head, values stored
+over keys, biases left out, logits taken from the wrong tokens, a NaN logit accepted, half
+floats rounding ties up, and the Q4_K, Q8_0 and Q6_K decoders each wrong in one way. In Metal
+(5): RoPE, shared key heads, Q4_K's minimum, the place a token is stored, unscaled attention.
+In the Vulkan host code (8): a block read from the wrong slot, a finished read not handed
+over, a slot copied onto itself, unscaled attention, values stored over keys, a module that is
+not SPIR-V passed to the driver, and the two limits (kernel calls per batch, buffer size) not
+enforced. In the Vulkan kernels, recompiled to SPIR-V for each run (8): RoPE, shared key
+heads, Q4_K's minimum, Q6_K off by one, biases, half-float ties, the place a token is stored,
+the residual not added. The CPU mutations are noticed by the CPU backend's own tests (the
+oracle in `tests/cpu_reference.rs` and the unit tests), not only by Metal disagreeing with it.
+The 17 mutations of Phases 1 and 2 were run again with the reworked script: all 17 noticed.
+Afterwards `git status --short` showed nothing but the script, and `build-shaders.sh --check`
+passed. The Vulkan mutations need a Vulkan device and the kernel ones Docker; the script says
+NOT RUN where either is missing.
+
+**Licences and advisories with the Vulkan crates** (the command of the Phase 2 paragraph,
+2026-12-11): licenses ok, bans ok, sources ok. Advisories fail on `paste` alone, as before
+(finding 2).
+
+**CI on e8b13a8** (`VORTEX_CI_CACHE=/Volumes/LLMarioBuild/vortex-ci
+vortex-engine/scripts/ci-local.sh`, source from `git archive`, Rust 1.100.1, 2026-12-11 00:34
+PST; record `<git common dir>/ci-local/vortex-e8b13a8….pass`):
+
+- macOS arm64 PASS: fmt and clippy clean; `cargo test --workspace` 178 passed, 0 failed, 17
+  ignored; release zero-allocation 1 passed (CPU and Metal); Vulkan on MoltenVK 14 passed (3
+  device tests, 11 parity tests) and the release Vulkan zero-allocation test passed; 0 warning
+  lines.
+- Linux arm64 (Docker, `vortex-ci-vulkan:1.100.1`) PASS: `build-shaders.sh --check` (14 SPIR-V
+  files match their sources); fmt and clippy clean; `cargo test --workspace` 163 passed, 0
+  failed, 20 ignored (the Metal tests are macOS only); release zero-allocation 1 passed;
+  Vulkan on llvmpipe 14 passed and the release Vulkan zero-allocation test passed; 0 warning
+  lines.
+- Still ignored on both legs: the two real-model comparisons, which need a model file (run by
+  hand, results above), and on Linux the four `io_uring` tests (finding 1).
+- The commit that carries this record changes documents only. Both CI scripts are run on it
+  after it is made; `<git common dir>/ci-local/vortex-<sha>.pass` and `<sha>.pass` for the head
+  of the branch mean those runs passed.
+
 ## In flight / interrupted
 
-Phase 3, between the Vulkan backend (committed) and its mutation check. Nothing is
-half-written. `scripts/ci-local.sh` does not yet run the Vulkan tests, the release
-zero-allocation test or `build-shaders.sh --check`; until it does, those are run by hand with
-the commands under "How to resume".
+Nothing. Phase 3's code, tests, mutation check and CI script are committed. What is left is the
+owner's: the push, and the findings below.
 
 ## Open findings and decisions (the owner decides each)
 
@@ -393,7 +439,8 @@ the commands under "How to resume".
    another tokenizer build).
 3. **Repository CI and this workspace** (low; was item 6). `scripts/ci-local.sh` does not run
    this workspace, and neither it nor `vortex-engine/scripts/ci-local.sh` runs cargo-deny on
-   `vortex-engine/Cargo.lock`; the check above was run by hand. Until they are joined,
+   `vortex-engine/Cargo.lock`; that check is run by hand (last 2026-12-11, with the Vulkan
+   crates). Until they are joined,
    `vortex-engine/scripts/ci-local.sh` must be run on every commit that touches `vortex-engine/`
    before it is pushed. Adding cargo-deny to it waits on item 2, because the advisories check
    would fail.
@@ -457,8 +504,8 @@ the commands under "How to resume".
     when the backend is built, with the device's limit in the message. Splitting a matrix
     across buffers would lift it and is not done. MoltenVK has no such limit in practice.
 15. **`ash`, `gpu-allocator` and what they bring** (low; for the record). Both are in §2's
-    list. They add `libloading` (ISC), `presser` and `log` to `Cargo.lock`. cargo-deny has not
-    been run on the new lock file yet.
+    list. They add `libloading` (ISC), `presser` and `log` to `Cargo.lock`; cargo-deny passes
+    their licences and sources.
 16. **Homebrew removed `openssl@4` from this Mac** (owner decides; see `docs/OPS_LOG.md`,
     2026-12-10 23:48). A side effect of `brew install molten-vk vulkan-loader`: Homebrew ran
     its periodic cleanup and uninstalled `openssl@4` as an unused dependency. Nothing in the
@@ -509,14 +556,14 @@ the commands under "How to resume".
 
 ## Next steps, in order
 
-1. Extend `scripts/mutation-check.py` to Phase 3 (the CPU kernels and decoders, the Metal and
-   Vulkan kernels, the Vulkan pool) and run it; fix any gap it shows.
-2. `scripts/ci-local.sh`: on macOS add the release zero-allocation run and, where MoltenVK is
-   installed, the Vulkan tests; on Linux use the Vulkan image and run the Vulkan tests on
-   llvmpipe; `build-shaders.sh --check` once. cargo-deny on the new `Cargo.lock`.
-3. Both CI scripts on the last commit, the privacy scan, then ONE push proposal to the owner.
-4. Owner: findings 1, 2, 4, 7, 8, 10, 13, 16; whether and when this branch goes to `main`.
-5. Phase 4 only on the owner's go-ahead.
+1. Owner: approve or refuse the push of Phase 3 (six local commits) to the branch on origin.
+   Both CI scripts must have passed on the head commit first.
+2. Owner: whether Gate 3 is passed (findings 8, 10, 13), and findings 1, 2, 4, 7, 16; whether
+   and when this branch goes to `main`.
+3. Phase 4 only on the owner's go-ahead. Plan first (§8): the scheduler needs sequence ids in
+   `ExecutionBatch` results (finding 5).
+4. If asked for: an AVX2 or AVX-512 path (finding 13); Metal and Vulkan kernel speed (finding
+   11); matrices split across buffers for small-limit Vulkan drivers (finding 14).
 
 ## How to resume
 
@@ -540,7 +587,7 @@ git archive <commit> vortex-engine | docker run --rm -i --network none \
   -e CARGO_HOME=/cargo-home -e CARGO_TARGET_DIR=/target llmario-ci-rust:<rust version> \
   bash -eo pipefail -c 'mkdir -p /src && tar -xm -C /src && cd /src/vortex-engine \
     && cargo test -p engine-kv --locked --offline -- --ignored'
-scripts/mutation-check.py                     # about 5 minutes; the tree must be clean afterwards
+scripts/mutation-check.py                     # about 20 minutes (1 to 17: 5); the tree must be clean afterwards
 cargo deny --manifest-path Cargo.toml --config ../deny.toml check advisories licenses bans sources
 cargo run --release -p engine-kv --example spill_bench -- --dir <a directory on the drive to measure>
 # Phase 3: Vulkan (device tests are #[ignore]d; they need a Vulkan 1.3 device)
