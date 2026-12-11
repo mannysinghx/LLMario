@@ -10,14 +10,17 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-10, after Phase 2)
 
-- Branch `claude/vortex-engine-llm-inference-d56b96`, based on `main` 9664ee1. Origin has it at
-  80106f0 (Phase 1). **Phase 2 is committed locally and not pushed**: 82ede8f (the code) and the
-  commit that carries this record (documents and `scripts/mutation-check.py`). Pushing needs the
-  owner's word; before it, `scripts/ci-local.sh` and `vortex-engine/scripts/ci-local.sh` must
-  both pass on the head. No pull request is open, and the branch is not merged into `main`.
-- **Phase 1 is done and Gate 1 passes. Phase 2 is done and Gate 2 passes** on macOS and Linux
-  with the thread-pool I/O engine. The `io_uring` engine is built and linted on Linux but has
-  never run: see "Open findings" 1.
+- Branch `claude/vortex-engine-llm-inference-d56b96`, based on `main` 9664ee1. **Phase 2 goes to
+  origin** (owner, 2026-12-10: "Yes, test and push"): 82ede8f (the code), 6f0d397 (documents and
+  `scripts/mutation-check.py`) and the commit that carries this record (documents only). The push
+  happens only after `scripts/ci-local.sh` and `vortex-engine/scripts/ci-local.sh` both pass on
+  that last commit; `git rev-parse origin/claude/vortex-engine-llm-inference-d56b96` equal to the
+  local head means it happened (before it, origin was at 80106f0, Phase 1). No pull request is
+  open, and the branch is not merged into `main`.
+- **Phase 1 is done and Gate 1 passes. Phase 2 is done and Gate 2 passes** on macOS and Linux.
+  The Linux CI leg proves it with the thread-pool I/O engine; the `io_uring` engine's four tests
+  passed in a separate container run with Docker's seccomp profile off (see "Gate 2" below and
+  "Open findings" 1).
 - Nothing uncommitted. Phase 3 has not been started and needs the owner's go-ahead. The build
   image is detached.
 
@@ -105,7 +108,7 @@ start phase 2"), which settle the first three "open decisions" of the Phase 1 re
 | Leaf-first LRU heap per tier (depth descending, then tick ascending) | `engine-kv/src/heap.rs` | 3 unit tests |
 | Aligned pools, `Tier0Store`, `HostTier0` (unified, and a stand-in for device memory) | `engine-kv/src/pool.rs` | 6 unit tests |
 | `kv_cache.bin`: 4 KiB header, 4 KiB-aligned slots, Direct I/O, locked, refuses foreign files, deleted with its owner | `engine-kv/src/io/mod.rs` | `tests/io_engines.rs` (5 tests) |
-| I/O engines: thread pool (`pread`/`pwrite`), `io_uring` (Linux) | `engine-kv/src/io/threadpool.rs`, `uring.rs` | `tests/io_engines.rs`; the `io_uring` tests are `#[ignore]`d |
+| I/O engines: thread pool (`pread`/`pwrite`), `io_uring` (Linux) | `engine-kv/src/io/threadpool.rs`, `uring.rs` | `tests/io_engines.rs`; the `io_uring` tests are `#[ignore]`d and were run by hand (below) |
 | `KvCache`: sequences, prefix sharing, merge at seal, copy-on-write, forks | `engine-kv/src/cache.rs` | `tests/gate2_sharing.rs` (8 tests) |
 | Tiers, eviction, NVMe spill and restore, watermarks | `engine-kv/src/tiering.rs` | `tests/gate2_nvme.rs` (13 tests) |
 | `KvCache::audit`: every slot, pin, index entry and heap entry recomputed and compared | `engine-kv/src/audit.rs` | used after every step of the stress tests |
@@ -127,6 +130,15 @@ On the commit, with `VORTEX_CI_CACHE=/Volumes/LLMarioBuild/vortex-ci vortex-engi
   macOS only.
 - On Linux the tests use real `O_DIRECT` (the container's file system accepts it) and the
   thread-pool engine.
+- **`io_uring`, run by hand on 6f0d397** (2026-12-10 22:16 PST; owner: "Yes, test and push"): the
+  four ignored tests in a one-shot container of the CI image (Rust 1.100.1, Linux 6.12.54 arm64)
+  with no network and `--security-opt seccomp=unconfined`: **4 passed, 0 failed**
+  (`round_trip_io_uring`, `io_uring_unified_memory_with_nvme`,
+  `io_uring_device_memory_with_host_tier_and_nvme`, `io_uring_direct_and_buffered_io`). Control:
+  the same command without the seccomp option fails all four with "cannot set up a ring of 8
+  entries: Operation not permitted", so the passing run did use `io_uring` and nothing fell back.
+  Log: `<git common dir>/ci-local/vortex-6f0d397-io_uring.log`. The command is in "How to
+  resume". This is not part of either CI script.
 - The commit that carries this record adds documents and `scripts/mutation-check.py` only. The
   CI script is run on it after it is made; `<git common dir>/ci-local/vortex-<sha>.pass` for the
   head of the branch means that run passed.
@@ -214,14 +226,16 @@ Nothing.
 
 ## Open findings and decisions (the owner decides each)
 
-1. **`io_uring` has never run** (medium; before anything ships on Linux).
-   `engine-kv/src/io/uring.rs` compiles and passes clippy on Linux, but Docker's default seccomp
-   profile refuses `io_uring_setup` ("Operation not permitted" in the CI image), so its four
-   tests are `#[ignore]`d there and show as ignored in the Linux leg. Running them needs a
-   container started with seccomp relaxed (a security setting, so it is the owner's call) or a
-   Linux machine: `cargo test -p engine-kv -- --ignored`. Until then Linux is proven with the
-   thread-pool engine only, which has to be selected explicitly (`IoEngineKind::ThreadPool`);
-   the platform default on Linux is `io_uring` and fails loudly where it is forbidden.
+1. **`io_uring` is not covered by CI** (low; was "has never run", settled by hand 2026-12-10).
+   Docker's default seccomp profile refuses `io_uring_setup`, so the four `io_uring` tests stay
+   `#[ignore]`d and show as ignored in the Linux leg. They passed on 6f0d397 in a container with
+   the seccomp profile off (see "Gate 2"), which the owner approved for that one run. They are
+   not rerun automatically: after a change to `engine-kv/src/io/uring.rs` or `tiering.rs`, run
+   the command in "How to resume" again (it switches a security setting off for one container,
+   so it needs the owner's word each time, or a standing one). Open: whether
+   `vortex-engine/scripts/ci-local.sh` should get that as a third leg. The platform default on
+   Linux is `io_uring` and fails loudly where it is forbidden; the thread-pool engine has to be
+   selected explicitly (`IoEngineKind::ThreadPool`). Tested on one kernel only (6.12, arm64).
 2. **RUSTSEC-2024-0436: `paste` is unmaintained** (low; not a vulnerability, not new).
    `paste` 1.0.15 is a compile-time macro crate reached only through `tokenizers` 0.23.2, which
    the specification names; it has been in `Cargo.lock` since Phase 1. cargo-deny reports no
@@ -301,8 +315,8 @@ Nothing.
 
 ## Next steps, in order
 
-1. Owner: whether to push 82ede8f and the record commit (run both CI scripts on the head first);
-   findings 1, 2 and 4 above; whether and when this branch goes to `main`.
+1. Owner: findings 1 (an `io_uring` leg in CI), 2 and 4 above; whether and when this branch goes
+   to `main`.
 2. Phase 3 (`engine-backend`) only on the owner's go-ahead, and per `CLAUDE.md` §8 "Plan First":
    outline the files and confirm the traits before writing code. Settle findings 6 and 8 in that
    plan. Starting points: `ComputeBackend` as in §5.3; `engine_kv::Tier0Store` is what a backend's
@@ -323,6 +337,14 @@ VORTEX_CI_CACHE=/Volumes/LLMarioBuild/vortex-ci scripts/ci-local.sh
 
 # Phase 2 extras
 cargo test -p engine-kv -- --ignored          # the io_uring tests; Linux where io_uring is allowed
+# The same in Docker, from the repository root. It switches the container's seccomp profile off
+# (a security setting: ask the owner first); no network, the container removes itself.
+git archive <commit> vortex-engine | docker run --rm -i --network none \
+  --security-opt seccomp=unconfined \
+  -v llmario-ci-cargo-home-cache:/cargo-home -v vortex-ci-linux-target-cache:/target \
+  -e CARGO_HOME=/cargo-home -e CARGO_TARGET_DIR=/target llmario-ci-rust:<rust version> \
+  bash -eo pipefail -c 'mkdir -p /src && tar -xm -C /src && cd /src/vortex-engine \
+    && cargo test -p engine-kv --locked --offline -- --ignored'
 scripts/mutation-check.py                     # about 5 minutes; the tree must be clean afterwards
 cargo deny --manifest-path Cargo.toml --config ../deny.toml check advisories licenses bans sources
 cargo run --release -p engine-kv --example spill_bench -- --dir <a directory on the drive to measure>
