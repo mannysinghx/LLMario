@@ -15,6 +15,7 @@
 #   cargo fmt --all -- --check
 #   cargo clippy --workspace --all-targets --locked -- -D warnings
 #   cargo test --workspace --locked
+# A leg also fails if its log has any line starting with "warning".
 #
 # How it works (the same conventions as the repository's scripts/ci-local.sh)
 #   - Source is `git archive <sha> vortex-engine`, extracted with fresh mtimes. The working tree
@@ -154,8 +155,13 @@ failed=0; summary=""
 for leg in $LEGS; do
   leg_log="$OUT/vortex-$SHA.$leg.log"
   log "$leg: started (log: $leg_log)"
-  if "run_$leg" >"$leg_log" 2>&1; then result=PASS; else result=FAIL; failed=1; fi
-  line="$leg: $result, $(counts "$leg_log")"
+  if "run_$leg" >"$leg_log" 2>&1; then result=PASS; else result=FAIL; fi
+  # `-D warnings` covers rustc and clippy only; cargo's own warnings (about the manifests, for
+  # example) do not fail a command, so any warning line in the log fails the leg here.
+  warnings=$(grep -c '^warning' "$leg_log" || true)
+  if [ "$warnings" != 0 ]; then result=FAIL; fi
+  if [ "$result" = FAIL ]; then failed=1; fi
+  line="$leg: $result, $(counts "$leg_log"), $warnings warning lines"
   log "$line"
   summary="$summary$line
 "

@@ -22,13 +22,9 @@ license = "Apache-2.0"
 publish = false
 
 [workspace.dependencies]
+# Engine crates are listed here when another crate first depends on them: cargo warns about a
+# workspace dependency nothing uses.
 engine-core = { path = "crates/engine-core" }
-engine-weights = { path = "crates/engine-weights" }
-engine-kv = { path = "crates/engine-kv" }
-engine-proto = { path = "crates/engine-proto" }
-engine-backend = { path = "crates/engine-backend" }
-engine-scheduler = { path = "crates/engine-scheduler" }
-engine-server = { path = "crates/engine-server" }
 
 # Versions checked on crates.io on 2026-12-10; every licence is MIT and/or Apache-2.0.
 memmap2 = "0.9.12"

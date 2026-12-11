@@ -12,9 +12,9 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 - Branch `claude/vortex-engine-llm-inference-d56b96`, local only, not pushed. Based on `main`
   9664ee1.
-- **Phase 1 is written and Gate 1 passes on the working tree** (macOS, Rust 1.92.0). The run of
-  `vortex-engine/scripts/ci-local.sh` on the commit, on macOS and Linux, is recorded below once
-  done; until that line exists, Gate 1 is proven on macOS only.
+- **Phase 1 is done and Gate 1 passes** on macOS and Linux (see below). Commits: 8ec516b (the
+  workspace and Phase 1), then one that removes six unused workspace dependency entries and makes
+  the CI script fail on any warning, with this record.
 - Nothing uncommitted. Phase 2 has not been started and needs the owner's go-ahead (see "Open
   decisions").
 
@@ -37,8 +37,21 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 | Skeletons: `engine-kv`, `engine-proto`, `engine-backend`, `engine-scheduler`, `engine-server`, `engine-cli` (`vortex` exits 2 with "not implemented yet") | `crates/*` | compile; `cargo run -p engine-cli` exits 2 |
 
 **Gate 1** ("`cargo test -p engine-weights` parses a synthetic/tiny model, validates tensor shapes
-and dtypes, and passes with zero clippy warnings"), on the working tree, macOS arm64, Rust 1.92.0,
-2026-12-10:
+and dtypes, and passes with zero clippy warnings").
+
+On the commit, with `VORTEX_CI_CACHE=/Volumes/LLMarioBuild/vortex-ci vortex-engine/scripts/ci-local.sh`
+(source from `git archive`, Rust 1.100.1, 2026-12-10 20:05 PST):
+
+- 8ec516b: macOS arm64 PASS and Linux arm64 (Docker) PASS, 56 tests passed and 0 failed on each,
+  fmt and clippy clean. The logs showed six cargo warnings, "unused workspace dependency", for
+  the engine crates listed in `[workspace.dependencies]` that nothing depends on yet. Rust 1.92.0
+  on the working tree had not printed them, and `-D warnings` does not turn cargo's own warnings
+  into errors, so the run still passed.
+- The next commit removes those six entries and makes a leg fail on any log line that starts with
+  "warning". The run on it is recorded by the commit after it; `git log` on this file shows
+  whether that happened. Pass records are in `<git common dir>/ci-local/vortex-<sha>.pass`.
+
+On the working tree before the first commit, macOS arm64, Rust 1.92.0:
 
 - `cargo fmt --all -- --check`: clean.
 - `cargo clippy --workspace --all-targets -- -D warnings`: no warnings.
