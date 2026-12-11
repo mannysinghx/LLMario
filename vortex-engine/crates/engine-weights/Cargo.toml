@@ -1,0 +1,19 @@
+[package]
+name = "engine-weights"
+description = "vortex-engine model files: zero-copy safetensors and GGUF readers, quant block layouts, MoE expert slice index"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+engine-core = { workspace = true }
+memmap2 = { workspace = true }
+safetensors = { workspace = true }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+
+[lints]
+workspace = true

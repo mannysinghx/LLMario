@@ -1,0 +1,15 @@
+[package]
+name = "engine-cli"
+description = "vortex-engine command line: vortex serve and vortex bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "vortex"
+path = "src/main.rs"

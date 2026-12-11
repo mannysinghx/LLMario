@@ -1,0 +1,53 @@
+# vortex-engine: a standalone workspace inside the LLMario repository. It is not a member of the
+# repository's root workspace (that one lists its members explicitly), so `cargo` commands for it
+# run from this directory.
+[workspace]
+resolver = "3"
+members = [
+  "crates/engine-core",
+  "crates/engine-weights",
+  "crates/engine-kv",
+  "crates/engine-proto",
+  "crates/engine-backend",
+  "crates/engine-scheduler",
+  "crates/engine-server",
+  "crates/engine-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+license = "Apache-2.0"
+publish = false
+
+[workspace.dependencies]
+engine-core = { path = "crates/engine-core" }
+engine-weights = { path = "crates/engine-weights" }
+engine-kv = { path = "crates/engine-kv" }
+engine-proto = { path = "crates/engine-proto" }
+engine-backend = { path = "crates/engine-backend" }
+engine-scheduler = { path = "crates/engine-scheduler" }
+engine-server = { path = "crates/engine-server" }
+
+# Versions checked on crates.io on 2026-12-10; every licence is MIT and/or Apache-2.0.
+memmap2 = "0.9.12"
+safetensors = "0.8.0"
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
+tempfile = "3.27.0"
+thiserror = "2.0.21"
+# The latest stable release (1.0 is still a release candidate). Default features are off because
+# they pull in two C/C++ libraries (Oniguruma and esaxx) and a progress bar; `fancy-regex` is the
+# pure-Rust regex engine the crate offers instead.
+tokenizers = { version = "0.23.2", default-features = false, features = ["fancy-regex"] }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+undocumented_unsafe_blocks = "deny"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

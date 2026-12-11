@@ -1,0 +1,673 @@
+//! Model architecture configuration for the Llama-3 and Qwen-2.5 families.
+//!
+//! A [`ModelConfig`] comes from one of two places: a Hugging Face `config.json` next to a
+//! safetensors model, or the metadata of a GGUF file. Both paths end in the same validation.
+//!
+//! Keys that Hugging Face always writes for these two model classes (the dimensions) are required
+//! and a missing one is an error. Keys it may leave out take the value the `transformers` config
+//! classes default to, which is the same for `LlamaConfig` and `Qwen2Config`:
+//! `rms_norm_eps` 1e-6, `rope_theta` 10000, `tie_word_embeddings` false, `attention_bias` false,
+//! and `num_key_value_heads` equal to `num_attention_heads`.
+
+use crate::error::{EngineError, Result};
+use serde::Deserialize;
+use std::path::Path;
+
+const HF: &str = "config.json";
+const GGUF: &str = "GGUF";
+const DEFAULT_RMS_NORM_EPS: f64 = 1e-6;
+const DEFAULT_ROPE_THETA: f64 = 10_000.0;
+
+/// The model families the engine runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelArch {
+    /// `model_type` / `general.architecture` = `llama`.
+    Llama3,
+    /// `model_type` / `general.architecture` = `qwen2`.
+    Qwen25,
+}
+
+impl ModelArch {
+    /// The identifier both Hugging Face (`model_type`) and GGUF (`general.architecture`) use.
+    pub fn id(self) -> &'static str {
+        match self {
+            ModelArch::Llama3 => "llama",
+            ModelArch::Qwen25 => "qwen2",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<ModelArch> {
+        match id {
+            "llama" => Some(ModelArch::Llama3),
+            "qwen2" => Some(ModelArch::Qwen25),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelConfig {
+    pub arch: ModelArch,
+    pub vocab_size: u32,
+    pub hidden_size: u32,
+    /// Width of the feed-forward (SwiGLU) hidden layer.
+    pub intermediate_size: u32,
+    pub num_layers: u32,
+    pub num_attention_heads: u32,
+    /// Key/value heads (grouped-query attention); divides `num_attention_heads`.
+    pub num_kv_heads: u32,
+    /// Longest context the model was trained for, in tokens.
+    pub max_position_embeddings: u32,
+    pub rms_norm_eps: f32,
+    pub rope_theta: f32,
+    /// The output projection shares the token embedding matrix.
+    pub tie_word_embeddings: bool,
+    /// The query, key and value projections have bias vectors (true for Qwen-2.5).
+    pub qkv_bias: bool,
+    /// The attention output projection has a bias vector.
+    pub o_bias: bool,
+    pub bos_token_id: Option<u32>,
+    /// Every token that ends generation. May be empty when the source does not say.
+    pub eos_token_ids: Vec<u32>,
+}
+
+/// Read access to GGUF metadata, implemented by the GGUF reader in `engine-weights`. It lives
+/// here so that this crate does not depend on the reader.
+pub trait GgufMetadata {
+    fn meta_str(&self, key: &str) -> Option<&str>;
+    /// An integer value of any width, if it is not negative.
+    fn meta_u64(&self, key: &str) -> Option<u64>;
+    /// A float value, or an integer converted to one.
+    fn meta_f64(&self, key: &str) -> Option<f64>;
+    fn meta_array_len(&self, key: &str) -> Option<usize>;
+    fn has_tensor(&self, name: &str) -> bool;
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TokenIds {
+    One(u32),
+    Many(Vec<u32>),
+}
+
+impl TokenIds {
+    fn into_vec(self) -> Vec<u32> {
+        match self {
+            TokenIds::One(id) => vec![id],
+            TokenIds::Many(ids) => ids,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct RopeParameters {
+    rope_theta: Option<f64>,
+}
+
+/// The keys of `config.json` the engine reads. Everything else is ignored.
+#[derive(Deserialize)]
+struct HfConfig {
+    model_type: Option<String>,
+    vocab_size: Option<u32>,
+    hidden_size: Option<u32>,
+    intermediate_size: Option<u32>,
+    num_hidden_layers: Option<u32>,
+    num_attention_heads: Option<u32>,
+    num_key_value_heads: Option<u32>,
+    max_position_embeddings: Option<u32>,
+    rms_norm_eps: Option<f64>,
+    rope_theta: Option<f64>,
+    /// Newer `transformers` releases nest the RoPE settings here.
+    rope_parameters: Option<RopeParameters>,
+    tie_word_embeddings: Option<bool>,
+    attention_bias: Option<bool>,
+    use_sliding_window: Option<bool>,
+    bos_token_id: Option<u32>,
+    eos_token_id: Option<TokenIds>,
+}
+
+fn required<T>(value: Option<T>, format: &'static str, key: &str) -> Result<T> {
+    value.ok_or_else(|| EngineError::format(format, format!("missing required key `{key}`")))
+}
+
+fn narrow(value: u64, key: &str) -> Result<u32> {
+    u32::try_from(value).map_err(|_| {
+        EngineError::format(GGUF, format!("`{key}` = {value} does not fit in 32 bits"))
+    })
+}
+
+impl ModelConfig {
+    /// Parses the text of a Hugging Face `config.json`.
+    pub fn from_hf_json(json: &str) -> Result<ModelConfig> {
+        let raw: HfConfig =
+            serde_json::from_str(json).map_err(|e| EngineError::format(HF, e.to_string()))?;
+        let model_type = required(raw.model_type, HF, "model_type")?;
+        let arch = ModelArch::from_id(&model_type).ok_or_else(|| {
+            EngineError::Unsupported(format!(
+                "model_type `{model_type}` (supported: llama, qwen2)"
+            ))
+        })?;
+        if raw.use_sliding_window == Some(true) {
+            return Err(EngineError::Unsupported(
+                "use_sliding_window = true (sliding-window attention is not implemented)".into(),
+            ));
+        }
+        let num_attention_heads = required(raw.num_attention_heads, HF, "num_attention_heads")?;
+        let attention_bias = raw.attention_bias.unwrap_or(false);
+        let (qkv_bias, o_bias) = match arch {
+            // `LlamaAttention` gives all four projections a bias when `attention_bias` is set.
+            ModelArch::Llama3 => (attention_bias, attention_bias),
+            // `Qwen2Attention` hard-codes a bias on q, k and v and none on the output projection.
+            ModelArch::Qwen25 => (true, false),
+        };
+        let rope_theta = raw
+            .rope_theta
+            .or(raw.rope_parameters.and_then(|p| p.rope_theta))
+            .unwrap_or(DEFAULT_ROPE_THETA);
+        let config = ModelConfig {
+            arch,
+            vocab_size: required(raw.vocab_size, HF, "vocab_size")?,
+            hidden_size: required(raw.hidden_size, HF, "hidden_size")?,
+            intermediate_size: required(raw.intermediate_size, HF, "intermediate_size")?,
+            num_layers: required(raw.num_hidden_layers, HF, "num_hidden_layers")?,
+            num_attention_heads,
+            num_kv_heads: raw.num_key_value_heads.unwrap_or(num_attention_heads),
+            max_position_embeddings: required(
+                raw.max_position_embeddings,
+                HF,
+                "max_position_embeddings",
+            )?,
+            rms_norm_eps: raw.rms_norm_eps.unwrap_or(DEFAULT_RMS_NORM_EPS) as f32,
+            rope_theta: rope_theta as f32,
+            tie_word_embeddings: raw.tie_word_embeddings.unwrap_or(false),
+            qkv_bias,
+            o_bias,
+            bos_token_id: raw.bos_token_id,
+            eos_token_ids: raw.eos_token_id.map(TokenIds::into_vec).unwrap_or_default(),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Reads and parses a Hugging Face `config.json`.
+    pub fn from_hf_file(path: &Path) -> Result<ModelConfig> {
+        let json = std::fs::read_to_string(path).map_err(|e| EngineError::io("read", path, e))?;
+        ModelConfig::from_hf_json(&json)
+    }
+
+    /// Builds the configuration from GGUF metadata, using the keys llama.cpp writes
+    /// (`<arch>.block_count` and so on).
+    ///
+    /// GGUF has no key for weight tying or for attention biases; as llama.cpp does, both are
+    /// read off the tensor list: the output projection is tied when `output.weight` is absent,
+    /// and a projection has a bias when its bias tensor exists in the first layer.
+    pub fn from_gguf(meta: &dyn GgufMetadata) -> Result<ModelConfig> {
+        let arch_id = required(
+            meta.meta_str("general.architecture"),
+            GGUF,
+            "general.architecture",
+        )?;
+        let arch = ModelArch::from_id(arch_id).ok_or_else(|| {
+            EngineError::Unsupported(format!(
+                "general.architecture `{arch_id}` (supported: llama, qwen2)"
+            ))
+        })?;
+        let int = |suffix: &str| -> Result<u32> {
+            let key = format!("{arch_id}.{suffix}");
+            narrow(required(meta.meta_u64(&key), GGUF, &key)?, &key)
+        };
+        let optional_int = |key: &str| -> Result<Option<u32>> {
+            meta.meta_u64(key).map(|v| narrow(v, key)).transpose()
+        };
+        let num_attention_heads = int("attention.head_count")?;
+        let kv_key = format!("{arch_id}.attention.head_count_kv");
+        let vocab_key = format!("{arch_id}.vocab_size");
+        let vocab_size = match optional_int(&vocab_key)? {
+            Some(n) => n,
+            None => {
+                let tokens = "tokenizer.ggml.tokens";
+                let n = meta.meta_array_len(tokens).ok_or_else(|| {
+                    EngineError::format(
+                        GGUF,
+                        format!("neither `{vocab_key}` nor `{tokens}` gives the vocabulary size"),
+                    )
+                })?;
+                narrow(n as u64, tokens)?
+            }
+        };
+        let eps_key = format!("{arch_id}.attention.layer_norm_rms_epsilon");
+        let rms_norm_eps = required(meta.meta_f64(&eps_key), GGUF, &eps_key)?;
+        let theta_key = format!("{arch_id}.rope.freq_base");
+        let config = ModelConfig {
+            arch,
+            vocab_size,
+            hidden_size: int("embedding_length")?,
+            intermediate_size: int("feed_forward_length")?,
+            num_layers: int("block_count")?,
+            num_attention_heads,
+            num_kv_heads: optional_int(&kv_key)?.unwrap_or(num_attention_heads),
+            max_position_embeddings: int("context_length")?,
+            rms_norm_eps: rms_norm_eps as f32,
+            rope_theta: meta.meta_f64(&theta_key).unwrap_or(DEFAULT_ROPE_THETA) as f32,
+            tie_word_embeddings: !meta.has_tensor("output.weight"),
+            qkv_bias: meta.has_tensor("blk.0.attn_q.bias"),
+            o_bias: meta.has_tensor("blk.0.attn_output.bias"),
+            bos_token_id: optional_int("tokenizer.ggml.bos_token_id")?,
+            eos_token_ids: optional_int("tokenizer.ggml.eos_token_id")?
+                .into_iter()
+                .collect(),
+        };
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Width of one attention head.
+    pub fn head_dim(&self) -> u32 {
+        self.hidden_size / self.num_attention_heads
+    }
+
+    /// Checks the relations the forward pass relies on.
+    pub fn validate(&self) -> Result<()> {
+        let bad = |reason: String| Err(EngineError::Config(reason));
+        for (name, value) in [
+            ("vocab_size", self.vocab_size),
+            ("hidden_size", self.hidden_size),
+            ("intermediate_size", self.intermediate_size),
+            ("num_layers", self.num_layers),
+            ("num_attention_heads", self.num_attention_heads),
+            ("num_kv_heads", self.num_kv_heads),
+            ("max_position_embeddings", self.max_position_embeddings),
+        ] {
+            if value == 0 {
+                return bad(format!("{name} must not be 0"));
+            }
+        }
+        if self.hidden_size % self.num_attention_heads != 0 {
+            return bad(format!(
+                "hidden_size {} is not divisible by num_attention_heads {}",
+                self.hidden_size, self.num_attention_heads
+            ));
+        }
+        if self.num_attention_heads % self.num_kv_heads != 0 {
+            return bad(format!(
+                "num_attention_heads {} is not divisible by num_kv_heads {}",
+                self.num_attention_heads, self.num_kv_heads
+            ));
+        }
+        if self.head_dim() % 2 != 0 {
+            return bad(format!(
+                "head dimension {} is odd; rotary embeddings need pairs",
+                self.head_dim()
+            ));
+        }
+        if !(self.rms_norm_eps.is_finite() && self.rms_norm_eps > 0.0) {
+            return bad(format!(
+                "rms_norm_eps {} must be positive",
+                self.rms_norm_eps
+            ));
+        }
+        if !(self.rope_theta.is_finite() && self.rope_theta > 0.0) {
+            return bad(format!("rope_theta {} must be positive", self.rope_theta));
+        }
+        for id in self.bos_token_id.iter().chain(&self.eos_token_ids) {
+            if *id >= self.vocab_size {
+                return bad(format!(
+                    "special token id {id} is outside the vocabulary of {}",
+                    self.vocab_size
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    /// The dimension keys of Meta-Llama-3-8B-Instruct's `config.json`.
+    const LLAMA3_8B: &str = r#"{
+        "architectures": ["LlamaForCausalLM"],
+        "attention_bias": false,
+        "bos_token_id": 128000,
+        "eos_token_id": 128009,
+        "hidden_act": "silu",
+        "hidden_size": 4096,
+        "intermediate_size": 14336,
+        "max_position_embeddings": 8192,
+        "model_type": "llama",
+        "num_attention_heads": 32,
+        "num_hidden_layers": 32,
+        "num_key_value_heads": 8,
+        "rms_norm_eps": 1e-05,
+        "rope_theta": 500000.0,
+        "tie_word_embeddings": false,
+        "torch_dtype": "bfloat16",
+        "vocab_size": 128256
+    }"#;
+
+    /// The dimension keys of Qwen2.5-7B-Instruct's `config.json`.
+    const QWEN25_7B: &str = r#"{
+        "architectures": ["Qwen2ForCausalLM"],
+        "bos_token_id": 151643,
+        "eos_token_id": 151645,
+        "hidden_size": 3584,
+        "intermediate_size": 18944,
+        "max_position_embeddings": 32768,
+        "max_window_layers": 28,
+        "model_type": "qwen2",
+        "num_attention_heads": 28,
+        "num_hidden_layers": 28,
+        "num_key_value_heads": 4,
+        "rms_norm_eps": 1e-06,
+        "rope_theta": 1000000.0,
+        "sliding_window": 131072,
+        "tie_word_embeddings": false,
+        "use_sliding_window": false,
+        "vocab_size": 152064
+    }"#;
+
+    #[test]
+    fn parses_llama3() {
+        let c = ModelConfig::from_hf_json(LLAMA3_8B).unwrap();
+        assert_eq!(c.arch, ModelArch::Llama3);
+        assert_eq!(
+            (c.vocab_size, c.hidden_size, c.intermediate_size),
+            (128_256, 4096, 14_336)
+        );
+        assert_eq!(
+            (c.num_layers, c.num_attention_heads, c.num_kv_heads),
+            (32, 32, 8)
+        );
+        assert_eq!(c.head_dim(), 128);
+        assert_eq!(c.max_position_embeddings, 8192);
+        assert_eq!(c.rms_norm_eps, 1e-5);
+        assert_eq!(c.rope_theta, 500_000.0);
+        assert!(!c.tie_word_embeddings && !c.qkv_bias && !c.o_bias);
+        assert_eq!(c.bos_token_id, Some(128_000));
+        assert_eq!(c.eos_token_ids, [128_009]);
+    }
+
+    #[test]
+    fn parses_qwen25() {
+        let c = ModelConfig::from_hf_json(QWEN25_7B).unwrap();
+        assert_eq!(c.arch, ModelArch::Qwen25);
+        assert_eq!(
+            (c.vocab_size, c.hidden_size, c.intermediate_size),
+            (152_064, 3584, 18_944)
+        );
+        assert_eq!(
+            (c.num_layers, c.num_attention_heads, c.num_kv_heads),
+            (28, 28, 4)
+        );
+        assert_eq!(c.head_dim(), 128);
+        assert_eq!(c.rms_norm_eps, 1e-6);
+        assert_eq!(c.rope_theta, 1_000_000.0);
+        assert!(c.qkv_bias && !c.o_bias);
+        assert_eq!(c.eos_token_ids, [151_645]);
+    }
+
+    fn edit(base: &str, f: impl FnOnce(&mut serde_json::Map<String, serde_json::Value>)) -> String {
+        let mut value: serde_json::Value = serde_json::from_str(base).unwrap();
+        f(value.as_object_mut().unwrap());
+        value.to_string()
+    }
+
+    #[test]
+    fn optional_keys_take_the_transformers_defaults() {
+        let json = edit(LLAMA3_8B, |m| {
+            for key in [
+                "num_key_value_heads",
+                "rms_norm_eps",
+                "rope_theta",
+                "tie_word_embeddings",
+                "attention_bias",
+                "bos_token_id",
+                "eos_token_id",
+            ] {
+                m.remove(key);
+            }
+        });
+        let c = ModelConfig::from_hf_json(&json).unwrap();
+        assert_eq!(c.num_kv_heads, 32);
+        assert_eq!(c.rms_norm_eps, 1e-6);
+        assert_eq!(c.rope_theta, 10_000.0);
+        assert!(!c.tie_word_embeddings && !c.qkv_bias);
+        assert_eq!(c.bos_token_id, None);
+        assert!(c.eos_token_ids.is_empty());
+    }
+
+    #[test]
+    fn reads_eos_lists_nested_rope_and_llama_bias() {
+        let json = edit(LLAMA3_8B, |m| {
+            m.insert(
+                "eos_token_id".into(),
+                serde_json::json!([128001, 128008, 128009]),
+            );
+            m.remove("rope_theta");
+            m.insert(
+                "rope_parameters".into(),
+                serde_json::json!({"rope_theta": 250000.0, "rope_type": "default"}),
+            );
+            m.insert("attention_bias".into(), true.into());
+        });
+        let c = ModelConfig::from_hf_json(&json).unwrap();
+        assert_eq!(c.eos_token_ids, [128_001, 128_008, 128_009]);
+        assert_eq!(c.rope_theta, 250_000.0);
+        assert!(c.qkv_bias && c.o_bias);
+    }
+
+    #[test]
+    fn missing_required_keys_are_named() {
+        for key in [
+            "model_type",
+            "vocab_size",
+            "hidden_size",
+            "intermediate_size",
+            "num_hidden_layers",
+            "num_attention_heads",
+            "max_position_embeddings",
+        ] {
+            let json = edit(QWEN25_7B, |m| {
+                m.remove(key);
+            });
+            match ModelConfig::from_hf_json(&json) {
+                Err(EngineError::Format { format, reason }) => {
+                    assert_eq!(format, "config.json");
+                    assert!(reason.contains(key), "{reason}");
+                }
+                other => panic!("{key}: expected a format error, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn unsupported_and_inconsistent_configs_are_refused() {
+        let json = edit(LLAMA3_8B, |m| {
+            m.insert("model_type".into(), "mamba".into());
+        });
+        assert!(matches!(
+            ModelConfig::from_hf_json(&json),
+            Err(EngineError::Unsupported(_))
+        ));
+        let json = edit(QWEN25_7B, |m| {
+            m.insert("use_sliding_window".into(), true.into());
+        });
+        assert!(matches!(
+            ModelConfig::from_hf_json(&json),
+            Err(EngineError::Unsupported(_))
+        ));
+        assert!(matches!(
+            ModelConfig::from_hf_json("{ not json"),
+            Err(EngineError::Format { .. })
+        ));
+        let cases: [(&str, serde_json::Value); 6] = [
+            ("num_attention_heads", 30.into()),
+            ("num_key_value_heads", 5.into()),
+            ("hidden_size", 0.into()),
+            ("eos_token_id", 999_999.into()),
+            ("rope_theta", (-1.0).into()),
+            // 4096 / 4096 heads leaves a head dimension of 1, which is odd.
+            ("num_attention_heads", 4096.into()),
+        ];
+        for (key, value) in cases {
+            let json = edit(LLAMA3_8B, |m| {
+                if key == "num_attention_heads" && value == 4096 {
+                    m.insert("num_key_value_heads".into(), 4096.into());
+                }
+                m.insert(key.into(), value.clone());
+            });
+            let err = ModelConfig::from_hf_json(&json).unwrap_err();
+            assert!(
+                matches!(err, EngineError::Config(_)),
+                "{key}={value}: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn reads_a_config_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, QWEN25_7B).unwrap();
+        assert_eq!(
+            ModelConfig::from_hf_file(&path).unwrap(),
+            ModelConfig::from_hf_json(QWEN25_7B).unwrap()
+        );
+        let missing = dir.path().join("absent.json");
+        assert!(matches!(
+            ModelConfig::from_hf_file(&missing),
+            Err(EngineError::Io { op: "read", .. })
+        ));
+    }
+
+    #[derive(Default)]
+    struct FakeGguf {
+        strings: HashMap<&'static str, &'static str>,
+        ints: HashMap<&'static str, u64>,
+        floats: HashMap<&'static str, f64>,
+        arrays: HashMap<&'static str, usize>,
+        tensors: HashSet<&'static str>,
+    }
+
+    impl GgufMetadata for FakeGguf {
+        fn meta_str(&self, key: &str) -> Option<&str> {
+            self.strings.get(key).copied()
+        }
+        fn meta_u64(&self, key: &str) -> Option<u64> {
+            self.ints.get(key).copied()
+        }
+        fn meta_f64(&self, key: &str) -> Option<f64> {
+            self.floats.get(key).copied()
+        }
+        fn meta_array_len(&self, key: &str) -> Option<usize> {
+            self.arrays.get(key).copied()
+        }
+        fn has_tensor(&self, name: &str) -> bool {
+            self.tensors.contains(name)
+        }
+    }
+
+    fn qwen_gguf() -> FakeGguf {
+        FakeGguf {
+            strings: HashMap::from([("general.architecture", "qwen2")]),
+            ints: HashMap::from([
+                ("qwen2.block_count", 28),
+                ("qwen2.embedding_length", 3584),
+                ("qwen2.feed_forward_length", 18_944),
+                ("qwen2.attention.head_count", 28),
+                ("qwen2.attention.head_count_kv", 4),
+                ("qwen2.context_length", 32_768),
+                ("tokenizer.ggml.bos_token_id", 151_643),
+                ("tokenizer.ggml.eos_token_id", 151_645),
+            ]),
+            floats: HashMap::from([
+                ("qwen2.attention.layer_norm_rms_epsilon", 1e-6),
+                ("qwen2.rope.freq_base", 1_000_000.0),
+            ]),
+            arrays: HashMap::from([("tokenizer.ggml.tokens", 152_064)]),
+            tensors: HashSet::from(["output.weight", "blk.0.attn_q.bias"]),
+        }
+    }
+
+    #[test]
+    fn gguf_metadata_gives_the_same_config_as_config_json() {
+        let from_gguf = ModelConfig::from_gguf(&qwen_gguf()).unwrap();
+        let from_hf = ModelConfig::from_hf_json(QWEN25_7B).unwrap();
+        assert_eq!(from_gguf, from_hf);
+    }
+
+    #[test]
+    fn gguf_defaults_and_tensor_derived_fields() {
+        let mut g = qwen_gguf();
+        g.ints.remove("qwen2.attention.head_count_kv");
+        g.floats.remove("qwen2.rope.freq_base");
+        g.tensors.clear();
+        g.ints.insert("qwen2.vocab_size", 1000);
+        g.ints.remove("tokenizer.ggml.bos_token_id");
+        g.ints.remove("tokenizer.ggml.eos_token_id");
+        let c = ModelConfig::from_gguf(&g).unwrap();
+        assert_eq!(c.num_kv_heads, 28);
+        assert_eq!(c.rope_theta, 10_000.0);
+        assert_eq!(c.vocab_size, 1000);
+        assert!(c.tie_word_embeddings && !c.qkv_bias && !c.o_bias);
+        assert!(c.bos_token_id.is_none() && c.eos_token_ids.is_empty());
+    }
+
+    #[test]
+    fn gguf_errors() {
+        let mut g = qwen_gguf();
+        g.strings.insert("general.architecture", "gemma3");
+        assert!(matches!(
+            ModelConfig::from_gguf(&g),
+            Err(EngineError::Unsupported(_))
+        ));
+
+        for key in [
+            "qwen2.block_count",
+            "qwen2.embedding_length",
+            "qwen2.feed_forward_length",
+            "qwen2.attention.head_count",
+            "qwen2.context_length",
+        ] {
+            let mut g = qwen_gguf();
+            g.ints.remove(key);
+            match ModelConfig::from_gguf(&g) {
+                Err(EngineError::Format {
+                    format: "GGUF",
+                    reason,
+                }) => {
+                    assert!(reason.contains(key), "{reason}")
+                }
+                other => panic!("{key}: expected a format error, got {other:?}"),
+            }
+        }
+
+        let mut g = qwen_gguf();
+        g.floats.remove("qwen2.attention.layer_norm_rms_epsilon");
+        assert!(matches!(
+            ModelConfig::from_gguf(&g),
+            Err(EngineError::Format { .. })
+        ));
+
+        let mut g = qwen_gguf();
+        g.arrays.clear();
+        assert!(matches!(
+            ModelConfig::from_gguf(&g),
+            Err(EngineError::Format { .. })
+        ));
+
+        let mut g = qwen_gguf();
+        g.ints.insert("qwen2.block_count", u64::from(u32::MAX) + 1);
+        assert!(matches!(
+            ModelConfig::from_gguf(&g),
+            Err(EngineError::Format { .. })
+        ));
+
+        assert!(matches!(
+            ModelConfig::from_gguf(&FakeGguf::default()),
+            Err(EngineError::Format { .. })
+        ));
+    }
+}
