@@ -25,6 +25,9 @@ publish = false
 # Engine crates are listed here when another crate first depends on them: cargo warns about a
 # workspace dependency nothing uses.
 engine-core = { path = "crates/engine-core" }
+engine-kv = { path = "crates/engine-kv" }
+engine-proto = { path = "crates/engine-proto" }
+engine-weights = { path = "crates/engine-weights" }
 
 # Versions checked on crates.io on 2026-12-10. Every licence is MIT and/or Apache-2.0, except
 # xxhash-rust, which is BSL-1.0 (Boost; on the repository's deny.toml allow-list).

@@ -1,0 +1,237 @@
+//! Everything the backend must refuse, and how it says so (invariant 5: no silent fallbacks).
+
+mod common;
+
+use common::*;
+use engine_backend::cpu::{CpuBackend, SimdLevel};
+use engine_backend::{BackendOptions, ComputeBackend, KvDtype, ModelWeights};
+use engine_core::{EngineError, ModelArch};
+use engine_proto::{ExecutionBatch, ExecutionResult};
+use engine_weights::Dtype;
+use std::sync::Arc;
+
+fn small() -> TinySpec {
+    TinySpec::small(ModelArch::Llama3, Dtype::F32)
+}
+
+fn open_error(spec: &TinySpec, extras: GgufExtras) -> String {
+    let model = write_gguf_with(spec, &extras);
+    ModelWeights::open(&model.path).unwrap_err().to_string()
+}
+
+#[test]
+fn models_the_backends_cannot_run_are_refused_by_name() {
+    // A matrix in a format outside the supported eight.
+    let wide = TinySpec::wide(ModelArch::Llama3, Dtype::Q4_K);
+    let text = open_error(
+        &wide,
+        GgufExtras {
+            retype: vec![("blk.1.ffn_up.weight".into(), Dtype::Q5_K)],
+            ..GgufExtras::default()
+        },
+    );
+    assert!(
+        text.contains("blk.1.ffn_up.weight") && text.contains("q5_K"),
+        "{text}"
+    );
+
+    // A missing tensor.
+    let text = open_error(
+        &small(),
+        GgufExtras {
+            omit: vec!["blk.0.ffn_down.weight".into()],
+            ..GgufExtras::default()
+        },
+    );
+    assert!(
+        text.contains("`blk.0.ffn_down.weight` is missing"),
+        "{text}"
+    );
+
+    // A tensor of the wrong shape.
+    let text = open_error(
+        &small(),
+        GgufExtras {
+            omit: vec!["output_norm.weight".into()],
+            tensors: vec![("output_norm.weight".into(), vec![65])],
+            ..GgufExtras::default()
+        },
+    );
+    assert!(
+        text.contains("output_norm.weight") && text.contains("[65]") && text.contains("[64]"),
+        "{text}"
+    );
+
+    // Rotary variants that are not implemented.
+    let text = open_error(
+        &small(),
+        GgufExtras {
+            tensors: vec![("rope_freqs.weight".into(), vec![8])],
+            ..GgufExtras::default()
+        },
+    );
+    assert!(text.contains("rope_freqs.weight"), "{text}");
+    let text = open_error(
+        &small(),
+        GgufExtras {
+            string_meta: vec![("llama.rope.scaling.type".into(), "linear".into())],
+            ..GgufExtras::default()
+        },
+    );
+    assert!(
+        text.contains("llama.rope.scaling.type") && text.contains("linear"),
+        "{text}"
+    );
+    let text = open_error(
+        &small(),
+        GgufExtras {
+            u32_meta: vec![("llama.rope.dimension_count".into(), 8)],
+            ..GgufExtras::default()
+        },
+    );
+    assert!(text.contains("llama.rope.dimension_count"), "{text}");
+
+    // The same keys with the values the forward pass implements are accepted.
+    let model = write_gguf_with(
+        &small(),
+        &GgufExtras {
+            string_meta: vec![("llama.rope.scaling.type".into(), "none".into())],
+            u32_meta: vec![("llama.rope.dimension_count".into(), 16)],
+            ..GgufExtras::default()
+        },
+    );
+    assert!(ModelWeights::open(&model.path).is_ok());
+
+    // Not a model file at all.
+    let err = ModelWeights::open(std::path::Path::new("/nonexistent/model.bin")).unwrap_err();
+    assert!(matches!(err, EngineError::Unsupported(_)), "{err}");
+    // A safetensors file without its config.json.
+    let model = write_safetensors(&small());
+    std::fs::remove_file(model.path.with_file_name("config.json")).unwrap();
+    let err = ModelWeights::open(&model.path).unwrap_err();
+    assert!(err.to_string().contains("config.json"), "{err}");
+}
+
+fn options() -> BackendOptions {
+    BackendOptions {
+        block_tokens: 16,
+        kv_dtype: KvDtype::F16,
+        max_batch_tokens: 8,
+        max_batch_rows: 2,
+        max_context: 40,
+    }
+}
+
+fn batch(rows: &[(u32, &[u32], &[u32], bool)]) -> ExecutionBatch {
+    let mut batch = ExecutionBatch::with_capacity(64, 8, 64);
+    for &(first, tokens, table, decode) in rows {
+        let slots: Vec<u32> = (first..first + tokens.len() as u32)
+            .map(|p| table[(p / 16) as usize] * 16 + p % 16)
+            .collect();
+        batch
+            .push_row(first, tokens, &slots, table, decode)
+            .unwrap();
+    }
+    batch
+}
+
+#[test]
+fn backends_refuse_what_they_were_not_built_for() {
+    let model = write_gguf(&small());
+    let weights = Arc::new(model.open());
+    let new =
+        |opts: BackendOptions| CpuBackend::with_simd(weights.clone(), opts, SimdLevel::Scalar);
+
+    // Options the model cannot serve.
+    for bad in [
+        BackendOptions {
+            block_tokens: 24,
+            ..options()
+        },
+        BackendOptions {
+            max_context: 257,
+            ..options()
+        },
+        BackendOptions {
+            max_batch_tokens: 0,
+            ..options()
+        },
+    ] {
+        assert!(matches!(new(bad).err(), Some(EngineError::Config(_))));
+    }
+
+    let mut be = new(options()).unwrap();
+    let mut out = ExecutionResult::with_capacity(4);
+    let one = batch(&[(0, &[1], &[0], true)]);
+    // No pool yet.
+    let err = be.execute_batch_into(&one, &mut out).unwrap_err();
+    assert!(
+        err.to_string().contains("KV pool has not been allocated"),
+        "{err}"
+    );
+    assert!(be.kv_store().is_none());
+    assert!(be.copy_kv_slot(0, 1).is_err());
+
+    // The pool must be the model's.
+    let block_bytes = be.kv_layout().block_bytes();
+    assert!(be.alloc_kv_pool(4, block_bytes + 2).is_err());
+    assert!(be.alloc_kv_pool(4, block_bytes).is_ok());
+    assert!(
+        be.alloc_kv_pool(4, block_bytes).is_err(),
+        "one pool per backend"
+    );
+
+    let mut refused = |b: &ExecutionBatch, needle: &str| {
+        let err = be.execute_batch_into(b, &mut out).unwrap_err();
+        assert!(matches!(err, EngineError::Protocol(_)), "{err}");
+        assert!(
+            err.to_string().contains(needle),
+            "`{needle}` not in `{err}`"
+        );
+        assert!(out.sampled_tokens.is_empty());
+        assert!(be.logits(0).is_none(), "a refused batch leaves no logits");
+    };
+    refused(&batch(&[(0, &[80], &[0], true)]), "token id 80");
+    refused(&batch(&[(0, &[1], &[4], true)]), "slot 4");
+    refused(&batch(&[(0, &[1; 9], &[0], false)]), "9 tokens");
+    refused(
+        &batch(&[
+            (0, &[1], &[0], true),
+            (0, &[2], &[1], true),
+            (0, &[3], &[2], true),
+        ]),
+        "3 rows",
+    );
+    refused(
+        &batch(&[(40, &[1], &[0, 1, 2], true)]),
+        "sequence of 41 tokens",
+    );
+    // A batch that breaks the protocol itself (a slot that is not the position's).
+    let mut broken = batch(&[(0, &[1, 2], &[0], false)]);
+    broken.slot_mapping[1] = 7;
+    refused(&broken, "execution batch");
+
+    // After all that, a good batch still runs.
+    be.execute_batch_into(&one, &mut out).unwrap();
+    assert_eq!(out.sampled_tokens.len(), 1);
+    assert!(be.logits(0).is_some());
+}
+
+/// A NaN in the weights reaches the logits; the backend reports it instead of choosing a token.
+#[test]
+fn nan_logits_are_an_error() {
+    let model = write_gguf(&small());
+    let offset = model.open().output().offset;
+    let mut bytes = std::fs::read(&model.path).unwrap();
+    bytes[offset + 4 * 5..offset + 4 * 6].copy_from_slice(&f32::NAN.to_le_bytes());
+    std::fs::write(&model.path, bytes).unwrap();
+
+    let mut be =
+        CpuBackend::with_simd(Arc::new(model.open()), options(), SimdLevel::Scalar).unwrap();
+    let block_bytes = be.kv_layout().block_bytes();
+    be.alloc_kv_pool(2, block_bytes).unwrap();
+    let err = be
+        .execute_batch(&batch(&[(0, &[3], &[0], true)]))
+        .unwrap_err();
+    assert!(err.to_string().contains("logit 0 is NaN"), "{err}");
+}

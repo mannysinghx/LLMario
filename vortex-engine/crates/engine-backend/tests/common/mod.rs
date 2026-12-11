@@ -1,0 +1,1133 @@
+//! Shared test kit for the backends.
+//!
+//! - [`TinyModel`]: writes a small random model to a temporary directory, as GGUF in any weight
+//!   format or as safetensors with its `config.json`. Nothing is stored in the repository.
+//! - [`Oracle`]: a second implementation of the forward pass, in `f64`, with no KV cache and no
+//!   batching: it recomputes the whole sequence for every answer. The CPU backend is checked
+//!   against it; the two share only the weight decoders (tested on their own) and the model file.
+//! - [`Driver`]: builds `ExecutionBatch`es for sequences and hands out KV slots, standing in for
+//!   the scheduler and the cache where a test does not need the real cache.
+
+#![allow(dead_code)]
+
+use engine_backend::dequant::dequantize_row;
+use engine_backend::f16::{f16_to_f32, f32_to_f16};
+use engine_backend::{ComputeBackend, KvDtype, Matrix, ModelWeights, RopePairing};
+use engine_core::ModelArch;
+use engine_proto::{ExecutionBatch, ExecutionResult};
+use engine_weights::Dtype;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+// ---------------------------------------------------------------------------------------------
+// Random numbers
+// ---------------------------------------------------------------------------------------------
+
+pub struct Rng(u64);
+
+impl Rng {
+    pub fn new(seed: u64) -> Rng {
+        Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+
+    pub fn next(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0.wrapping_mul(0x2545_F491_4F6C_DD1D)
+    }
+
+    pub fn below(&mut self, n: u64) -> u64 {
+        (self.next() >> 11) % n
+    }
+
+    /// Uniform in `[-1, 1)`.
+    pub fn unit(&mut self) -> f32 {
+        ((self.next() >> 40) as f32 / (1u64 << 24) as f32) * 2.0 - 1.0
+    }
+
+    pub fn tokens(&mut self, n: usize, vocab: u32) -> Vec<u32> {
+        (0..n)
+            .map(|_| self.below(u64::from(vocab)) as u32)
+            .collect()
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tiny models
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+pub struct TinySpec {
+    pub arch: ModelArch,
+    pub vocab: u32,
+    pub hidden: u32,
+    pub inter: u32,
+    pub layers: u32,
+    pub heads: u32,
+    pub kv_heads: u32,
+    pub max_positions: u32,
+    pub theta: f32,
+    pub eps: f32,
+    /// The output projection is the embedding matrix.
+    pub tied: bool,
+    /// Format of every matrix.
+    pub dtype: Dtype,
+    pub seed: u64,
+}
+
+impl TinySpec {
+    /// Rows of 64 and 96 elements: fits the 32-element block formats.
+    pub fn small(arch: ModelArch, dtype: Dtype) -> TinySpec {
+        TinySpec {
+            arch,
+            vocab: 80,
+            hidden: 64,
+            inter: 96,
+            layers: 2,
+            heads: 4,
+            kv_heads: 2,
+            max_positions: 256,
+            theta: 10_000.0,
+            eps: 1e-5,
+            tied: false,
+            dtype,
+            seed: 7,
+        }
+    }
+
+    /// Rows of 256 and 512 elements, for the 256-element block formats (q4_K, q6_K).
+    pub fn wide(arch: ModelArch, dtype: Dtype) -> TinySpec {
+        TinySpec {
+            hidden: 256,
+            inter: 512,
+            heads: 8,
+            kv_heads: 2,
+            vocab: 48,
+            ..TinySpec::small(arch, dtype)
+        }
+    }
+
+    /// The smallest spec whose rows are whole blocks of `dtype`.
+    pub fn for_dtype(arch: ModelArch, dtype: Dtype) -> TinySpec {
+        if dtype.layout().block_elems == 256 {
+            TinySpec::wide(arch, dtype)
+        } else {
+            TinySpec::small(arch, dtype)
+        }
+    }
+
+    fn qkv_bias(&self) -> bool {
+        self.arch == ModelArch::Qwen25
+    }
+
+    fn head_dim(&self) -> u32 {
+        self.hidden / self.heads
+    }
+}
+
+/// A model file in a temporary directory, deleted with this value.
+pub struct TinyModel {
+    pub spec: TinySpec,
+    pub path: PathBuf,
+    _dir: TempDir,
+}
+
+impl TinyModel {
+    pub fn open(&self) -> ModelWeights {
+        ModelWeights::open(&self.path).expect("open the generated model")
+    }
+}
+
+fn half_bytes(x: f32) -> [u8; 2] {
+    f32_to_f16(x).to_le_bytes()
+}
+
+/// Random bytes of a `rows x cols` matrix in `dtype` whose decoded values are spread over
+/// roughly `[-a, a]`. Quantised blocks get random codes and scales that keep them in that range.
+pub fn matrix_bytes(dtype: Dtype, rows: usize, cols: usize, a: f32, rng: &mut Rng) -> Vec<u8> {
+    let n = rows * cols;
+    let mut out = Vec::new();
+    // Scales vary from block to block, between half and all of the nominal one.
+    let scale = |rng: &mut Rng, nominal: f32| nominal * (0.75 + 0.25 * rng.unit());
+    match dtype {
+        Dtype::F32 => (0..n).for_each(|_| out.extend_from_slice(&(a * rng.unit()).to_le_bytes())),
+        Dtype::F16 => (0..n).for_each(|_| out.extend_from_slice(&half_bytes(a * rng.unit()))),
+        Dtype::BF16 => (0..n).for_each(|_| {
+            let top = ((a * rng.unit()).to_bits() >> 16) as u16;
+            out.extend_from_slice(&top.to_le_bytes());
+        }),
+        Dtype::Q4_0 => {
+            for _ in 0..n / 32 {
+                out.extend_from_slice(&half_bytes(scale(rng, a / 8.0)));
+                (0..16).for_each(|_| out.push(rng.next() as u8));
+            }
+        }
+        Dtype::Q5_0 => {
+            for _ in 0..n / 32 {
+                out.extend_from_slice(&half_bytes(scale(rng, a / 16.0)));
+                (0..20).for_each(|_| out.push(rng.next() as u8));
+            }
+        }
+        Dtype::Q8_0 => {
+            for _ in 0..n / 32 {
+                out.extend_from_slice(&half_bytes(scale(rng, a / 128.0)));
+                (0..32).for_each(|_| out.push(rng.next() as u8));
+            }
+        }
+        Dtype::Q4_K => {
+            // value = d * scale6 * q4 - dmin * min6: with these, roughly within [-a, a].
+            for _ in 0..n / 256 {
+                out.extend_from_slice(&half_bytes(scale(rng, a / 480.0)));
+                out.extend_from_slice(&half_bytes(scale(rng, a / 64.0)));
+                (0..12 + 128).for_each(|_| out.push(rng.next() as u8));
+            }
+        }
+        Dtype::Q6_K => {
+            // value = d * scale8 * (q6 - 32).
+            for _ in 0..n / 256 {
+                (0..128 + 64 + 16).for_each(|_| out.push(rng.next() as u8));
+                out.extend_from_slice(&half_bytes(scale(rng, a / 4096.0)));
+            }
+        }
+        // Deliberately writable, so tests can build files the backends must refuse.
+        other => {
+            let layout = other.layout();
+            let bytes = n / layout.block_elems as usize * layout.block_bytes as usize;
+            // Zeros decode to finite values in every block format.
+            out.resize(bytes, 0);
+        }
+    }
+    out
+}
+
+struct TensorData {
+    /// The name in GGUF and in safetensors.
+    names: (String, String),
+    shape: Vec<u64>,
+    dtype: Dtype,
+    bytes: Vec<u8>,
+}
+
+fn f32_bytes(values: impl Iterator<Item = f32>) -> Vec<u8> {
+    values.flat_map(f32::to_le_bytes).collect()
+}
+
+/// Every tensor of the model, in a fixed order, with both naming schemes.
+fn tensors(spec: &TinySpec, vector_dtype: Dtype) -> Vec<TensorData> {
+    let mut rng = Rng::new(spec.seed);
+    let (hidden, inter, vocab) = (
+        spec.hidden as usize,
+        spec.inter as usize,
+        spec.vocab as usize,
+    );
+    let kv_dim = (spec.kv_heads * spec.head_dim()) as usize;
+    let mut out = Vec::new();
+    let mut mat = |g: &str, h: &str, rows: usize, cols: usize, rng: &mut Rng| {
+        // Spread chosen so a projection of a normalised vector has entries of order 1.
+        let a = 1.7 / (cols as f32).sqrt();
+        out.push(TensorData {
+            names: (g.to_owned(), h.to_owned()),
+            shape: vec![rows as u64, cols as u64],
+            dtype: spec.dtype,
+            bytes: matrix_bytes(spec.dtype, rows, cols, a, rng),
+        });
+    };
+    mat(
+        "token_embd.weight",
+        "model.embed_tokens.weight",
+        vocab,
+        hidden,
+        &mut rng,
+    );
+    let mut vectors = Vec::new();
+    let mut vec1 = |g: String, h: String, len: usize, centre: f32, spread: f32, rng: &mut Rng| {
+        let values: Vec<f32> = (0..len).map(|_| centre + spread * rng.unit()).collect();
+        let bytes = match vector_dtype {
+            Dtype::F32 => f32_bytes(values.into_iter()),
+            Dtype::F16 => values.into_iter().flat_map(half_bytes).collect(),
+            Dtype::BF16 => values
+                .into_iter()
+                .flat_map(|x| ((x.to_bits() >> 16) as u16).to_le_bytes())
+                .collect(),
+            other => panic!("vectors cannot be {other}"),
+        };
+        vectors.push(TensorData {
+            names: (g, h),
+            shape: vec![len as u64],
+            dtype: vector_dtype,
+            bytes,
+        });
+    };
+    for i in 0..spec.layers {
+        let g = |s: &str| format!("blk.{i}.{s}");
+        let h = |s: &str| format!("model.layers.{i}.{s}");
+        for (gn, hn, rows, cols) in [
+            ("attn_q", "self_attn.q_proj", hidden, hidden),
+            ("attn_k", "self_attn.k_proj", kv_dim, hidden),
+            ("attn_v", "self_attn.v_proj", kv_dim, hidden),
+            ("attn_output", "self_attn.o_proj", hidden, hidden),
+            ("ffn_gate", "mlp.gate_proj", inter, hidden),
+            ("ffn_up", "mlp.up_proj", inter, hidden),
+            ("ffn_down", "mlp.down_proj", hidden, inter),
+        ] {
+            mat(
+                &g(&format!("{gn}.weight")),
+                &h(&format!("{hn}.weight")),
+                rows,
+                cols,
+                &mut rng,
+            );
+        }
+        vec1(
+            g("attn_norm.weight"),
+            h("input_layernorm.weight"),
+            hidden,
+            1.0,
+            0.2,
+            &mut rng,
+        );
+        vec1(
+            g("ffn_norm.weight"),
+            h("post_attention_layernorm.weight"),
+            hidden,
+            1.0,
+            0.2,
+            &mut rng,
+        );
+        if spec.qkv_bias() {
+            vec1(
+                g("attn_q.bias"),
+                h("self_attn.q_proj.bias"),
+                hidden,
+                0.0,
+                0.3,
+                &mut rng,
+            );
+            vec1(
+                g("attn_k.bias"),
+                h("self_attn.k_proj.bias"),
+                kv_dim,
+                0.0,
+                0.3,
+                &mut rng,
+            );
+            vec1(
+                g("attn_v.bias"),
+                h("self_attn.v_proj.bias"),
+                kv_dim,
+                0.0,
+                0.3,
+                &mut rng,
+            );
+        }
+    }
+    vec1(
+        "output_norm.weight".into(),
+        "model.norm.weight".into(),
+        hidden,
+        1.0,
+        0.2,
+        &mut rng,
+    );
+    if !spec.tied {
+        mat("output.weight", "lm_head.weight", vocab, hidden, &mut rng);
+    }
+    out.extend(vectors);
+    out
+}
+
+fn put_str(out: &mut Vec<u8>, s: &str) {
+    out.extend_from_slice(&(s.len() as u64).to_le_bytes());
+    out.extend_from_slice(s.as_bytes());
+}
+
+/// A GGUF metadata pair. Value types: 4 = u32, 6 = f32, 8 = string.
+fn kv_u32(out: &mut Vec<u8>, key: &str, v: u32) {
+    put_str(out, key);
+    out.extend_from_slice(&4u32.to_le_bytes());
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn kv_f32(out: &mut Vec<u8>, key: &str, v: f32) {
+    put_str(out, key);
+    out.extend_from_slice(&6u32.to_le_bytes());
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn kv_str(out: &mut Vec<u8>, key: &str, v: &str) {
+    put_str(out, key);
+    out.extend_from_slice(&8u32.to_le_bytes());
+    put_str(out, v);
+}
+
+/// Extra things a test can put into a GGUF to make it unusual or wrong.
+#[derive(Default)]
+pub struct GgufExtras {
+    pub string_meta: Vec<(String, String)>,
+    pub u32_meta: Vec<(String, u32)>,
+    /// Extra f32 tensors: name and shape.
+    pub tensors: Vec<(String, Vec<u64>)>,
+    /// Tensors to leave out.
+    pub omit: Vec<String>,
+    /// Tensors to write with a different format: name and format.
+    pub retype: Vec<(String, Dtype)>,
+}
+
+fn gguf_bytes(spec: &TinySpec, extras: &GgufExtras) -> Vec<u8> {
+    let arch = spec.arch.id();
+    let mut list = tensors(spec, Dtype::F32);
+    list.retain(|t| !extras.omit.contains(&t.names.0));
+    for (name, dtype) in &extras.retype {
+        let t = list
+            .iter_mut()
+            .find(|t| &t.names.0 == name)
+            .expect("tensor to retype");
+        let (rows, cols) = (t.shape[0] as usize, t.shape[1] as usize);
+        t.dtype = *dtype;
+        t.bytes = matrix_bytes(*dtype, rows, cols, 0.1, &mut Rng::new(99));
+    }
+    for (name, shape) in &extras.tensors {
+        let n: u64 = shape.iter().product();
+        list.push(TensorData {
+            names: (name.clone(), name.clone()),
+            shape: shape.clone(),
+            dtype: Dtype::F32,
+            bytes: f32_bytes((0..n).map(|_| 1.0)),
+        });
+    }
+
+    let mut meta = Vec::new();
+    let mut count = 0u64;
+    let mut u = |meta: &mut Vec<u8>, key: &str, v: u32| {
+        kv_u32(meta, key, v);
+        count += 1;
+    };
+    u(&mut meta, &format!("{arch}.vocab_size"), spec.vocab);
+    u(&mut meta, &format!("{arch}.embedding_length"), spec.hidden);
+    u(
+        &mut meta,
+        &format!("{arch}.feed_forward_length"),
+        spec.inter,
+    );
+    u(&mut meta, &format!("{arch}.block_count"), spec.layers);
+    u(
+        &mut meta,
+        &format!("{arch}.attention.head_count"),
+        spec.heads,
+    );
+    u(
+        &mut meta,
+        &format!("{arch}.attention.head_count_kv"),
+        spec.kv_heads,
+    );
+    u(
+        &mut meta,
+        &format!("{arch}.context_length"),
+        spec.max_positions,
+    );
+    for (key, v) in &extras.u32_meta {
+        u(&mut meta, key, *v);
+    }
+    kv_str(&mut meta, "general.architecture", arch);
+    kv_f32(
+        &mut meta,
+        &format!("{arch}.attention.layer_norm_rms_epsilon"),
+        spec.eps,
+    );
+    kv_f32(&mut meta, &format!("{arch}.rope.freq_base"), spec.theta);
+    count += 3;
+    for (key, v) in &extras.string_meta {
+        kv_str(&mut meta, key, v);
+        count += 1;
+    }
+
+    const ALIGN: usize = 32;
+    let mut out = Vec::new();
+    out.extend_from_slice(b"GGUF");
+    out.extend_from_slice(&3u32.to_le_bytes());
+    out.extend_from_slice(&(list.len() as u64).to_le_bytes());
+    out.extend_from_slice(&count.to_le_bytes());
+    out.extend_from_slice(&meta);
+    let mut offsets = Vec::new();
+    let mut next = 0usize;
+    for t in &list {
+        let offset = next.next_multiple_of(ALIGN);
+        offsets.push(offset);
+        next = offset + t.bytes.len();
+        put_str(&mut out, &t.names.0);
+        out.extend_from_slice(&(t.shape.len() as u32).to_le_bytes());
+        // GGUF lists dimensions innermost first.
+        for d in t.shape.iter().rev() {
+            out.extend_from_slice(&d.to_le_bytes());
+        }
+        out.extend_from_slice(&t.dtype.ggml_id().expect("a GGUF type").to_le_bytes());
+        out.extend_from_slice(&(offset as u64).to_le_bytes());
+    }
+    let data_start = out.len().next_multiple_of(ALIGN);
+    out.resize(data_start, 0);
+    for (t, offset) in list.iter().zip(offsets) {
+        out.resize(data_start + offset, 0);
+        out.extend_from_slice(&t.bytes);
+    }
+    out
+}
+
+/// Writes `spec` as a GGUF file.
+pub fn write_gguf(spec: &TinySpec) -> TinyModel {
+    write_gguf_with(spec, &GgufExtras::default())
+}
+
+pub fn write_gguf_with(spec: &TinySpec, extras: &GgufExtras) -> TinyModel {
+    let dir = tempfile::tempdir().expect("create a temporary directory");
+    let path = dir.path().join("model.gguf");
+    std::fs::write(&path, gguf_bytes(spec, extras)).expect("write the model");
+    TinyModel {
+        spec: spec.clone(),
+        path,
+        _dir: dir,
+    }
+}
+
+/// Writes `spec` as `model.safetensors` plus `config.json`. Matrices are `spec.dtype` (f32, f16
+/// or bf16) and so are the vectors, as in a model exported by `transformers`.
+pub fn write_safetensors(spec: &TinySpec) -> TinyModel {
+    use safetensors::tensor::{Dtype as St, TensorView};
+    let st = match spec.dtype {
+        Dtype::F32 => St::F32,
+        Dtype::F16 => St::F16,
+        Dtype::BF16 => St::BF16,
+        other => panic!("safetensors models are not written as {other}"),
+    };
+    let list = tensors(spec, spec.dtype);
+    let views: Vec<(String, TensorView<'_>)> = list
+        .iter()
+        .map(|t| {
+            let shape = t.shape.iter().map(|&d| d as usize).collect();
+            (
+                t.names.1.clone(),
+                TensorView::new(st, shape, &t.bytes).expect("a consistent tensor"),
+            )
+        })
+        .collect();
+    let dir = tempfile::tempdir().expect("create a temporary directory");
+    let path = dir.path().join("model.safetensors");
+    safetensors::serialize_to_file(views, None, &path).expect("write the model");
+    let config = format!(
+        r#"{{"model_type":"{}","vocab_size":{},"hidden_size":{},"intermediate_size":{},
+            "num_hidden_layers":{},"num_attention_heads":{},"num_key_value_heads":{},
+            "max_position_embeddings":{},"rms_norm_eps":{:e},"rope_theta":{:.1},
+            "tie_word_embeddings":{},"attention_bias":{}}}"#,
+        spec.arch.id(),
+        spec.vocab,
+        spec.hidden,
+        spec.inter,
+        spec.layers,
+        spec.heads,
+        spec.kv_heads,
+        spec.max_positions,
+        spec.eps,
+        spec.theta,
+        spec.tied,
+        spec.qkv_bias(),
+    );
+    std::fs::write(dir.path().join("config.json"), config).expect("write config.json");
+    TinyModel {
+        spec: spec.clone(),
+        path,
+        _dir: dir,
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The oracle
+// ---------------------------------------------------------------------------------------------
+
+struct OracleLayer {
+    attn_norm: Vec<f64>,
+    q: Vec<Vec<f64>>,
+    k: Vec<Vec<f64>>,
+    v: Vec<Vec<f64>>,
+    o: Vec<Vec<f64>>,
+    q_bias: Option<Vec<f64>>,
+    k_bias: Option<Vec<f64>>,
+    v_bias: Option<Vec<f64>>,
+    o_bias: Option<Vec<f64>>,
+    ffn_norm: Vec<f64>,
+    gate: Vec<Vec<f64>>,
+    up: Vec<Vec<f64>>,
+    down: Vec<Vec<f64>>,
+}
+
+/// The forward pass again, as plainly as it can be written: `f64` everywhere, the whole
+/// sequence recomputed on every call, no cache, no batch, no table of rotations.
+pub struct Oracle {
+    hidden: usize,
+    heads: usize,
+    kv_heads: usize,
+    head_dim: usize,
+    eps: f64,
+    theta: f64,
+    half_split: bool,
+    embed: Vec<Vec<f64>>,
+    layers: Vec<OracleLayer>,
+    final_norm: Vec<f64>,
+    output: Vec<Vec<f64>>,
+    /// Round keys and values through half floats, as a pool of `KvDtype::F16` does.
+    pub kv_dtype: KvDtype,
+}
+
+fn rows_of(w: &ModelWeights, m: &Matrix) -> Vec<Vec<f64>> {
+    let mut row = vec![0.0f32; m.cols];
+    (0..m.rows)
+        .map(|r| {
+            dequantize_row(m.dtype, w.row_bytes(m, r), &mut row).expect("a supported format");
+            row.iter().map(|&x| f64::from(x)).collect()
+        })
+        .collect()
+}
+
+fn wide(v: &[f32]) -> Vec<f64> {
+    v.iter().map(|&x| f64::from(x)).collect()
+}
+
+fn matvec(m: &[Vec<f64>], x: &[f64], bias: Option<&Vec<f64>>) -> Vec<f64> {
+    m.iter()
+        .enumerate()
+        .map(|(r, row)| {
+            let dot: f64 = row.iter().zip(x).map(|(a, b)| a * b).sum();
+            dot + bias.map_or(0.0, |b| b[r])
+        })
+        .collect()
+}
+
+fn rms_norm(x: &[f64], w: &[f64], eps: f64) -> Vec<f64> {
+    let mean = x.iter().map(|v| v * v).sum::<f64>() / x.len() as f64;
+    let scale = 1.0 / (mean + eps).sqrt();
+    x.iter().zip(w).map(|(v, w)| v * scale * w).collect()
+}
+
+impl Oracle {
+    pub fn new(w: &ModelWeights, kv_dtype: KvDtype) -> Oracle {
+        let cfg = w.config();
+        let bias = |b: &Option<Vec<f32>>| b.as_ref().map(|b| wide(b));
+        Oracle {
+            hidden: cfg.hidden_size as usize,
+            heads: cfg.num_attention_heads as usize,
+            kv_heads: cfg.num_kv_heads as usize,
+            head_dim: cfg.head_dim() as usize,
+            eps: f64::from(cfg.rms_norm_eps),
+            theta: f64::from(cfg.rope_theta),
+            half_split: w.rope_pairing() == RopePairing::HalfSplit,
+            embed: rows_of(w, w.embed()),
+            layers: w
+                .layers()
+                .iter()
+                .map(|l| OracleLayer {
+                    attn_norm: wide(&l.attn_norm),
+                    q: rows_of(w, &l.q),
+                    k: rows_of(w, &l.k),
+                    v: rows_of(w, &l.v),
+                    o: rows_of(w, &l.o),
+                    q_bias: bias(&l.q_bias),
+                    k_bias: bias(&l.k_bias),
+                    v_bias: bias(&l.v_bias),
+                    o_bias: bias(&l.o_bias),
+                    ffn_norm: wide(&l.ffn_norm),
+                    gate: rows_of(w, &l.gate),
+                    up: rows_of(w, &l.up),
+                    down: rows_of(w, &l.down),
+                })
+                .collect(),
+            final_norm: wide(w.final_norm()),
+            output: rows_of(w, w.output()),
+            kv_dtype,
+        }
+    }
+
+    /// Rotates every head of `x` (a concatenation of heads) for position `pos`.
+    fn rope(&self, x: &mut [f64], pos: usize) {
+        let d = self.head_dim;
+        for head in x.chunks_exact_mut(d) {
+            for i in 0..d / 2 {
+                let angle = pos as f64 * self.theta.powf(-2.0 * i as f64 / d as f64);
+                let (ia, ib) = if self.half_split {
+                    (i, i + d / 2)
+                } else {
+                    (2 * i, 2 * i + 1)
+                };
+                let (a, b) = (head[ia], head[ib]);
+                head[ia] = a * angle.cos() - b * angle.sin();
+                head[ib] = a * angle.sin() + b * angle.cos();
+            }
+        }
+    }
+
+    fn stored(&self, x: &mut [f64]) {
+        for v in x {
+            *v = match self.kv_dtype {
+                KvDtype::F16 => f64::from(f16_to_f32(f32_to_f16(*v as f32))),
+                KvDtype::F32 => f64::from(*v as f32),
+            };
+        }
+    }
+
+    /// The logits after the last of `tokens`.
+    pub fn logits(&self, tokens: &[u32]) -> Vec<f64> {
+        let n = tokens.len();
+        let d = self.head_dim;
+        let group = self.heads / self.kv_heads;
+        let mut xs: Vec<Vec<f64>> = tokens
+            .iter()
+            .map(|&t| self.embed[t as usize].clone())
+            .collect();
+        for layer in &self.layers {
+            let normed: Vec<Vec<f64>> = xs
+                .iter()
+                .map(|x| rms_norm(x, &layer.attn_norm, self.eps))
+                .collect();
+            let mut qs = Vec::new();
+            let mut ks = Vec::new();
+            let mut vs = Vec::new();
+            for (pos, x) in normed.iter().enumerate() {
+                let mut q = matvec(&layer.q, x, layer.q_bias.as_ref());
+                let mut k = matvec(&layer.k, x, layer.k_bias.as_ref());
+                let mut v = matvec(&layer.v, x, layer.v_bias.as_ref());
+                self.rope(&mut q, pos);
+                self.rope(&mut k, pos);
+                self.stored(&mut k);
+                self.stored(&mut v);
+                qs.push(q);
+                ks.push(k);
+                vs.push(v);
+            }
+            for i in 0..n {
+                let mut attn = vec![0.0f64; self.hidden];
+                for h in 0..self.heads {
+                    let g = h / group;
+                    let q = &qs[i][h * d..(h + 1) * d];
+                    let scores: Vec<f64> = (0..=i)
+                        .map(|j| {
+                            let k = &ks[j][g * d..(g + 1) * d];
+                            q.iter().zip(k).map(|(a, b)| a * b).sum::<f64>() / (d as f64).sqrt()
+                        })
+                        .collect();
+                    let max = scores.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                    let total: f64 = scores.iter().map(|s| (s - max).exp()).sum();
+                    for (j, s) in scores.iter().enumerate() {
+                        let w = (s - max).exp() / total;
+                        for e in 0..d {
+                            attn[h * d + e] += w * vs[j][g * d + e];
+                        }
+                    }
+                }
+                let o = matvec(&layer.o, &attn, layer.o_bias.as_ref());
+                for (x, o) in xs[i].iter_mut().zip(o) {
+                    *x += o;
+                }
+                let n2 = rms_norm(&xs[i], &layer.ffn_norm, self.eps);
+                let gate = matvec(&layer.gate, &n2, None);
+                let up = matvec(&layer.up, &n2, None);
+                let act: Vec<f64> = gate
+                    .iter()
+                    .zip(&up)
+                    .map(|(g, u)| g / (1.0 + (-g).exp()) * u)
+                    .collect();
+                let down = matvec(&layer.down, &act, None);
+                for (x, dn) in xs[i].iter_mut().zip(down) {
+                    *x += dn;
+                }
+            }
+        }
+        let last = rms_norm(&xs[n - 1], &self.final_norm, self.eps);
+        matvec(&self.output, &last, None)
+    }
+}
+
+/// Largest absolute difference between `f32` logits and `f64` reference logits.
+pub fn max_abs_diff64(got: &[f32], want: &[f64]) -> f64 {
+    assert_eq!(got.len(), want.len());
+    got.iter()
+        .zip(want)
+        .map(|(g, w)| (f64::from(*g) - w).abs())
+        .fold(0.0, f64::max)
+}
+
+pub fn max_abs_diff(a: &[f32], b: &[f32]) -> f32 {
+    assert_eq!(a.len(), b.len());
+    a.iter()
+        .zip(b)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0, f32::max)
+}
+
+pub fn argmax64(logits: &[f64]) -> u32 {
+    let mut best = 0;
+    for (i, v) in logits.iter().enumerate() {
+        if *v > logits[best] {
+            best = i;
+        }
+    }
+    best as u32
+}
+
+// ---------------------------------------------------------------------------------------------
+// Driving a backend without the real cache
+// ---------------------------------------------------------------------------------------------
+
+/// A sequence the driver feeds to a backend.
+#[derive(Debug, Clone, Default)]
+pub struct Seq {
+    /// Every token computed so far.
+    pub tokens: Vec<u32>,
+    /// The pool slot of each block.
+    pub table: Vec<u32>,
+}
+
+/// Hands out pool slots in order and builds batches.
+pub struct Driver {
+    pub block_tokens: u32,
+    next_slot: u32,
+    pool_slots: u32,
+    next_batch: u64,
+    pub batch: ExecutionBatch,
+    pub result: ExecutionResult,
+}
+
+/// What one row of a step is to do.
+pub struct Work<'a> {
+    pub seq: &'a mut Seq,
+    /// New tokens. For a decode row, exactly one.
+    pub tokens: &'a [u32],
+    pub decode: bool,
+}
+
+impl Driver {
+    pub fn new(block_tokens: u32, pool_slots: u32) -> Driver {
+        Driver {
+            block_tokens,
+            next_slot: 0,
+            pool_slots,
+            next_batch: 1,
+            batch: ExecutionBatch::with_capacity(4096, 64, 4096),
+            result: ExecutionResult::with_capacity(64),
+        }
+    }
+
+    /// Slots handed out so far.
+    pub fn slots_used(&self) -> u32 {
+        self.next_slot
+    }
+
+    fn slot(&mut self) -> u32 {
+        assert!(
+            self.next_slot < self.pool_slots,
+            "the test's pool is too small"
+        );
+        self.next_slot += 1;
+        self.next_slot - 1
+    }
+
+    /// Gives `seq` a private copy of its last, partly filled block (what the cache does when a
+    /// sequence that shares a tail block appends to it). Returns `(old slot, new slot)`.
+    pub fn fork(&mut self, seq: &Seq) -> (Seq, Option<(u32, u32)>) {
+        let mut fork = seq.clone();
+        let b = self.block_tokens as usize;
+        let copied = if seq.tokens.len() % b != 0 {
+            let new = self.slot();
+            let old = std::mem::replace(fork.table.last_mut().expect("a tail block"), new);
+            Some((old, new))
+        } else {
+            None
+        };
+        (fork, copied)
+    }
+
+    /// Fills the batch with `work` (prefill rows must come first) and appends the tokens to
+    /// their sequences. The batch is in `self.batch`.
+    pub fn build(&mut self, work: &mut [Work<'_>]) {
+        let b = self.block_tokens;
+        self.batch.clear();
+        self.batch.batch_id = self.next_batch;
+        self.next_batch += 1;
+        for w in work.iter_mut() {
+            let first = w.seq.tokens.len() as u32;
+            let mut slots = Vec::with_capacity(w.tokens.len());
+            for (i, &token) in w.tokens.iter().enumerate() {
+                let pos = first + i as u32;
+                if pos % b == 0 {
+                    let slot = self.slot();
+                    w.seq.table.push(slot);
+                }
+                slots.push(w.seq.table[(pos / b) as usize] * b + pos % b);
+                w.seq.tokens.push(token);
+            }
+            self.batch
+                .push_row(first, w.tokens, &slots, &w.seq.table, w.decode)
+                .expect("a valid row");
+        }
+        self.batch.validate(b).expect("a valid batch");
+    }
+
+    /// Builds the batch for `work` and runs it. The result is in `self.result`.
+    pub fn run(&mut self, backend: &mut dyn ComputeBackend, work: &mut [Work<'_>]) {
+        self.build(work);
+        backend
+            .execute_batch_into(&self.batch, &mut self.result)
+            .expect("execute the batch");
+        self.result
+            .validate_for(&self.batch)
+            .expect("a result for this batch");
+    }
+
+    /// Feeds `prompt` to a new sequence in one batch, the last token as a decode row. Returns
+    /// the sequence; the backend holds the logits of row 1 (row 0 if the prompt is one token).
+    pub fn prompt(&mut self, backend: &mut dyn ComputeBackend, prompt: &[u32]) -> Seq {
+        let mut seq = Seq::default();
+        self.prompt_into(backend, &mut seq, prompt);
+        seq
+    }
+
+    /// As [`prompt`](Self::prompt), continuing `seq`.
+    pub fn prompt_into(&mut self, backend: &mut dyn ComputeBackend, seq: &mut Seq, more: &[u32]) {
+        let (body, last) = more.split_at(more.len() - 1);
+        if body.is_empty() {
+            self.run(
+                backend,
+                &mut [Work {
+                    seq,
+                    tokens: last,
+                    decode: true,
+                }],
+            );
+        } else {
+            // Two rows of one sequence cannot share a batch, so the body goes first.
+            self.run(
+                backend,
+                &mut [Work {
+                    seq,
+                    tokens: body,
+                    decode: false,
+                }],
+            );
+            self.run(
+                backend,
+                &mut [Work {
+                    seq,
+                    tokens: last,
+                    decode: true,
+                }],
+            );
+        }
+    }
+
+    /// One decode step of one sequence. Returns the chosen token.
+    pub fn decode(&mut self, backend: &mut dyn ComputeBackend, seq: &mut Seq, token: u32) -> u32 {
+        self.run(
+            backend,
+            &mut [Work {
+                seq,
+                tokens: &[token],
+                decode: true,
+            }],
+        );
+        self.result.sampled_tokens[0].1
+    }
+}
+
+pub fn file_name(path: &Path) -> String {
+    path.file_name().unwrap().to_string_lossy().into_owned()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Driving a backend through the real cache
+// ---------------------------------------------------------------------------------------------
+
+use engine_core::{EngineError, Watermarks};
+use engine_kv::io::IoEngineKind;
+use engine_kv::{HashDomain, KvCache, KvConfig, NvmeConfig, SeqId, SeqStatus, Tier0Store};
+
+#[derive(Debug, Clone)]
+pub struct RigOpts {
+    pub block_tokens: u32,
+    pub tier1_slots: u32,
+    /// 0 = no NVMe tier.
+    pub nvme_slots: u32,
+    pub watermarks: Watermarks,
+    pub max_sequences: u32,
+}
+
+impl Default for RigOpts {
+    fn default() -> Self {
+        RigOpts {
+            block_tokens: 16,
+            tier1_slots: 0,
+            nvme_slots: 64,
+            watermarks: Watermarks::default(),
+            max_sequences: 8,
+        }
+    }
+}
+
+/// One row of a [`CacheRig::step`].
+#[derive(Clone, Copy)]
+pub struct RigRow<'a> {
+    pub seq: SeqId,
+    pub tokens: &'a [u32],
+    pub decode: bool,
+}
+
+/// The cache, a batch and a result: the smallest thing that plays the scheduler's part. Its
+/// `step` allocates nothing, so the zero-allocation test can run it under a counting allocator.
+pub struct CacheRig<S: Tier0Store> {
+    pub cache: KvCache<S>,
+    pub batch: ExecutionBatch,
+    pub result: ExecutionResult,
+    slots: Vec<u32>,
+    next_batch: u64,
+    _dir: TempDir,
+}
+
+impl<S: Tier0Store> CacheRig<S> {
+    /// A cache over `store` for blocks of `block_bytes` bytes of `kv_dtype` elements.
+    pub fn new(store: S, block_bytes: usize, kv_dtype: KvDtype, opts: &RigOpts) -> CacheRig<S> {
+        let dir = tempfile::tempdir().expect("create a temporary directory");
+        let nvme = (opts.nvme_slots > 0).then(|| NvmeConfig {
+            path: dir.path().join("kv_cache.bin"),
+            slots: opts.nvme_slots,
+            direct_io: true,
+            engine: IoEngineKind::ThreadPool,
+            io_depth: 4,
+            io_threads: 2,
+        });
+        let cfg = KvConfig {
+            block_tokens: opts.block_tokens,
+            block_bytes,
+            tier1_slots: opts.tier1_slots,
+            pin_tier1: false,
+            nvme,
+            max_sequences: opts.max_sequences,
+            max_blocks_per_seq: 64,
+            max_unsealed_tokens: 512,
+            watermarks: opts.watermarks,
+        };
+        let domain = HashDomain::new(1, kv_dtype.hash_tag(), 0, HashDomain::SINGLE_USER_SALT);
+        CacheRig {
+            cache: KvCache::new(cfg, domain, store).expect("build the cache"),
+            batch: ExecutionBatch::with_capacity(1024, 16, 1024),
+            result: ExecutionResult::with_capacity(16),
+            slots: vec![0; 1024],
+            next_batch: 1,
+            _dir: dir,
+        }
+    }
+
+    /// Begins a sequence for `prompt` and waits until every cached block it reuses is back in
+    /// tier 0. Returns the handle and how many prompt tokens the cache already had.
+    pub fn begin(&mut self, prompt: &[u32]) -> (SeqId, usize) {
+        let (seq, matched) = self.cache.begin_sequence(prompt).expect("begin a sequence");
+        self.cache.wait_io().expect("restore the reused blocks");
+        assert_eq!(self.cache.status(seq).unwrap(), SeqStatus::Ready);
+        (seq, matched)
+    }
+
+    /// Reserves slots for every row, runs the batch, commits, and lets the cache do its
+    /// housekeeping. Prefill rows must come first. Returns an error only for `KvExhausted`
+    /// that persists after housekeeping; everything else panics.
+    pub fn step(
+        &mut self,
+        backend: &mut dyn ComputeBackend,
+        rows: &[RigRow<'_>],
+    ) -> Result<(), EngineError> {
+        self.batch.clear();
+        self.batch.batch_id = self.next_batch;
+        self.next_batch += 1;
+        for row in rows {
+            let n = row.tokens.len();
+            let first = self.cache.len(row.seq).expect("a live sequence") as u32;
+            let mut attempts = 0;
+            loop {
+                match self.cache.append(row.seq, row.tokens, &mut self.slots[..n]) {
+                    Ok(()) => break,
+                    Err(EngineError::KvExhausted { .. }) if attempts < 8 => {
+                        attempts += 1;
+                        self.cache.maintain().expect("maintain");
+                        self.cache.wait_io().expect("finish the transfers");
+                    }
+                    Err(e @ EngineError::KvExhausted { .. }) => return Err(e),
+                    Err(e) => panic!("append: {e}"),
+                }
+            }
+            self.batch
+                .push_row(
+                    first,
+                    row.tokens,
+                    &self.slots[..n],
+                    self.cache.block_table(row.seq).expect("a live sequence"),
+                    row.decode,
+                )
+                .expect("a valid row");
+        }
+        backend
+            .execute_batch_into(&self.batch, &mut self.result)
+            .expect("execute the batch");
+        for row in rows {
+            self.cache
+                .commit(row.seq, row.tokens.len())
+                .expect("commit");
+        }
+        self.cache.advance_tick();
+        self.cache.maintain().expect("maintain");
+        Ok(())
+    }
+
+    /// Feeds what is left of `prompt` after `matched` tokens: the body as a prefill row in
+    /// chunks of `chunk`, the last token as a decode row. The backend then holds the logits of
+    /// row 0.
+    pub fn feed_prompt(
+        &mut self,
+        backend: &mut dyn ComputeBackend,
+        seq: SeqId,
+        prompt: &[u32],
+        matched: usize,
+        chunk: usize,
+    ) {
+        let (body, last) = prompt[matched..].split_at(prompt.len() - matched - 1);
+        for part in body.chunks(chunk) {
+            self.step(
+                backend,
+                &[RigRow {
+                    seq,
+                    tokens: part,
+                    decode: false,
+                }],
+            )
+            .unwrap();
+        }
+        self.step(
+            backend,
+            &[RigRow {
+                seq,
+                tokens: last,
+                decode: true,
+            }],
+        )
+        .unwrap();
+    }
+}
+
+/// The logits a fresh backend gives for `tokens`, with no cache involved: the plain driver, a
+/// prefill of everything but the last token, then the last token.
+pub fn fresh_logits(
+    backend: &mut dyn ComputeBackend,
+    block_tokens: u32,
+    pool_slots: u32,
+    tokens: &[u32],
+) -> Vec<f32> {
+    let mut driver = Driver::new(block_tokens, pool_slots);
+    driver.prompt(backend, tokens);
+    backend
+        .logits(driver.batch.num_rows() - 1)
+        .expect("logits")
+        .to_vec()
+}
