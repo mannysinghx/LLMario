@@ -244,6 +244,19 @@ M = [
   "    context * (3 * (head_dim + 1) + 2) + 2 * (head_dim + 1) + 2", "    context * (3 * head_dim + 2) + 2 * (head_dim + 1) + 2"),
  ("vulkan: a batch beyond the loop limit is computed", "engine-backend", BK+"vulkan/mod.rs",
   "        if longest > u64::from(self.context) {", "        if longest > u64::from(u32::MAX) {"),
+ # After Phase 4, speed: the Metal attention kernel in segments (paged_attention_v2).
+ ("metal attention: a larger score in a later round does not scale what was summed", "engine-backend", MTL+"paged_attention.metal",
+  "        float carry = exp(m - raised);", "        float carry = 1.0f;", "metal"),
+ ("metal attention: a token attends one position past its own", "engine-backend", MTL+"paged_attention.metal",
+  "    uint last = min(first + p.seg_tokens, context);", "    uint last = min(first + p.seg_tokens, context + 1u);", "metal"),
+ ("metal attention: every token of a block is given the block's first value", "engine-backend", MTL+"paged_attention.metal",
+  "                        acc += w[t] * float(v[t * token_elems]);", "                        acc += w[t] * float(v[0]);", "metal"),
+ ("metal attention: segments are added up without regard to their maxima", "engine-backend", MTL+"paged_attention.metal",
+  "        float worth = exp(part[0] - largest);", "        float worth = 1.0f;", "metal"),
+ ("metal attention: the segments of a token are never combined", "engine-backend", BK+"metal/mod.rs",
+  "            if cut.segs > 1 {\n                pass.run(", "            if cut.segs > 1000 {\n                pass.run(", "metal"),
+ ("metal attention: a segment is one position short of the next", "engine-backend", BK+"metal/mod.rs",
+  "            longest.div_ceil(wanted).next_multiple_of(MIN_SEG_TOKENS)", "            longest.div_ceil(wanted).next_multiple_of(MIN_SEG_TOKENS) - 1", "metal"),
 ]
 only = set(sys.argv[1:])
 originals = {}

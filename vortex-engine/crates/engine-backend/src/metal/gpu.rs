@@ -22,6 +22,7 @@ pub(super) enum Kernel {
     Rope,
     KvStore,
     Attention,
+    AttentionCombine,
     Swiglu,
     /// Run only by this module's test of the GPU's half-float conversions.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -36,11 +37,12 @@ pub(super) enum Kernel {
     GemvQ6K,
 }
 
-const KERNEL_NAMES: [&str; 14] = [
+const KERNEL_NAMES: [&str; 15] = [
     "fused_rmsnorm_residual",
     "rope_inplace",
     "kv_store",
-    "paged_attention_v1",
+    "paged_attention_v2",
+    "paged_attention_combine",
     "swiglu",
     "half_selftest",
     "fused_dequant_gemv_f32",

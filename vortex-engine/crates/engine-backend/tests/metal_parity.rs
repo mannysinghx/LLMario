@@ -53,3 +53,61 @@ fn the_pool_is_host_memory() {
     let store = be.kv_store().unwrap();
     assert_eq!(store.host_ptr(3), Some(be.kv_pool().unwrap().slot_ptr(3)));
 }
+
+/// Contexts long enough for the attention kernel to cut them into segments and to walk a
+/// segment in more than one round: a prompt fed in one batch (few segments a token), decode
+/// steps over it (many), and a batch whose rows have a long and a short context, where the
+/// short one's later segments are empty. Heads of 16 dimensions (half the kernel's threads own
+/// none) and of 64 (each owns two), half-float and float pools, blocks of 16 and 32 tokens.
+#[test]
+fn long_contexts_are_attended_in_segments() {
+    use common::parity::{Twin, options};
+    use common::*;
+    use engine_backend::KvDtype;
+    use engine_core::ModelArch;
+    use engine_weights::Dtype;
+    const MOST: usize = 1024;
+    let small = TinySpec {
+        max_positions: MOST as u32,
+        ..TinySpec::small(ModelArch::Qwen25, Dtype::Q8_0)
+    };
+    let wide_heads = TinySpec {
+        hidden: 256,
+        inter: 512,
+        heads: 4,
+        kv_heads: 2,
+        vocab: 48,
+        ..small.clone()
+    };
+    for (spec, block_tokens, kv_dtype) in [
+        (small.clone(), 16, KvDtype::F16),
+        (small, 32, KvDtype::F32),
+        (wide_heads.clone(), 32, KvDtype::F16),
+        (wide_heads, 16, KvDtype::F32),
+    ] {
+        let model = write_gguf(&spec);
+        let opts = BackendOptions {
+            max_batch_tokens: MOST,
+            max_context: MOST,
+            ..options(block_tokens, kv_dtype)
+        };
+        let mut twin = Twin::<MetalBackend>::new(&model, opts, 2);
+        let mut rng = Rng::new(57);
+        // 601 tokens in one batch, then decode steps one token at a time.
+        let long = rng.tokens(602, spec.vocab);
+        twin.prompt_and_decode(0, &long, 3);
+        // A second, short sequence; then both decode in one batch.
+        let short = rng.tokens(21, spec.vocab);
+        twin.step(&[(1, &short[..20], false)]);
+        let mut next = twin.step(&[(0, &long[..1], true), (1, &short[20..], true)]);
+        for _ in 0..3 {
+            next = twin.step(&[(0, &next[..1], true), (1, &next[1..], true)]);
+        }
+        // A second long stretch for the short sequence, while the long one decodes.
+        let more = rng.tokens(300, spec.vocab);
+        twin.step(&[(1, &more, false), (0, &next[..1], true)]);
+        assert_eq!(twin.cpu_seqs[0].tokens.len(), 602 + 3 + 4 + 1);
+        assert_eq!(twin.cpu_seqs[1].tokens.len(), 21 + 3 + 300);
+        twin.report();
+    }
+}

@@ -9,7 +9,7 @@
 //! | every matrix product, from the stored weight format | `fused_dequant_gemv_<format>` |
 //! | rotary embedding of queries and keys | `rope_inplace` |
 //! | keys and values into the paged pool | `kv_store` |
-//! | attention over the pool, through the block tables | `paged_attention_v1` |
+//! | attention over the pool, through the block tables | `paged_attention_v2`, `paged_attention_combine` |
 //! | the feed-forward activation | `swiglu` |
 //!
 //! The kernels are compiled from source when the backend is built; one that fails is
@@ -27,6 +27,15 @@
 //! Token embeddings are looked up on the host, straight into the shared activation buffer, and
 //! the next token is chosen on the host from the shared logits buffer, by the same code as the
 //! CPU backend (so a NaN is reported the same way).
+//!
+//! # Attention in segments
+//!
+//! A token's context is cut into segments (`Segments`) that the GPU computes side by side,
+//! each to a partial result that a second kernel combines. A batch of few tokens gets many
+//! short segments, so that one decode token over a long context keeps the GPU busy; a batch
+//! of many tokens gets one segment per token and no second kernel. The partial results live
+//! in a buffer made once, `PARTIAL_SLOTS_PER_TOKEN` segments for every token of the largest
+//! batch.
 //!
 //! # Not yet done
 //!
@@ -54,6 +63,48 @@ const NAME: &str = "metal";
 
 /// The largest head the attention kernel has room for (`MAX_HEAD_DIM` in the shader).
 const MAX_HEAD_DIM: u32 = 256;
+
+/// Output dimensions one thread of the attention kernel can own (`MAX_LANE_DIMS` in the
+/// shader): a head of `head_dim` needs `head_dim / width` of them.
+const MAX_LANE_DIMS: u32 = 8;
+
+/// The shortest segment worth a threadgroup of its own, where a context is cut at all
+/// (`CHUNK` in the shader: one round of the kernel's loop). A multiple of both block sizes.
+const MIN_SEG_TOKENS: u32 = 64;
+
+/// Segments the partial buffer holds for every token of the largest batch.
+const PARTIAL_SLOTS_PER_TOKEN: usize = 2;
+
+/// How a batch's attention is cut up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Segments {
+    /// Positions per segment: a multiple of the block size, and of [`MIN_SEG_TOKENS`] where
+    /// there is more than one segment.
+    seg_tokens: u32,
+    /// Segments of the longest context in the batch. 1: the kernel writes the output itself.
+    segs: u32,
+}
+
+impl Segments {
+    /// For a batch of `tokens` tokens whose longest context is `longest` positions, with room
+    /// for `slots` partial results: as many segments per token as there is room for, each a
+    /// whole number of the kernel's rounds.
+    fn for_batch(tokens: usize, longest: u32, block_tokens: u32, slots: usize) -> Segments {
+        let room = u32::try_from(slots / tokens.max(1))
+            .unwrap_or(u32::MAX)
+            .max(1);
+        let wanted = room.min(longest.div_ceil(MIN_SEG_TOKENS)).max(1);
+        let seg_tokens = if wanted == 1 {
+            longest.next_multiple_of(block_tokens)
+        } else {
+            longest.div_ceil(wanted).next_multiple_of(MIN_SEG_TOKENS)
+        };
+        Segments {
+            seg_tokens,
+            segs: longest.div_ceil(seg_tokens).max(1),
+        }
+    }
+}
 
 // The parameter structs of the kernels; the shaders declare the same fields in the same order.
 
@@ -106,6 +157,8 @@ struct AttnParams {
     width: u32,
     tokens: u32,
     scale: f32,
+    seg_tokens: u32,
+    segs: u32,
     _pad: u32,
 }
 
@@ -126,7 +179,7 @@ struct KvStoreParams {
 const _: () = assert!(size_of::<NormParams>() == 32);
 const _: () = assert!(size_of::<RopeParams>() == 16);
 const _: () = assert!(size_of::<GemvParams>() == 32);
-const _: () = assert!(size_of::<AttnParams>() == 64);
+const _: () = assert!(size_of::<AttnParams>() == 72);
 const _: () = assert!(size_of::<KvStoreParams>() == 48);
 
 fn gemv_kernel(dtype: Dtype) -> Result<Kernel> {
@@ -168,6 +221,9 @@ struct Buffers {
     v: Buf,
     /// Attention output before the output projection.
     attn: Buf,
+    /// The segments' partial attention results: per (token, head, segment), the largest
+    /// score, the sum of the weights and the weighted values (`head_dim + 2` floats).
+    partial: Buf,
     /// Output of a projection back into the residual stream.
     proj: Buf,
     gate: Buf,
@@ -198,6 +254,8 @@ pub struct MetalBackend {
     final_norm: u32,
     /// Entries `block_tables` has room for.
     table_capacity: usize,
+    /// (token, segment) pairs `bufs.partial` has room for.
+    partial_slots: usize,
     /// Rows of the last batch, and how many of the last were decode rows.
     last_rows: usize,
     last_decode: usize,
@@ -220,6 +278,16 @@ impl MetalBackend {
             gemv_kernel(m.dtype)?;
         }
         let gpu = Gpu::new()?;
+        let width = gpu.width(Kernel::Attention) as u32;
+        if cfg.head_dim() > width * MAX_LANE_DIMS {
+            return Err(EngineError::Unsupported(format!(
+                "attention heads of {} dimensions on `{}`, whose kernels run {width} threads \
+                 abreast; the Metal attention kernel is built for up to {MAX_LANE_DIMS} \
+                 dimensions a thread",
+                cfg.head_dim(),
+                gpu.name()
+            )));
+        }
 
         // The model file, shared as it is mapped. A mapping covers whole pages, so its length
         // rounded up to a page is still mapped (the tail past the end of the file reads as
@@ -238,6 +306,8 @@ impl MetalBackend {
         let t = opts.max_batch_tokens;
         let rows = opts.max_batch_rows;
         let table_capacity = rows * opts.max_context.div_ceil(opts.block_tokens as usize);
+        let partial_slots = t * PARTIAL_SLOTS_PER_TOKEN;
+        let heads = cfg.num_attention_heads as usize;
 
         let mut vectors: Vec<f32> = Vec::new();
         let mut put = |v: &[f32]| -> Result<u32> {
@@ -277,6 +347,7 @@ impl MetalBackend {
             k: floats(t * kv_dim)?,
             v: floats(t * kv_dim)?,
             attn: floats(t * hidden)?,
+            partial: floats(partial_slots * heads * (cfg.head_dim() as usize + 2))?,
             proj: floats(t * hidden)?,
             gate: floats(t * inter)?,
             up: floats(t * inter)?,
@@ -300,6 +371,7 @@ impl MetalBackend {
             layer_vectors,
             final_norm,
             table_capacity,
+            partial_slots,
             last_rows: 0,
             last_decode: 0,
         })
@@ -388,6 +460,9 @@ impl MetalBackend {
         let f16 = u32::from(layout.dtype == KvDtype::F16);
         let half_split = u32::from(self.weights.rope_pairing() == RopePairing::HalfSplit);
         let slot_bytes = self.pool()?.slot_bytes() as u64;
+        // The same cut for every layer: it depends on the batch alone.
+        let longest = batch.positions.iter().max().map_or(1, |&p| p + 1);
+        let cut = Segments::for_batch(t, longest, layout.block_tokens, self.partial_slots);
 
         let norm = |first: usize, count: usize, to: usize, has_delta: bool, weight: u32| {
             let params = NormParams {
@@ -472,6 +547,8 @@ impl MetalBackend {
                 width: self.gpu.width(Kernel::Attention) as u32,
                 tokens: t as u32,
                 scale: 1.0 / (head_dim as f32).sqrt(),
+                seg_tokens: cut.seg_tokens,
+                segs: cut.segs,
                 _pad: 0,
             };
             pass.run(
@@ -484,9 +561,18 @@ impl MetalBackend {
                     (&b.positions, 0),
                     (&b.table_offsets, 0),
                     (&b.block_tables, 0),
+                    (&b.partial, 0),
                 ],
-                Grid::Groups(1, heads as usize, t),
+                Grid::Groups(cut.segs as usize, heads as usize, t),
             );
+            if cut.segs > 1 {
+                pass.run(
+                    Kernel::AttentionCombine,
+                    &attention,
+                    &[(&b.partial, 0), (&b.attn, 0), (&b.positions, 0)],
+                    Grid::Threads(head_dim as usize, heads as usize, t),
+                );
+            }
 
             self.gemv(pass, &lw.o, &b.attn, &b.proj, lv.o_bias, t)?;
             norm(0, t, 0, true, lv.ffn_norm);
@@ -668,5 +754,63 @@ impl ComputeBackend for MetalBackend {
         // SAFETY: no kernel runs outside `execute_batch_into`, which needs `&mut self`.
         let all = unsafe { self.bufs.logits.view::<f32>(self.last_decode * vocab) };
         Some(&all[d * vocab..(d + 1) * vocab])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_batch_of_few_tokens_gets_many_segments_and_a_full_one_gets_one() {
+        let slots = 576 * PARTIAL_SLOTS_PER_TOKEN;
+        // One decode token over 4,040 positions: 64 segments of 64.
+        let one = Segments::for_batch(1, 4040, 16, slots);
+        assert_eq!((one.seg_tokens, one.segs), (64, 64));
+        // Eight decode rows: still as many as the context is worth.
+        assert_eq!(Segments::for_batch(8, 4040, 16, slots), one);
+        // A prefill chunk of 512 tokens: two segments each is what there is room for.
+        let prefill = Segments::for_batch(512, 4040, 16, slots);
+        assert_eq!((prefill.seg_tokens, prefill.segs), (2048, 2));
+        // The largest batch: one segment, so the kernel writes the output itself.
+        let full = Segments::for_batch(576, 4040, 16, 576);
+        assert_eq!((full.seg_tokens, full.segs), (4048, 1));
+        // A context of one round or less is one segment however few the tokens.
+        assert_eq!(Segments::for_batch(1, 64, 32, slots).segs, 1);
+        let two = Segments::for_batch(1, 100, 32, slots);
+        assert_eq!((two.seg_tokens, two.segs), (64, 2));
+        assert_eq!(
+            Segments::for_batch(1, 1, 16, slots),
+            Segments {
+                seg_tokens: 16,
+                segs: 1
+            }
+        );
+    }
+
+    #[test]
+    fn segments_cover_the_context_and_fit_the_partial_buffer() {
+        for block_tokens in [16, 32] {
+            for tokens in [1usize, 2, 7, 64, 511, 576] {
+                for slots in [576usize, 1152, 5000] {
+                    for longest in (1..=9000u32).step_by(37).chain([64, 65, 128, 4096, 32768]) {
+                        let cut = Segments::for_batch(tokens, longest, block_tokens, slots);
+                        let what = format!("{tokens} tokens, {longest} positions: {cut:?}");
+                        assert_eq!(cut.seg_tokens % block_tokens, 0, "{what}");
+                        assert!(cut.segs >= 1, "{what}");
+                        assert!(
+                            cut.segs as u64 * cut.seg_tokens as u64 >= longest as u64,
+                            "{what}"
+                        );
+                        // No segment is empty for the longest context.
+                        assert!((cut.segs - 1) * cut.seg_tokens < longest, "{what}");
+                        assert!(tokens * cut.segs as usize <= slots.max(tokens), "{what}");
+                        if cut.segs > 1 {
+                            assert_eq!(cut.seg_tokens % MIN_SEG_TOKENS, 0, "{what}");
+                        }
+                    }
+                }
+            }
+        }
     }
 }
