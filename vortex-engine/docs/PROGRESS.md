@@ -10,8 +10,11 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-10)
 
-- Branch `claude/vortex-engine-llm-inference-d56b96`, local only, not pushed. Based on `main`
-  9664ee1.
+- Branch `claude/vortex-engine-llm-inference-d56b96`, based on `main` 9664ee1. It is pushed to
+  origin (owner, 2026-12-10: "Yes, run CI and push") once `scripts/ci-local.sh` and
+  `vortex-engine/scripts/ci-local.sh` both pass on the head; `git ls-remote origin
+  refs/heads/claude/vortex-engine-llm-inference-d56b96` equal to the local head means that
+  happened. No pull request is open, and the branch is not merged into `main`.
 - **Phase 1 is done and Gate 1 passes** on macOS and Linux (see below). Commits: 8ec516b (the
   workspace and Phase 1), a2afe2d (removes six unused workspace dependency entries and makes the
   CI script fail on any warning), then this record. The build image is detached.
@@ -120,7 +123,7 @@ depends on them.
 
 ## Next steps, in order
 
-1. Owner: decide whether this branch is pushed, and items 1-3 and 6 above.
+1. Owner: decide items 1-3 and 6 above, and whether and when this branch goes to `main`.
 2. Phase 2 (`engine-kv`, `engine-proto`), per `CLAUDE.md` §8 "Plan First": outline the files and
    confirm the structs before writing code. Starting points: `BlockMeta` exactly as in §5.1 with
    the compile-time size assertion; `ExecutionBatch` / `ExecutionResult` as in §5.2;
