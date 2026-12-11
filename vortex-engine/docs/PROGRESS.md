@@ -8,17 +8,15 @@ are logged in the repository's [docs/OPS_LOG.md](../../docs/OPS_LOG.md).
 "Standalone workspace"). It is not a member of the root workspace and shares no code with the
 existing engine under `crates/engine/`; two files were ported from it by copying (see Phase 1).
 
-## Where it stopped (2026-12-11, Phase 4 done and checked; the push waits for the owner)
+## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
 - Branch `claude/vortex-engine-llm-inference-d56b96`, based on `main` 9664ee1. **Origin has
   Phases 1, 2 and 3 (56f5cbe)**: Phases 1 and 2 (74bff0a) were pushed 2026-12-10 about 22:20
   PST; Phase 3's six commits (badbe74 the CPU reference; 5bc401d the llama.cpp check; 93b3eee
   the Metal backend; 4ffc18a the Vulkan backend; e8b13a8 the mutation check and the CI script;
   56f5cbe the record) were pushed 2026-12-11 06:25 PST (owner: "Yes, push"), without force,
-  after both CI scripts passed on 56f5cbe. `git ls-remote` shows the branch at 56f5cbe and
-  `main` unchanged at 9664ee1. The commit that carries this record (documents only: this file
-  and the ops log) is **local, not pushed**; it goes out with the next approved push. No pull
-  request is open; the branch is not merged into `main`.
+  after both CI scripts passed on 56f5cbe. The record commit after it (f9710ad) went out with
+  the Phase 4 push, below. No pull request is open; the branch is not merged into `main`.
 - **Phase 3's work is done** (owner, 2026-12-10: "Yes, start Phase 3"): the `ComputeBackend`
   trait, the CPU reference (scalar and NEON), its integration with the Phase 2 cache, the
   check against llama.cpp on two real models, the Metal backend, the Vulkan backend, parity
@@ -32,18 +30,26 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   on two real 24-layer models the half-float difference is 3.2e-3 to 7.0e-3, above 1e-3, with
   the same token chosen at every step (finding 10); Vulkan has run on no vendor GPU driver and
   on no transfer-only queue (finding 8); the CPU reference has no AVX-512 path (finding 13).
-- **Phase 4's work is done** (owner, 2026-12-11: "Yes, start Phase 4"): all seven steps of
-  the plan under "In flight". Its commits are **local, not pushed**: f9710ad (the Phase 3
-  push record), 46de93f, dc9f388, 989ed70, 8f70773, 3c69e23, e86201d, 1c2bebb, e345c64,
-  b1267ec (a record), ea3cbf0 (the last code commit: what the first run on Linux found) and
-  the record commit that carries this text.
+- **Phase 4's work is done and pushed** (owner, 2026-12-11: "Yes, start Phase 4", then "Yes,
+  push"): all seven steps of the plan under "In flight". **Origin has the branch at f3fd0d0**
+  since 2026-12-11 10:49 PST: twelve commits, pushed without force after both CI scripts
+  passed on ea3cbf0, the last code commit (f9710ad the Phase 3 push record; 46de93f, dc9f388,
+  989ed70, 8f70773, 3c69e23, e86201d, 1c2bebb the seven steps; e345c64 the mutation check and
+  CI steps; b1267ec a record; ea3cbf0 what the first run on Linux found; f3fd0d0 a record).
+  `git ls-remote` shows the branch at f3fd0d0 and `main` unchanged at 9664ee1. The commit
+  that carries this record (documents only) is **local, not pushed**; it goes out with the
+  next approved push.
 - **Gate 4** ("End-to-end integration test serves 8 concurrent streaming requests sharing a
   4k-token system prompt, verifying prefix-cache hits and clean shutdown"): **the test passes**
   on the CPU and Metal backends (macOS; CPU also on Linux) and on Vulkan through MoltenVK. It
   cannot run on Mesa 22.3's software Vulkan driver, which computes no context that long
   (finding 21); the engine refuses there instead of answering wrongly.
-- **CI on ea3cbf0: both scripts pass** (see "Step 7" under "Done and verified"). **No push has
-  been made; the one push proposal is the owner's to answer.**
+- **CI on ea3cbf0: both scripts pass** (see "Step 7" under "Done and verified"). The push
+  redeployed nothing: the GitHub workflows run on pushes to `main` or `beta` and on pull
+  requests, and this branch has no pull request.
+- **Whether Gate 4 is called passed is the owner's to say**: the test passes, with Vulkan
+  proven on MoltenVK only (findings 8 and 21). No phase follows Phase 4 in the specification;
+  nothing further is to be started without the owner asking.
 - Nothing uncommitted at this commit. The build image is **attached** (since 2026-12-10 22:59
   PST) and was left attached; `hdiutil detach /Volumes/LLMarioBuild` detaches it.
 
@@ -870,12 +876,12 @@ start Docker"; Docker Desktop turned out to be running again already):
 
 ## In flight / interrupted
 
-**Phase 4's work is done; what is left is the push, which waits for the owner.** (Owner, 2026-12-11:
+**Nothing is in flight. Phase 4's work is done and pushed.** (Owner, 2026-12-11:
 "Yes, start Phase 4", on the plan below; the
 approval covers adding the `tokio` and `axum` crates and downloading Qwen2.5-0.5B-Instruct's
 `tokenizer.json` from Hugging Face to `/Volumes/ARGUS5/AIPROJECTS/vortex-models/`). Starting it
-treats Gate 3 as passed on the parity tests; findings 8, 10 and 13 stay open. Commits are local
-until the one push proposal at the end.
+treats Gate 3 as passed on the parity tests; findings 8, 10 and 13 stay open. The commits
+went out in one push at the end (2026-12-11 10:49 PST).
 
 The approved plan, in order. A step is done when it says so here.
 
@@ -905,8 +911,8 @@ The approved plan, in order. A step is done when it says so here.
    `engine-cli`: `vortex serve` and `vortex bench`, hand-written argument parser. Real-model
    check with the Qwen GGUF and its `tokenizer.json`.
 7. **Gate 4 test, mutation check, CI script, CI on the commit: done** (see "Step 7" and
-   "Phase 4's first run on Linux" under "Done and verified"). **Still to do: the push**, on
-   the owner's word to the one push proposal.
+   "Phase 4's first run on Linux" under "Done and verified"). **Pushed** 2026-12-11 10:49 PST
+   (owner: "Yes, push").
 
 Left out by the plan: `opentelemetry`, `clap`, Jinja templates, a tokenizer built from GGUF
 metadata, TLS, tool calling.
@@ -1098,11 +1104,9 @@ metadata, TLS, tool calling.
    commit after it is local and goes out with the next approved push.
 2. Owner: whether Gate 3 is passed (findings 8, 10, 13), and findings 1, 2, 4, 7, 16; whether
    and when this branch goes to `main`.
-3. Phase 4, what is left: the owner's answer to the push proposal. On a yes: `git push origin
-   claude/vortex-engine-llm-inference-d56b96` (no force), check `git ls-remote`, log it in the
-   ops log, update this file. If anything is committed to `vortex-engine/` before the push,
-   run both CI scripts on the new head first. The push redeploys nothing (no workflow or
-   service watches this branch).
+3. Done 2026-12-11 10:49 PST: Phase 4 pushed to the branch on origin (f3fd0d0). The record
+   commit after it is local and goes out with the next approved push. Any later commit to
+   `vortex-engine/` needs both CI scripts on the new head before it is pushed.
 4. Owner: the Phase 4 decisions listed in findings 18, 20 and 21, and whether Gate 4 is
    called passed with Vulkan proven on MoltenVK only.
 5. If asked for: an AVX2 or AVX-512 path (finding 13); Metal and Vulkan kernel speed (finding
