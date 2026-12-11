@@ -12,12 +12,13 @@
 pub mod kit;
 
 use engine_backend::cpu::CpuBackend;
+use engine_backend::vulkan::VulkanBackend;
 use engine_backend::{
     BackendOptions, ComputeBackend, HostKvStore, KvDtype, KvLayout, ModelWeights,
 };
 use engine_core::{EngineConfig, EngineError, ModelArch};
 use engine_kv::io::IoEngineKind;
-use engine_kv::{HashDomain, KvCache, KvConfig, NvmeConfig};
+use engine_kv::{HashDomain, KvCache, KvConfig, NvmeConfig, Tier0Store};
 use engine_scheduler::{
     Engine, EngineHandle, FinishReason, GenerationRequest, Job, RowSampling, Sampler, Sampling,
     Scheduler, StreamEvent, TokenStream, Usage,
@@ -28,8 +29,19 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
+/// Which backend computes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Which {
+    Cpu,
+    #[cfg(target_os = "macos")]
+    Metal,
+    /// Only as an [`EngineRig`]: its KV store is of another type than the host backends'.
+    Vulkan,
+}
+
 #[derive(Debug, Clone)]
 pub struct RigOpts {
+    pub backend: Which,
     pub cfg: EngineConfig,
     pub tier0_slots: u32,
     /// 0 = no NVMe tier: blocks evicted from tier 0 are dropped.
@@ -41,6 +53,7 @@ pub struct RigOpts {
 impl Default for RigOpts {
     fn default() -> Self {
         RigOpts {
+            backend: Which::Cpu,
             cfg: EngineConfig {
                 max_prefill_chunk: 48,
                 max_batch_tokens: 96,
@@ -69,13 +82,18 @@ pub struct Shape {
 
 pub struct Rig {
     pub sched: Scheduler<HostKvStore>,
-    pub backend: CpuBackend,
+    pub backend: Box<dyn ComputeBackend>,
     pub job: Job,
     pub weights: Arc<ModelWeights>,
     pub opts: RigOpts,
     pub shapes: Vec<Shape>,
     /// The next batch is not run: it comes back with an error.
     pub fail_next_batch: bool,
+    /// If set, the token of every decode row is not the model's but `script(token fed,
+    /// position)`: a stand-in "model" whose output a test can predict.
+    pub script: Option<fn(u32, u32) -> u32>,
+    /// Decode rows per batch that belong to one sequence, at most.
+    pub longest_chain: usize,
     pub vocab: u32,
     _model: TinyModel,
     dir: TempDir,
@@ -91,33 +109,67 @@ pub fn backend_options(cfg: &EngineConfig, kv_dtype: KvDtype) -> BackendOptions 
     }
 }
 
-/// A scheduler over a cache over a CPU backend, on a model file in a temporary directory.
-pub struct Parts {
-    pub sched: Scheduler<HostKvStore>,
-    pub backend: CpuBackend,
+/// A scheduler over a cache over a backend, on a model file in a temporary directory.
+pub struct Parts<S: Tier0Store> {
+    pub sched: Scheduler<S>,
+    pub backend: Box<dyn ComputeBackend>,
     pub weights: Arc<ModelWeights>,
     pub vocab: u32,
     pub model: TinyModel,
     pub dir: TempDir,
 }
 
-pub fn parts(opts: &RigOpts) -> Parts {
-    let model = write_gguf(&TinySpec::small(ModelArch::Qwen25, Dtype::Q8_0));
-    let weights = Arc::new(model.open());
-    let vocab = weights.config().vocab_size;
-    let mut backend =
-        CpuBackend::new(weights.clone(), backend_options(&opts.cfg, opts.kv_dtype)).unwrap();
-    let block_bytes = backend.kv_layout().block_bytes();
-    backend
-        .alloc_kv_pool(opts.tier0_slots as usize, block_bytes)
-        .unwrap();
-    let dir = tempfile::tempdir().unwrap();
+fn block_bytes(weights: &ModelWeights, opts: &RigOpts) -> usize {
+    KvLayout::for_model(weights.config(), opts.cfg.kv_block_tokens, opts.kv_dtype)
+        .unwrap()
+        .block_bytes()
+}
+
+/// A backend of the kind `opts` names with a pool of `slots` blocks, and the pool as the host
+/// backends share it with the cache (`None` for Vulkan).
+fn host_backend(
+    weights: &Arc<ModelWeights>,
+    opts: &RigOpts,
+    backend: BackendOptions,
+    slots: u32,
+) -> (Box<dyn ComputeBackend>, Option<HostKvStore>) {
+    let bytes = block_bytes(weights, opts);
+    match opts.backend {
+        Which::Cpu => {
+            let mut be = CpuBackend::new(weights.clone(), backend).unwrap();
+            be.alloc_kv_pool(slots as usize, bytes).unwrap();
+            let store = be.kv_store();
+            (Box::new(be), store)
+        }
+        #[cfg(target_os = "macos")]
+        Which::Metal => {
+            let mut be =
+                engine_backend::metal::MetalBackend::new(weights.clone(), backend).unwrap();
+            be.alloc_kv_pool(slots as usize, bytes).unwrap();
+            let store = be.kv_store();
+            (Box::new(be), store)
+        }
+        Which::Vulkan => {
+            let mut be = VulkanBackend::new(weights.clone(), backend).unwrap();
+            be.alloc_kv_pool(slots as usize, bytes).unwrap();
+            (Box::new(be), None)
+        }
+    }
+}
+
+fn scheduler_over<S: Tier0Store>(
+    opts: &RigOpts,
+    weights: &ModelWeights,
+    store: S,
+    tier1_slots: u32,
+    dir: &TempDir,
+) -> Scheduler<S> {
     let (max_sequences, max_blocks_per_seq, max_unsealed_tokens) =
-        Scheduler::<HostKvStore>::kv_limits(&opts.cfg);
+        Scheduler::<S>::kv_limits(&opts.cfg);
     let kv = KvConfig {
         block_tokens: opts.cfg.kv_block_tokens,
-        block_bytes,
-        tier1_slots: 0,
+        block_bytes: block_bytes(weights, opts),
+        tier1_slots,
         pin_tier1: false,
         nvme: (opts.nvme_slots > 0).then(|| NvmeConfig {
             path: dir.path().join("kv_cache.bin"),
@@ -133,13 +185,54 @@ pub fn parts(opts: &RigOpts) -> Parts {
         watermarks: opts.cfg.watermarks,
     };
     let domain = HashDomain::new(1, opts.kv_dtype.hash_tag(), 0, HashDomain::SINGLE_USER_SALT);
-    let cache = KvCache::new(kv, domain, backend.kv_store().unwrap()).unwrap();
-    let sched = Scheduler::new(&opts.cfg, cache, vocab, &opts.eos).unwrap();
+    let cache = KvCache::new(kv, domain, store).unwrap();
+    Scheduler::new(&opts.cfg, cache, weights.config().vocab_size, &opts.eos).unwrap()
+}
+
+fn tiny_model() -> (TinyModel, Arc<ModelWeights>) {
+    let model = write_gguf(&TinySpec::small(ModelArch::Qwen25, Dtype::Q8_0));
+    let weights = Arc::new(model.open());
+    (model, weights)
+}
+
+/// The parts for a backend that shares its pool with the cache as host memory (CPU, Metal).
+pub fn parts(opts: &RigOpts) -> Parts<HostKvStore> {
+    let (model, weights) = tiny_model();
+    let (backend, store) = host_backend(
+        &weights,
+        opts,
+        backend_options(&opts.cfg, opts.kv_dtype),
+        opts.tier0_slots,
+    );
+    let store = store.expect("the stepped rig runs on the CPU or Metal backend");
+    let dir = tempfile::tempdir().unwrap();
+    let sched = scheduler_over(opts, &weights, store, 0, &dir);
     Parts {
         sched,
         backend,
+        vocab: weights.config().vocab_size,
         weights,
-        vocab,
+        model,
+        dir,
+    }
+}
+
+/// The parts for the Vulkan backend: tier 0 is device memory, so blocks pass through a tier 1
+/// of host memory on their way to and from the file.
+pub fn vulkan_parts(opts: &RigOpts) -> Parts<engine_backend::vulkan::VulkanKvStore> {
+    let (model, weights) = tiny_model();
+    let mut be =
+        VulkanBackend::new(weights.clone(), backend_options(&opts.cfg, opts.kv_dtype)).unwrap();
+    be.alloc_kv_pool(opts.tier0_slots as usize, block_bytes(&weights, opts))
+        .unwrap();
+    let store = be.kv_store().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let sched = scheduler_over(opts, &weights, store, 16, &dir);
+    Parts {
+        sched,
+        backend: Box::new(be),
+        vocab: weights.config().vocab_size,
+        weights,
         model,
         dir,
     }
@@ -159,14 +252,13 @@ pub fn reference(
         max_batch_tokens: cfg.max_context as usize,
         ..backend_options(cfg, opts.kv_dtype)
     };
-    let mut be = CpuBackend::new(weights.clone(), backend).unwrap();
     let slots = cfg.max_context.div_ceil(cfg.kv_block_tokens);
-    let block_bytes = be.kv_layout().block_bytes();
-    be.alloc_kv_pool(slots as usize, block_bytes).unwrap();
+    let (mut be, _) = host_backend(weights, opts, backend, slots);
+    let be = be.as_mut();
     let mut driver = Driver::new(cfg.kv_block_tokens, slots);
     let mut sampler = Sampler::new(weights.config().vocab_size as usize);
     // The token that follows the one at `position`: every batch here has one decode row.
-    let mut choose = |be: &CpuBackend, greedy: u32, position: usize| {
+    let mut choose = |be: &dyn ComputeBackend, greedy: u32, position: usize| {
         if sampling.is_greedy() {
             return greedy;
         }
@@ -177,8 +269,8 @@ pub fn reference(
         };
         sampler.sample(be.logits(0).expect("the decode row's logits"), how)
     };
-    let mut seq = driver.prompt(&mut be, prompt);
-    let mut token = choose(&be, driver.result.sampled_tokens[0].1, prompt.len() - 1);
+    let mut seq = driver.prompt(be, prompt);
+    let mut token = choose(be, driver.result.sampled_tokens[0].1, prompt.len() - 1);
     let mut out = Vec::new();
     loop {
         if opts.eos.contains(&token) {
@@ -189,8 +281,8 @@ pub fn reference(
         {
             return (out, FinishReason::Length);
         }
-        let greedy = driver.decode(&mut be, &mut seq, token);
-        token = choose(&be, greedy, prompt.len() + out.len() - 1);
+        let greedy = driver.decode(be, &mut seq, token);
+        token = choose(be, greedy, prompt.len() + out.len() - 1);
     }
 }
 
@@ -211,15 +303,13 @@ impl Rig {
             weights,
             shapes: Vec::new(),
             fail_next_batch: false,
+            script: None,
+            longest_chain: 0,
             vocab,
             opts,
             _model: model,
             dir,
         }
-    }
-
-    pub fn kv_layout(&self) -> KvLayout {
-        *self.backend.kv_layout()
     }
 
     pub fn cache_file(&self) -> std::path::PathBuf {
@@ -281,6 +371,29 @@ impl Rig {
             .execute_batch_into(&self.job.batch, &mut self.job.result)
         {
             self.job.error = Some(e);
+        }
+        if let Some(script) = self.script {
+            let batch = &self.job.batch;
+            let first_decode = batch.num_rows() - batch.num_decode_seqs as usize;
+            for (i, row) in batch.rows().skip(first_decode).enumerate() {
+                let at = row.tokens.start;
+                self.job.result.sampled_tokens[i].1 =
+                    script(batch.token_ids[at], batch.positions[at]);
+            }
+        }
+        // Rows of one sequence share a block table: count the longest run of decode rows with
+        // the same table at consecutive positions.
+        let batch = &self.job.batch;
+        let mut run = 0usize;
+        let mut previous: Option<(Vec<u32>, u32)> = None;
+        for row in batch.rows().filter(|row| row.decode) {
+            let position = batch.positions[row.tokens.start];
+            let same = previous
+                .as_ref()
+                .is_some_and(|(table, p)| table == row.block_table && *p + 1 == position);
+            run = if same { run + 1 } else { 1 };
+            self.longest_chain = self.longest_chain.max(run);
+            previous = Some((row.block_table.to_vec(), position));
         }
         self.sched.complete(&self.job).expect("apply the result");
         self.audit("after a batch");
@@ -350,13 +463,26 @@ pub struct EngineRig {
 
 impl EngineRig {
     pub fn new(opts: RigOpts) -> EngineRig {
-        Self::with_backend(opts, |backend| Box::new(backend))
+        Self::with_backend(opts, |backend| backend)
     }
 
     /// As [`new`](Self::new), with the backend wrapped by `wrap`.
     pub fn with_backend(
         opts: RigOpts,
-        wrap: impl FnOnce(CpuBackend) -> Box<dyn ComputeBackend>,
+        wrap: impl FnOnce(Box<dyn ComputeBackend>) -> Box<dyn ComputeBackend>,
+    ) -> EngineRig {
+        if opts.backend == Which::Vulkan {
+            let parts = vulkan_parts(&opts);
+            return Self::start(opts, parts, wrap);
+        }
+        let parts = parts(&opts);
+        Self::start(opts, parts, wrap)
+    }
+
+    fn start<S: Tier0Store + 'static>(
+        opts: RigOpts,
+        parts: Parts<S>,
+        wrap: impl FnOnce(Box<dyn ComputeBackend>) -> Box<dyn ComputeBackend>,
     ) -> EngineRig {
         let Parts {
             sched,
@@ -365,7 +491,7 @@ impl EngineRig {
             vocab,
             model,
             dir,
-        } = parts(&opts);
+        } = parts;
         let engine = Engine::start(&opts.cfg, sched, wrap(backend)).expect("start the engine");
         EngineRig {
             engine,

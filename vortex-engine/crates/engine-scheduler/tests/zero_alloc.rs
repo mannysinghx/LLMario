@@ -2,7 +2,8 @@
 //!
 //! A counting global allocator, armed for **every thread of the process**, watches the engine
 //! take requests, read their shared prompt back from NVMe, prefill in chunks, decode with
-//! greedy and sampled rows, deliver tokens and end the requests. The control thread, the
+//! greedy and sampled rows, draft and roll back speculative rows, deliver tokens and end the
+//! requests. The control thread, the
 //! execution thread, the cache's I/O threads and the reader are all counted. The requests
 //! themselves (their token buffers and streams) are made before the counter is armed: a request
 //! brings its own memory.
@@ -11,7 +12,7 @@
 
 mod rig;
 
-use engine_core::{EngineConfig, Watermarks};
+use engine_core::{EngineConfig, SpeculationConfig, Watermarks};
 use engine_scheduler::{FinishReason, GenerationRequest, Sampling, StreamEvent};
 use rig::kit::Rng;
 use rig::{EngineRig, RigOpts, collect};
@@ -68,6 +69,12 @@ fn serving_requests_allocates_nothing() {
             max_prefill_chunk: 24,
             max_batch_tokens: 64,
             max_batch_rows: 8,
+            speculation: SpeculationConfig {
+                enabled: true,
+                ngram: 2,
+                max_draft: 4,
+                min_acceptance_pct: 50,
+            },
             // Whatever is cached is written out and leaves RAM, so the shared prompt has to
             // come back from the file.
             watermarks: Watermarks {
@@ -114,7 +121,9 @@ fn serving_requests_allocates_nothing() {
         } else {
             system.clone()
         };
-        prompt.extend(rng.tokens(5 + 6 * i, rig.vocab));
+        // Text that repeats, so that drafts are made.
+        let phrase = rng.tokens(3 + i % 3, rig.vocab);
+        prompt.extend(phrase.iter().cycle().take(5 + 6 * i));
         let max = 40 + 5 * i as u32;
         let sampling = if i % 2 == 0 {
             Sampling::GREEDY
@@ -172,6 +181,16 @@ fn serving_requests_allocates_nothing() {
         after.kv
     );
     assert!(after.kv.spilled > before.kv.spilled, "{:?}", after.kv);
+    assert!(s1.drafted_tokens - s0.drafted_tokens > 20, "{s1:?}");
+    assert!(
+        s1.accepted_draft_tokens > s0.accepted_draft_tokens,
+        "{s1:?}"
+    );
+    assert!(
+        after.kv.rolled_back - before.kv.rolled_back > 10,
+        "{:?}",
+        after.kv
+    );
     assert!(
         after.kv.blocks_sealed - before.kv.blocks_sealed > 20,
         "{:?}",

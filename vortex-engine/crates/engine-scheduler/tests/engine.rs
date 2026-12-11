@@ -2,7 +2,6 @@
 
 mod rig;
 
-use engine_backend::cpu::CpuBackend;
 use engine_backend::{BufferHandle, ComputeBackend, FenceId};
 use engine_core::{EngineConfig, EngineError, Result};
 use engine_proto::{ExecutionBatch, ExecutionResult};
@@ -30,6 +29,7 @@ fn requests_from_several_threads_get_the_reference_output() {
     let rig = EngineRig::new(RigOpts::default());
     assert!(rig.engine.is_running());
     assert_eq!(rig.engine.backend(), "cpu");
+    assert_eq!(rig.engine.max_context(), 256);
     let system = Rng::new(40).tokens(4 * B, rig.vocab);
     std::thread::scope(|scope| {
         for t in 0..4u64 {
@@ -254,7 +254,7 @@ fn cancelling_frees_the_running_slot() {
 
 /// A CPU backend that fails, or panics, on its `n`th batch.
 struct Faulty {
-    inner: CpuBackend,
+    inner: Box<dyn ComputeBackend>,
     batches: u32,
     fail_at: u32,
     panic: bool,

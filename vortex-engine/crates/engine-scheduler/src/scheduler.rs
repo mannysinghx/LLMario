@@ -37,13 +37,29 @@
 //! youngest begun sequence is preempted (released, and begun again later from its tokens, most
 //! of which are then cached blocks); a request that cannot run even alone is failed.
 //!
+//! # Speculation
+//!
+//! With `speculation.enabled`, a decoding sequence may get more than one row in a batch. The
+//! last `ngram` tokens of the sequence are looked up earlier in the same sequence (text repeats:
+//! quoted code, names, lists), and the tokens that followed them there become a **draft**. The
+//! draft's tokens are fed as further decode rows of the same batch, each at the next position.
+//! Row `i` of the chain says which token really follows the first `i` draft tokens, so the
+//! draft is right up to the first row whose token differs from the next draft token. Those
+//! tokens are committed and delivered, and the rest is rolled back out of the cache
+//! (`KvCache::rollback`). A chain of `k` draft rows can deliver up to `k + 1` tokens from one
+//! batch.
+//!
+//! Every token is still chosen by the model from the same logits and the same draw, so the
+//! output is the same with speculation on or off. A sequence whose drafts are mostly rejected
+//! stops drafting for a while.
+//!
 //! # No allocation while decoding
 //!
 //! Every table here is sized in [`Scheduler::new`], and a request brings its own buffers
 //! (`GenerationRequest::new`). `build` and `complete` allocate nothing unless a batch fails.
 
 use crate::request::{Failure, FinishReason, GenerationRequest, Sampling, StreamEvent, Usage};
-use engine_core::{EngineConfig, EngineError, Result};
+use engine_core::{EngineConfig, EngineError, Result, SpeculationConfig};
 use engine_kv::{KvCache, SeqId, SeqStatus, Tier0Store};
 use engine_proto::{ExecutionBatch, ExecutionResult};
 use std::sync::atomic::Ordering;
@@ -116,6 +132,12 @@ pub struct SchedulerStats {
     pub waited_for_prefix: u64,
     /// Sequences begun ahead of their turn to compute.
     pub begun_ahead: u64,
+    /// Draft tokens fed as extra decode rows.
+    pub drafted_tokens: u64,
+    /// Draft tokens the model agreed with.
+    pub accepted_draft_tokens: u64,
+    /// Times a sequence stopped drafting because too few of its draft tokens were accepted.
+    pub speculation_pauses: u64,
     pub preemptions: u64,
     /// Sequences started again because a block could not be read back from NVMe.
     pub restarts: u64,
@@ -140,6 +162,16 @@ struct Slot {
     follow: Option<(u32, u64, usize)>,
     /// Events were pushed since the stream's reader was last woken.
     notify: bool,
+    /// Has draft rows in the batch in flight.
+    drafting: bool,
+    /// While a batch's rows are applied: the token the model chose after the last row of this
+    /// request that counted. The next draft row counts only if it was fed that token.
+    chain: Option<u32>,
+    /// Draft tokens fed and accepted since acceptance was last judged.
+    window_drafted: u32,
+    window_accepted: u32,
+    /// No drafts until this many tokens have been delivered.
+    draft_again_at: u32,
 }
 
 impl Slot {
@@ -156,8 +188,23 @@ impl Slot {
             begun_before: false,
             follow: None,
             notify: false,
+            drafting: false,
+            chain: None,
+            window_drafted: 0,
+            window_accepted: 0,
+            draft_again_at: 0,
         }
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowKind {
+    /// Prompt tokens: nothing comes back.
+    Prefill,
+    /// The sequence's last known token: the next one comes back.
+    Decode,
+    /// A guessed token (the value), fed after the row before it of the same sequence.
+    Draft(u32),
 }
 
 /// A row decided on while planning a batch.
@@ -167,7 +214,7 @@ struct Planned {
     /// Position of the row's first token.
     first: u32,
     n: u32,
-    decode: bool,
+    kind: RowKind,
     /// Where the row's KV slots start in `kv_slots`.
     at: u32,
 }
@@ -177,7 +224,37 @@ struct Planned {
 struct FlightRow {
     slot: u32,
     n: u32,
-    decode: bool,
+    kind: RowKind,
+}
+
+/// Draft tokens after which a sequence's acceptance is judged.
+const DRAFT_WINDOW: u32 = 16;
+/// Tokens a sequence produces without drafts after its acceptance was found too low.
+const DRAFT_PAUSE: u32 = 32;
+
+/// A draft for the tokens that follow `tokens`: what followed the most recent earlier
+/// occurrence of its last `ngram` tokens, at most `max` tokens. The most recent occurrence
+/// that has `max` tokens after it is taken; if none has that many, the one with the most.
+pub(crate) fn draft_for(tokens: &[u32], ngram: usize, max: usize) -> &[u32] {
+    let len = tokens.len();
+    if ngram == 0 || max == 0 || len <= ngram {
+        return &[];
+    }
+    let key = &tokens[len - ngram..];
+    let last = key[ngram - 1];
+    let mut longest: &[u32] = &[];
+    // `end` is where an earlier occurrence ends and what followed it begins. Going back, each
+    // occurrence has more after it than the one before.
+    for end in (ngram..len).rev() {
+        if tokens[end - 1] != last || tokens[end - ngram..end] != *key {
+            continue;
+        }
+        if len - end >= max {
+            return &tokens[end..end + max];
+        }
+        longest = &tokens[end..];
+    }
+    longest
 }
 
 pub struct Scheduler<T: Tier0Store> {
@@ -191,6 +268,7 @@ pub struct Scheduler<T: Tier0Store> {
     max_begun: usize,
     vocab: u32,
     eos: Vec<u32>,
+    speculation: SpeculationConfig,
     slots: Box<[Slot]>,
     free: Vec<u32>,
     /// Live slots in arrival order.
@@ -284,6 +362,7 @@ impl<T: Tier0Store> Scheduler<T> {
             max_begun,
             vocab,
             eos: eos.to_vec(),
+            speculation: cfg.speculation,
             slots: (0..slots).map(|_| Slot::empty()).collect(),
             free: (0..slots as u32).rev().collect(),
             order: Vec::with_capacity(slots),
@@ -504,16 +583,28 @@ impl<T: Tier0Store> Scheduler<T> {
         for i in 0..self.flight.len() {
             let row = self.flight[i];
             let s = row.slot as usize;
-            let token = if row.decode {
+            let token = if row.kind == RowKind::Prefill {
+                None
+            } else {
                 decoded += 1;
                 Some(job.result.sampled_tokens[decoded - 1].1)
-            } else {
-                None
             };
+            if let RowKind::Draft(_) = row.kind {
+                self.stats.drafted_tokens += 1;
+            }
             // An earlier row of this batch may have ended the request.
             let (Some(seq), true) = (self.slots[s].seq, self.slots[s].req.is_some()) else {
                 continue;
             };
+            if let RowKind::Draft(guess) = row.kind {
+                self.slots[s].window_drafted += 1;
+                // The row counts only if it was fed the token the model chose before it.
+                if self.slots[s].chain.take() != Some(guess) {
+                    continue;
+                }
+                self.slots[s].window_accepted += 1;
+                self.stats.accepted_draft_tokens += 1;
+            }
             self.cache.commit(seq, row.n as usize)?;
             self.slots[s].fed += row.n as usize;
             match token {
@@ -521,8 +612,34 @@ impl<T: Tier0Store> Scheduler<T> {
                 Some(token) => {
                     self.stats.decode_tokens += 1;
                     self.emit(s, token);
+                    // `emit` may have ended the request, which clears its slot.
+                    if self.slots[s].req.is_some() {
+                        self.slots[s].chain = Some(token);
+                    }
                 }
             }
+        }
+        // What was drafted and not accepted leaves the cache.
+        for i in 0..self.flight.len() {
+            let s = self.flight[i].slot as usize;
+            let slot = &mut self.slots[s];
+            slot.chain = None;
+            if !std::mem::take(&mut slot.drafting) {
+                continue;
+            }
+            let Some(seq) = slot.seq else {
+                continue;
+            };
+            if slot.window_drafted >= DRAFT_WINDOW {
+                let wanted = u32::from(self.speculation.min_acceptance_pct) * slot.window_drafted;
+                if slot.window_accepted * 100 < wanted {
+                    slot.draft_again_at = slot.emitted + DRAFT_PAUSE;
+                    self.stats.speculation_pauses += 1;
+                }
+                slot.window_drafted = 0;
+                slot.window_accepted = 0;
+            }
+            self.cache.rollback(seq)?;
         }
         for i in 0..self.flight.len() {
             let slot = &mut self.slots[self.flight[i].slot as usize];
@@ -838,7 +955,7 @@ impl<T: Tier0Store> Scheduler<T> {
                         slot: s as u32,
                         first: fed as u32,
                         n: 1,
-                        decode: true,
+                        kind: RowKind::Decode,
                         at: at as u32,
                     });
                     at += 1;
@@ -853,7 +970,6 @@ impl<T: Tier0Store> Scheduler<T> {
                 }
             }
         }
-        self.rotate = self.rotate.wrapping_add(1);
 
         // A chunk of every prefilling sequence, oldest first, while the batch has room.
         for k in 0..live {
@@ -889,7 +1005,7 @@ impl<T: Tier0Store> Scheduler<T> {
                             slot: s as u32,
                             first: fed as u32,
                             n: n as u32,
-                            decode: false,
+                            kind: RowKind::Prefill,
                             at: at as u32,
                         });
                         if with_last {
@@ -897,7 +1013,7 @@ impl<T: Tier0Store> Scheduler<T> {
                                 slot: s as u32,
                                 first: (fed + n) as u32,
                                 n: 1,
-                                decode: true,
+                                kind: RowKind::Decode,
                                 at: (at + n) as u32,
                             });
                         }
@@ -931,32 +1047,121 @@ impl<T: Tier0Store> Scheduler<T> {
             self.finish_doomed();
         }
 
-        // Prefill rows first, then decode rows.
-        for decode in [false, true] {
-            for p in self.planned.iter().filter(|p| p.decode == decode) {
-                let slot = &self.slots[p.slot as usize];
-                let (Some(seq), Some(req)) = (slot.seq, slot.req.as_ref()) else {
-                    return Err(internal("a planned row has no sequence"));
-                };
-                let (first, n, at) = (p.first as usize, p.n as usize, p.at as usize);
-                job.batch.push_row(
-                    p.first,
-                    &req.tokens[first..first + n],
-                    &self.kv_slots[at..at + n],
-                    self.cache.block_table(seq)?,
-                    decode,
-                )?;
-                if decode {
-                    job.sampling.push(row_sampling(req.sampling, first));
+        // Drafts, with the rows and tokens the batch has left.
+        if self.speculation.enabled {
+            let decoding = self.planned.len();
+            for k in 0..decoding {
+                let room = rows_left.min(tokens_left);
+                if room == 0 {
+                    break;
                 }
-                self.flight.push(FlightRow {
-                    slot: p.slot,
-                    n: p.n,
-                    decode,
-                });
+                let p = self.planned[(k + self.rotate) % decoding];
+                if p.kind != RowKind::Decode {
+                    continue;
+                }
+                let slot = &mut self.slots[p.slot as usize];
+                let (Some(seq), Some(req)) = (slot.seq, slot.req.as_ref()) else {
+                    continue;
+                };
+                if slot.emitted < slot.draft_again_at {
+                    continue;
+                }
+                // A chain of `k` draft rows delivers up to `k + 1` tokens, and the request may
+                // have room for fewer.
+                let most = (self.speculation.max_draft as usize)
+                    .min(room)
+                    .min((req.max_tokens - slot.emitted).saturating_sub(1) as usize)
+                    .min((self.max_context - req.tokens.len()).saturating_sub(1));
+                let mut draft = draft_for(&req.tokens, self.speculation.ngram as usize, most);
+                // A token that ends the sequence is never fed.
+                if let Some(end) = draft.iter().position(|t| self.eos.contains(t)) {
+                    draft = &draft[..end];
+                }
+                let n = draft.len();
+                if n == 0 {
+                    continue;
+                }
+                match self
+                    .cache
+                    .append(seq, draft, &mut self.kv_slots[at..at + n])
+                {
+                    Ok(()) => {
+                        for (j, &guess) in draft.iter().enumerate() {
+                            self.planned.push(Planned {
+                                slot: p.slot,
+                                first: p.first + 1 + j as u32,
+                                n: 1,
+                                kind: RowKind::Draft(guess),
+                                at: (at + j) as u32,
+                            });
+                        }
+                        slot.drafting = true;
+                        at += n;
+                        tokens_left -= n;
+                        rows_left -= n;
+                    }
+                    // No blocks to spare: the sequence decodes without a draft.
+                    Err(EngineError::KvExhausted { .. }) => {}
+                    Err(e) => tracing::error!("reserving KV slots for a draft: {e}"),
+                }
+            }
+        }
+        self.rotate = self.rotate.wrapping_add(1);
+
+        // Prefill rows first, then decode rows, each followed by its sequence's draft rows.
+        for pass in [RowKind::Prefill, RowKind::Decode] {
+            for i in 0..self.planned.len() {
+                let p = self.planned[i];
+                if p.kind != pass {
+                    continue;
+                }
+                self.write_row(job, p)?;
+                if pass == RowKind::Prefill || !self.slots[p.slot as usize].drafting {
+                    continue;
+                }
+                for j in 0..self.planned.len() {
+                    let d = self.planned[j];
+                    if d.slot == p.slot && matches!(d.kind, RowKind::Draft(_)) {
+                        self.write_row(job, d)?;
+                    }
+                }
             }
         }
         Ok(starved)
+    }
+
+    /// Appends a planned row to the batch and to the rows in flight.
+    fn write_row(&mut self, job: &mut Job, p: Planned) -> Result<()> {
+        let slot = &self.slots[p.slot as usize];
+        let (Some(seq), Some(req)) = (slot.seq, slot.req.as_ref()) else {
+            return Err(internal("a planned row has no sequence"));
+        };
+        let (first, n, at) = (p.first as usize, p.n as usize, p.at as usize);
+        let guess;
+        let tokens = match p.kind {
+            RowKind::Draft(token) => {
+                guess = [token];
+                &guess[..]
+            }
+            _ => &req.tokens[first..first + n],
+        };
+        let decode = p.kind != RowKind::Prefill;
+        job.batch.push_row(
+            p.first,
+            tokens,
+            &self.kv_slots[at..at + n],
+            self.cache.block_table(seq)?,
+            decode,
+        )?;
+        if decode {
+            job.sampling.push(row_sampling(req.sampling, first));
+        }
+        self.flight.push(FlightRow {
+            slot: p.slot,
+            n: p.n,
+            kind: p.kind,
+        });
+        Ok(())
     }
 }
 
@@ -985,6 +1190,43 @@ mod tests {
         // Another seed gives another stream.
         let same = (0..1000u64).filter(|&p| draw(1, p) == draw(2, p)).count();
         assert!(same < 5, "{same}");
+    }
+
+    #[test]
+    fn a_draft_is_what_followed_the_same_tokens_before() {
+        //            0  1  2  3  4  5  6  7  8  9
+        let tokens = [5, 6, 7, 8, 9, 1, 5, 6, 7];
+        // The last three, 5 6 7, were followed by 8 9 1 5 ...
+        assert_eq!(draft_for(&tokens, 3, 2), [8, 9]);
+        assert_eq!(draft_for(&tokens, 3, 4), [8, 9, 1, 5]);
+        // ... and by no more than what there is.
+        assert_eq!(draft_for(&tokens, 3, 50), [8, 9, 1, 5, 6, 7]);
+        assert_eq!(draft_for(&tokens, 1, 1), [8]);
+        // Never seen before: no draft.
+        assert_eq!(draft_for(&[1, 2, 3, 4], 2, 4), [] as [u32; 0]);
+        assert_eq!(draft_for(&[1, 2, 3, 1, 3], 2, 4), [] as [u32; 0]);
+        // Too short to hold the n-gram twice, and degenerate arguments.
+        assert_eq!(draft_for(&[1, 2], 2, 4), [] as [u32; 0]);
+        assert_eq!(draft_for(&[], 1, 4), [] as [u32; 0]);
+        assert_eq!(draft_for(&tokens, 0, 4), [] as [u32; 0]);
+        assert_eq!(draft_for(&tokens, 3, 0), [] as [u32; 0]);
+    }
+
+    #[test]
+    fn the_most_recent_occurrence_with_a_full_draft_wins() {
+        // 1 2 occurs at the start (followed by 3 4 5 ...), again (followed by 9 1 2), and at
+        // the end.
+        let tokens = [1, 2, 3, 4, 5, 1, 2, 9, 1, 2];
+        // One token: the most recent occurrence gives it.
+        assert_eq!(draft_for(&tokens, 2, 1), [9]);
+        assert_eq!(draft_for(&tokens, 2, 3), [9, 1, 2]);
+        // Four tokens: only the first occurrence has that many after it.
+        assert_eq!(draft_for(&tokens, 2, 4), [3, 4, 5, 1]);
+        // More than any occurrence has: the one with the most after it.
+        assert_eq!(draft_for(&tokens, 2, 9), [3, 4, 5, 1, 2, 9, 1, 2]);
+        // A run of one token drafts itself, as long as the run was.
+        assert_eq!(draft_for(&[7, 7, 7, 7, 7], 2, 2), [7, 7]);
+        assert_eq!(draft_for(&[7, 7, 7, 7, 7], 2, 4), [7, 7, 7]);
     }
 
     #[test]

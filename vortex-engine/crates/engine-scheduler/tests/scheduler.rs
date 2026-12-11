@@ -540,7 +540,6 @@ fn build_and_complete_must_alternate() {
     assert!(rig.sched.complete(&rig.job).is_err());
     assert!(rig.sched.in_flight());
     rig.job.batch.batch_id = id;
-    use engine_backend::ComputeBackend;
     rig.backend
         .execute_batch_into(&rig.job.batch, &mut rig.job.result)
         .unwrap();

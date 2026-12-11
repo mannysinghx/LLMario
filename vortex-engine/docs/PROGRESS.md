@@ -526,10 +526,46 @@ Commands are run in `vortex-engine/` on macOS 27 (Apple M4 Max), Rust 1.92.0, de
 - `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
   `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p engine-scheduler` clean;
   `cargo test --workspace`: 222 passed, 0 failed, 18 ignored.
-- Not covered yet: the engine on Metal or Vulkan (the Gate 4 test and the real-model check
-  will run it on Metal; the rings and scheduler are backend-agnostic, and a device backend's
-  restores during a batch rely on the rule in `engine-backend/src/kv.rs` that the cache never
-  touches a block named in the batch in flight).
+- The engine on Metal and Vulkan is covered by step 4's `tests/devices.rs`.
+
+**Step 4, n-gram speculation** (2026-12-11; `crates/engine-scheduler`):
+
+- `scheduler.rs`: with `speculation.enabled`, after the decode and prefill rows are planned,
+  each decoding sequence may get a draft from `draft_for` (what followed the most recent
+  earlier occurrence of its last `ngram` tokens in its own text; the occurrence with a full
+  draft after it, else the one with the most), cut before an end-of-sequence token and to what
+  the request and the batch have room for. The draft tokens are further decode rows of the
+  same batch, right after the sequence's own decode row. `complete` walks the chain: a draft
+  row counts only if it was fed the token the model chose before it; counted rows are
+  committed and their tokens delivered, the rest is `KvCache::rollback`ed. A sequence with
+  fewer than `min_acceptance_pct` of its last 16 or more draft tokens accepted stops drafting
+  for its next 32 tokens. Sampled rows use the draw of their position, so drafts are judged
+  against what sampling would have chosen. Off by default.
+- New counters: `drafted_tokens`, `accepted_draft_tokens`, `speculation_pauses`.
+- `tests/speculation.rs` (7 tests). With a scripted stand-in model whose output the test
+  predicts: a right draft delivers 9 tokens per batch (90 tokens in 10 batches, the first
+  holding the prompt, its last token and 8 draft rows); a draft right only so far keeps the
+  right part and rolls back the rest (`rolled_back == drafted - accepted`); `max_tokens` of
+  1, 2, 8, 9, 10, 11, 19, 31, a full context and an end-of-sequence token inside a chain all
+  end exactly where they do without drafts; a sequence that drafts badly pauses. With the real
+  tiny model: six requests with repeating prompts, sharing batches under cache pressure, each
+  equal to the one-token-per-batch reference (192 of 245 draft tokens accepted, 53 rolled
+  back, cache empty at the end); and sampled requests through the engine's threads.
+- `tests/devices.rs`: the engine with speculation, a shared prompt, greedy and sampled
+  requests and an NVMe tier on **CPU, Metal and Vulkan** (MoltenVK here; the Vulkan test is
+  ignored by default like the backend's). Each backend's output equals that same backend fed
+  one token per batch; blocks were spilled and restored; shutdown clean on all three.
+- `tests/zero_alloc.rs` now has speculation on inside the counted stretch (more than 20 draft
+  tokens, more than 10 rolled back): still 0 allocations on all threads, three runs.
+- The test rig (`tests/rig/mod.rs`) builds on any of the three backends (`RigOpts::backend`).
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p engine-scheduler` clean;
+  `cargo test --workspace`: 233 passed, 0 failed, 19 ignored;
+  `VORTEX_VULKAN_LOADER=/opt/homebrew/lib/libvulkan.dylib cargo test -p engine-scheduler
+  --test devices -- --ignored`: 1 passed.
+- Not measured: whether speculation makes anything faster. On the CPU backend a draft row
+  costs as much as a decode row, so it cannot; on a GPU it depends on how much of a batch's
+  cost is per row. `vortex bench` (step 6) can compare.
 
 ## In flight / interrupted
 
@@ -553,7 +589,8 @@ The approved plan, in order. A step is done when it says so here.
    execution thread fed through the two SPSC rings, sampler (greedy, temperature, top-p,
    seeded), `Engine::start` / `EngineHandle::{submit, metrics, shutdown}`, and a
    counting-allocator test of the decode loop on both threads.
-4. N-gram speculation: a draft of k tokens is checked as k + 1 decode rows of one sequence in
+4. **N-gram speculation: done** (see "Phase 4" under "Done and verified"). As planned: a
+   draft of k tokens is checked as k + 1 decode rows of one sequence in
    one batch; accepted tokens are committed, the rest rolled back. Off unless enabled, and it
    switches itself off per sequence when too few drafts are accepted. Output must be identical
    with it on or off.
