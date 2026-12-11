@@ -1,0 +1,512 @@
+//! The Metal objects the backend uses: the device, the compiled kernels, buffers, and one
+//! command buffer per batch.
+
+use super::NAME;
+use engine_core::{EngineError, Result};
+use objc2::rc::Retained;
+use objc2::runtime::ProtocolObject;
+use objc2_foundation::{NSError, NSString};
+use objc2_metal::{
+    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
+    MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary,
+    MTLResourceOptions, MTLSize,
+};
+use std::ffi::c_void;
+use std::ptr::NonNull;
+
+/// The kernels, in the order of [`KERNEL_NAMES`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Kernel {
+    Norm,
+    Rope,
+    KvStore,
+    Attention,
+    Swiglu,
+    /// Run only by this module's test of the GPU's half-float conversions.
+    #[cfg_attr(not(test), allow(dead_code))]
+    HalfSelftest,
+    GemvF32,
+    GemvF16,
+    GemvBf16,
+    GemvQ4_0,
+    GemvQ5_0,
+    GemvQ8_0,
+    GemvQ4K,
+    GemvQ6K,
+}
+
+const KERNEL_NAMES: [&str; 14] = [
+    "fused_rmsnorm_residual",
+    "rope_inplace",
+    "kv_store",
+    "paged_attention_v1",
+    "swiglu",
+    "half_selftest",
+    "fused_dequant_gemv_f32",
+    "fused_dequant_gemv_f16",
+    "fused_dequant_gemv_bf16",
+    "fused_dequant_gemv_q4_0",
+    "fused_dequant_gemv_q5_0",
+    "fused_dequant_gemv_q8_0",
+    "fused_dequant_gemv_q4_k",
+    "fused_dequant_gemv_q6_k",
+];
+
+/// The kernels' source: the files of `shaders/metal`, joined.
+pub(super) const SHADER_SOURCE: &str = concat!(
+    include_str!("../../../../shaders/metal/common.metal"),
+    include_str!("../../../../shaders/metal/rmsnorm.metal"),
+    include_str!("../../../../shaders/metal/rope.metal"),
+    include_str!("../../../../shaders/metal/fused_dequant_gemv.metal"),
+    include_str!("../../../../shaders/metal/paged_attention.metal"),
+    include_str!("../../../../shaders/metal/misc.metal"),
+);
+
+pub(super) fn fault(reason: String) -> EngineError {
+    EngineError::Backend {
+        backend: NAME,
+        reason,
+    }
+}
+
+fn describe(error: &NSError) -> String {
+    error.localizedDescription().to_string()
+}
+
+struct Pipeline {
+    state: Retained<ProtocolObject<dyn MTLComputePipelineState>>,
+    /// Threads of one SIMD group: the size of the threadgroups the kernel is dispatched with.
+    width: usize,
+}
+
+pub(super) struct Gpu {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    pipelines: Vec<Pipeline>,
+    name: String,
+    page_size: usize,
+}
+
+// SAFETY: devices, command queues and compute pipeline states are thread-safe objects (Apple's
+// Metal threading documentation); the bindings leave the auto traits off only because the
+// protocols carry no annotation. Command buffers and encoders, which are not thread-safe, live
+// in a `Pass`, which is created and finished inside one `&mut self` call of the backend.
+unsafe impl Send for Gpu {}
+// SAFETY: as above.
+unsafe impl Sync for Gpu {}
+
+impl Gpu {
+    /// The system's default GPU with the engine's kernels compiled.
+    pub(super) fn new() -> Result<Gpu> {
+        Gpu::with_source(SHADER_SOURCE)
+    }
+
+    /// As [`new`](Self::new), compiling `source`. A kernel that does not compile, or is missing
+    /// from the source, is [`EngineError::ShaderCompile`].
+    pub(super) fn with_source(source: &str) -> Result<Gpu> {
+        let device = MTLCreateSystemDefaultDevice()
+            .ok_or_else(|| EngineError::Unsupported("this machine has no Metal device".into()))?;
+        let name = device.name().to_string();
+        // Apple7 is the M1's family: the first with the SIMD-group reductions the kernels use.
+        if !device.supportsFamily(MTLGPUFamily::Apple7) {
+            return Err(EngineError::Unsupported(format!(
+                "the Metal backend needs an Apple-silicon GPU; `{name}` is not one"
+            )));
+        }
+        let queue = device
+            .newCommandQueue()
+            .ok_or_else(|| fault("the device gave no command queue".into()))?;
+
+        let options = MTLCompileOptions::new();
+        // Stated, so the language level never follows whichever SDK the build happened to use.
+        options.setLanguageVersion(MTLLanguageVersion::Version3_0);
+        // Fast math lets the compiler assume there are no NaNs and reorder sums; the backend
+        // promises to report a NaN, not to hide it.
+        #[allow(deprecated)]
+        options.setFastMathEnabled(false);
+        let library = device
+            .newLibraryWithSource_options_error(&NSString::from_str(source), Some(&options))
+            .map_err(|e| EngineError::ShaderCompile {
+                kernel: "the Metal kernel library".into(),
+                log: describe(&e),
+            })?;
+        let mut pipelines = Vec::with_capacity(KERNEL_NAMES.len());
+        for kernel in KERNEL_NAMES {
+            let function = library
+                .newFunctionWithName(&NSString::from_str(kernel))
+                .ok_or_else(|| EngineError::ShaderCompile {
+                    kernel: kernel.into(),
+                    log: "the compiled library has no such function".into(),
+                })?;
+            let state = device
+                .newComputePipelineStateWithFunction_error(&function)
+                .map_err(|e| EngineError::ShaderCompile {
+                    kernel: kernel.into(),
+                    log: describe(&e),
+                })?;
+            let width = state.threadExecutionWidth();
+            pipelines.push(Pipeline { state, width });
+        }
+        // SAFETY: `sysconf` with a valid name has no preconditions.
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
+        Ok(Gpu {
+            device,
+            queue,
+            pipelines,
+            name,
+            page_size,
+        })
+    }
+
+    pub(super) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(super) fn page_size(&self) -> usize {
+        self.page_size
+    }
+
+    /// Threads of one SIMD group of `kernel`.
+    pub(super) fn width(&self, kernel: Kernel) -> usize {
+        self.pipelines[kernel as usize].width
+    }
+
+    fn check_len(&self, len: usize) -> Result<()> {
+        let max = self.device.maxBufferLength();
+        if len > max {
+            return Err(fault(format!(
+                "a buffer of {len} bytes was asked for; `{}` allows {max}",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
+    /// A zeroed buffer of at least `len` bytes that the host and the GPU both address.
+    pub(super) fn alloc(&self, len: usize) -> Result<Buf> {
+        let len = len.max(16);
+        self.check_len(len)?;
+        let raw = self
+            .device
+            .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
+            .ok_or_else(|| fault(format!("cannot allocate a buffer of {len} bytes")))?;
+        let buf = Buf { raw, len };
+        // SAFETY: a new buffer of `len` bytes that nothing else refers to yet.
+        unsafe { std::ptr::write_bytes(buf.ptr(), 0, len) };
+        Ok(buf)
+    }
+
+    /// Makes `len` bytes of host memory at `ptr` a GPU buffer without copying them.
+    ///
+    /// # Safety
+    /// `ptr` must be page-aligned and `len` a multiple of the page size; the whole range must
+    /// stay mapped for as long as the buffer lives, readable, and writable if a kernel writes
+    /// to the buffer.
+    pub(super) unsafe fn wrap(&self, ptr: NonNull<u8>, len: usize) -> Result<Buf> {
+        if ptr.as_ptr() as usize % self.page_size != 0 || len % self.page_size != 0 || len == 0 {
+            return Err(fault(format!(
+                "memory at {ptr:p}, {len} bytes, is not whole {}-byte pages",
+                self.page_size
+            )));
+        }
+        self.check_len(len)?;
+        // SAFETY: the caller guarantees the range; no deallocator is given, so Metal never
+        // frees memory it does not own.
+        let raw = unsafe {
+            self.device
+                .newBufferWithBytesNoCopy_length_options_deallocator(
+                    ptr.cast::<c_void>(),
+                    len,
+                    MTLResourceOptions::StorageModeShared,
+                    None,
+                )
+        }
+        .ok_or_else(|| {
+            fault(format!(
+                "cannot share {len} bytes of host memory with the GPU"
+            ))
+        })?;
+        Ok(Buf { raw, len })
+    }
+
+    /// Starts a batch of kernel calls. They run in the order they are encoded.
+    pub(super) fn pass(&self) -> Result<Pass<'_>> {
+        let commands = self
+            .queue
+            .commandBuffer()
+            .ok_or_else(|| fault("the queue gave no command buffer".into()))?;
+        let encoder = commands
+            .computeCommandEncoder()
+            .ok_or_else(|| fault("the command buffer gave no compute encoder".into()))?;
+        Ok(Pass {
+            gpu: self,
+            commands,
+            encoder,
+        })
+    }
+}
+
+/// A buffer the host and the GPU both address.
+pub(super) struct Buf {
+    raw: Retained<ProtocolObject<dyn MTLBuffer>>,
+    len: usize,
+}
+
+// SAFETY: `MTLBuffer` objects are thread-safe; their contents are plain memory, and the backend
+// reads or writes them only while no kernel runs (every `Pass` is waited for before it returns).
+unsafe impl Send for Buf {}
+// SAFETY: as above.
+unsafe impl Sync for Buf {}
+
+impl Buf {
+    pub(super) fn ptr(&self) -> *mut u8 {
+        self.raw.contents().as_ptr().cast()
+    }
+
+    /// The first `count` elements as `T`.
+    ///
+    /// # Safety
+    /// No kernel may be running, no mutable view of the buffer may be alive, and `T` must be a
+    /// type every bit pattern is valid for, of alignment at most 16.
+    pub(super) unsafe fn view<T: Copy>(&self, count: usize) -> &[T] {
+        assert!(count * size_of::<T>() <= self.len);
+        // SAFETY: in bounds (checked above); the contents are page-aligned; the caller
+        // guarantees the rest.
+        unsafe { std::slice::from_raw_parts(self.ptr().cast::<T>(), count) }
+    }
+
+    /// The first `count` elements as `T`, writable.
+    ///
+    /// # Safety
+    /// As [`view`](Self::view), and no other view of the buffer may be alive.
+    #[allow(clippy::mut_from_ref)]
+    pub(super) unsafe fn view_mut<T: Copy>(&self, count: usize) -> &mut [T] {
+        assert!(count * size_of::<T>() <= self.len);
+        // SAFETY: as in `view`; exclusivity is the caller's guarantee.
+        unsafe { std::slice::from_raw_parts_mut(self.ptr().cast::<T>(), count) }
+    }
+}
+
+/// How many threads a kernel call runs.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum Grid {
+    /// One thread per point of a `(x, y, z)` grid.
+    Threads(usize, usize, usize),
+    /// One whole SIMD group per point of a `(x, y, z)` grid.
+    Groups(usize, usize, usize),
+}
+
+/// One command buffer being filled.
+pub(super) struct Pass<'a> {
+    gpu: &'a Gpu,
+    commands: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+    encoder: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+}
+
+impl Pass<'_> {
+    /// Encodes one call of `kernel`: `params` at buffer index 0, `buffers` (each with a byte
+    /// offset) at 1, 2, ...
+    pub(super) fn run<P: Copy>(
+        &self,
+        kernel: Kernel,
+        params: &P,
+        buffers: &[(&Buf, usize)],
+        grid: Grid,
+    ) {
+        let pipeline = &self.gpu.pipelines[kernel as usize];
+        self.encoder.setComputePipelineState(&pipeline.state);
+        // SAFETY: `params` is a live value of `size_of::<P>()` bytes, which Metal copies before
+        // the call returns.
+        unsafe {
+            self.encoder.setBytes_length_atIndex(
+                NonNull::from(params).cast::<c_void>(),
+                size_of::<P>(),
+                0,
+            );
+        }
+        for (i, (buffer, offset)) in buffers.iter().enumerate() {
+            assert!(*offset < buffer.len, "offset past the end of a buffer");
+            // SAFETY: the offset is inside the buffer, and the buffer outlives the command
+            // buffer: the backend owns both and waits for the pass before it returns.
+            unsafe {
+                self.encoder
+                    .setBuffer_offset_atIndex(Some(&buffer.raw), *offset, i + 1);
+            }
+        }
+        let group = MTLSize {
+            width: pipeline.width,
+            height: 1,
+            depth: 1,
+        };
+        match grid {
+            Grid::Threads(width, height, depth) => {
+                self.encoder.dispatchThreads_threadsPerThreadgroup(
+                    MTLSize {
+                        width,
+                        height,
+                        depth,
+                    },
+                    group,
+                );
+            }
+            Grid::Groups(width, height, depth) => {
+                self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize {
+                        width,
+                        height,
+                        depth,
+                    },
+                    group,
+                );
+            }
+        }
+    }
+
+    /// Submits the calls and waits for them. Returns the seconds the GPU spent.
+    pub(super) fn finish(self) -> Result<f64> {
+        self.encoder.endEncoding();
+        self.commands.commit();
+        self.commands.waitUntilCompleted();
+        if self.commands.status() == MTLCommandBufferStatus::Error {
+            let reason = self
+                .commands
+                .error()
+                .map(|e| describe(&e))
+                .unwrap_or_else(|| "no description".into());
+            return Err(fault(format!("the GPU reported an error: {reason}")));
+        }
+        Ok(self.commands.GPUEndTime() - self.commands.GPUStartTime())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::f16::{f16_to_f32, f32_to_f16};
+
+    #[test]
+    fn a_kernel_that_does_not_compile_is_an_error_naming_the_compiler_log() {
+        let err = Gpu::with_source("kernel void broken(")
+            .err()
+            .expect("must fail");
+        match err {
+            EngineError::ShaderCompile { kernel, log } => {
+                assert!(kernel.contains("library"), "{kernel}");
+                assert!(log.contains("error"), "{log}");
+            }
+            other => panic!("{other}"),
+        }
+    }
+
+    #[test]
+    fn a_missing_kernel_is_an_error_naming_it() {
+        let source = SHADER_SOURCE.replace("kernel void swiglu(", "kernel void renamed(");
+        let err = Gpu::with_source(&source).err().expect("must fail");
+        match err {
+            EngineError::ShaderCompile { kernel, .. } => assert_eq!(kernel, "swiglu"),
+            other => panic!("{other}"),
+        }
+    }
+
+    #[test]
+    fn memory_that_is_not_whole_pages_is_refused() {
+        let gpu = Gpu::new().unwrap();
+        let page = gpu.page_size();
+        let layout = std::alloc::Layout::from_size_align(2 * page, page).unwrap();
+        // SAFETY: a non-zero layout; freed below.
+        let memory = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }).unwrap();
+        // SAFETY: both ranges are inside the allocation, which outlives the (refused) buffers.
+        unsafe {
+            assert!(gpu.wrap(memory.add(8), page).is_err());
+            assert!(gpu.wrap(memory, page + 8).is_err());
+            assert!(gpu.wrap(memory, 0).is_err());
+            let ok = gpu.wrap(memory, 2 * page).unwrap();
+            assert_eq!(ok.ptr(), memory.as_ptr());
+            drop(ok);
+            std::alloc::dealloc(memory.as_ptr(), layout);
+        }
+    }
+
+    /// What the kernels rely on, measured on this GPU: the integer half decoder is exact for
+    /// all 65,536 patterns, the GPU's own half-to-float conversion agrees with it, and its
+    /// float-to-half conversion rounds to nearest, ties to even, like the host's.
+    #[test]
+    fn half_floats_convert_on_the_gpu_as_they_do_on_the_host() {
+        let gpu = Gpu::new().unwrap();
+        const N: usize = 1 << 18;
+        let input = gpu.alloc(N * 4).unwrap();
+        let exact = gpu.alloc(65536 * 4).unwrap();
+        let native = gpu.alloc(65536 * 4).unwrap();
+        let halves = gpu.alloc(N * 2).unwrap();
+        // SAFETY: fresh buffers, no kernel running.
+        let floats = unsafe { input.view_mut::<f32>(N) };
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        for (i, f) in floats.iter_mut().enumerate() {
+            *f = if i < 65536 {
+                // Every half value, and the points halfway to its neighbour (the ties).
+                let h = f16_to_f32(i as u16);
+                let next = f16_to_f32((i as u16).wrapping_add(1));
+                if i % 2 == 0 || !h.is_finite() || !next.is_finite() {
+                    h
+                } else {
+                    (f64::from(h) + f64::from(next)) as f32 / 2.0
+                }
+            } else {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                let bits = (state >> 32) as u32;
+                // Spread over the half range, with a share of arbitrary bit patterns.
+                if i % 4 == 0 {
+                    f32::from_bits(bits)
+                } else {
+                    (bits as f32 / u32::MAX as f32 - 0.5) * 2.0f32.powi((i % 40) as i32 - 24)
+                }
+            };
+        }
+        let pass = gpu.pass().unwrap();
+        pass.run(
+            Kernel::HalfSelftest,
+            &(N as u32),
+            &[(&input, 0), (&exact, 0), (&native, 0), (&halves, 0)],
+            Grid::Threads(N, 1, 1),
+        );
+        pass.finish().unwrap();
+
+        // SAFETY: the pass has finished.
+        let (exact, native, halves) = unsafe {
+            (
+                exact.view::<u32>(65536),
+                native.view::<u32>(65536),
+                halves.view::<u16>(N),
+            )
+        };
+        let same = |a: f32, b: f32| a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan());
+        for h in 0..=u16::MAX {
+            let want = f16_to_f32(h);
+            let (e, n) = (
+                f32::from_bits(exact[h as usize]),
+                f32::from_bits(native[h as usize]),
+            );
+            assert!(same(e, want), "integer decoder: half {h:#06x} gave {e:e}");
+            assert!(
+                same(n, want),
+                "the GPU's conversion: half {h:#06x} gave {n:e}"
+            );
+        }
+        let mut checked = 0;
+        for (i, (&f, &got)) in floats.iter().zip(halves).enumerate() {
+            if f.is_nan() {
+                assert!(
+                    f16_to_f32(got).is_nan(),
+                    "element {i}: NaN became {got:#06x}"
+                );
+                continue;
+            }
+            assert_eq!(got, f32_to_f16(f), "element {i}: {f:e}");
+            checked += 1;
+        }
+        assert!(checked > N * 9 / 10);
+    }
+}

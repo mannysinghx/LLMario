@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Compares vortex-engine's CPU backend with llama.cpp on a real model file, by hand.
+"""Compares a vortex-engine backend (the CPU reference by default) with llama.cpp on a real model file, by hand.
 
 Not part of CI: it needs a model file and llama.cpp (llama-server, llama-tokenize) on the PATH.
 
     scripts/compare-llamacpp.py --model <file.gguf> [--port 18177] [--predict 24]
-        [--simd neon|scalar] [--kv f16|f32]
+        [--simd neon|scalar] [--kv f16|f32] [--backend cpu|metal]
 
 Start the reference first, on the same model:
 
@@ -86,10 +86,10 @@ def reference(port, tokens, predict, top):
     return steps
 
 
-def ours(binary, model, tokens, predict, top, simd, kv):
+def ours(binary, model, tokens, predict, top, simd, kv, backend):
     out = subprocess.run(
         [binary, "--model", model, "--tokens", ",".join(map(str, tokens)),
-         "--predict", str(predict), "--top", str(top), "--simd", simd, "--kv", kv],
+         "--predict", str(predict), "--top", str(top), "--simd", simd, "--kv", kv, "--backend", backend],
         check=True, capture_output=True, text=True,
     ).stdout
     steps = []
@@ -108,6 +108,7 @@ def main():
     parser.add_argument("--top", type=int, default=5)
     parser.add_argument("--simd", default="neon")
     parser.add_argument("--kv", default="f16", choices=["f16", "f32"])
+    parser.add_argument("--backend", default="cpu", choices=["cpu", "metal"])
     parser.add_argument("--tolerance", type=float, default=0.02)
     args = parser.parse_args()
 
@@ -120,7 +121,7 @@ def main():
     for prompt in PROMPTS:
         tokens = post(args.port, "/tokenize", {"content": prompt, "add_special": True})["tokens"]
         want = reference(args.port, tokens, args.predict, args.top)
-        got = ours(str(binary), args.model, tokens, args.predict, args.top, args.simd, args.kv)
+        got = ours(str(binary), args.model, tokens, args.predict, args.top, args.simd, args.kv, args.backend)
         # The reference stops at an end-of-text token (reporting it or not, by version); this
         # engine's example program has no stop rule. Compare the steps the reference took.
         want_ids = [s[0] for s in want]

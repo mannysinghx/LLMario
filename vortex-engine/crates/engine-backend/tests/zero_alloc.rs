@@ -1,6 +1,7 @@
 //! Invariant 1 for the execution side: no allocation in the per-token loop.
 //!
-//! A counting global allocator is armed while the CPU backend and the real cache run what the
+//! A counting global allocator is armed while a backend (the CPU reference, and Metal on macOS)
+//! and the real cache run what the
 //! decode loop runs: reserving slots, building a recycled batch, executing prefill chunks and
 //! decode rows, committing, housekeeping, and conversations leaving and coming back through the
 //! NVMe tier. One allocation anywhere fails the test.
@@ -9,7 +10,7 @@ mod common;
 
 use common::*;
 use engine_backend::cpu::{CpuBackend, SimdLevel};
-use engine_backend::{BackendOptions, ComputeBackend, KvDtype};
+use engine_backend::{BackendOptions, ComputeBackend, HostKvStore, KvDtype};
 use engine_core::ModelArch;
 use engine_weights::Dtype;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -58,20 +59,45 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-fn run(level: SimdLevel, dtype: Dtype, kv: KvDtype) {
-    let model = write_gguf(&TinySpec::small(ModelArch::Qwen25, dtype));
-    let weights = Arc::new(model.open());
-    let opts = BackendOptions {
+fn options(kv: KvDtype) -> BackendOptions {
+    BackendOptions {
         block_tokens: 16,
         kv_dtype: kv,
         max_batch_tokens: 64,
         max_batch_rows: 4,
         max_context: 200,
-    };
-    let mut be = CpuBackend::with_simd(weights, opts, level).unwrap();
+    }
+}
+
+fn cpu(level: SimdLevel, dtype: Dtype, kv: KvDtype) -> u64 {
+    let model = write_gguf(&TinySpec::small(ModelArch::Qwen25, dtype));
+    let mut be = CpuBackend::with_simd(Arc::new(model.open()), options(kv), level).unwrap();
     let block_bytes = be.kv_layout().block_bytes();
     be.alloc_kv_pool(12, block_bytes).unwrap();
-    let mut rig = CacheRig::new(be.kv_store().unwrap(), block_bytes, kv, &RigOpts::default());
+    let store = be.kv_store().unwrap();
+    run(&mut be, store, block_bytes, kv, &model)
+}
+
+#[cfg(target_os = "macos")]
+fn metal(dtype: Dtype, kv: KvDtype) -> u64 {
+    use engine_backend::metal::MetalBackend;
+    let model = write_gguf(&TinySpec::for_dtype(ModelArch::Qwen25, dtype));
+    let mut be = MetalBackend::new(Arc::new(model.open()), options(kv)).unwrap();
+    let block_bytes = be.kv_layout().block_bytes();
+    be.alloc_kv_pool(12, block_bytes).unwrap();
+    let store = be.kv_store().unwrap();
+    run(&mut be, store, block_bytes, kv, &model)
+}
+
+/// The loop, on a backend whose pool of 12 slots exists. Returns the allocations it made.
+fn run(
+    be: &mut dyn ComputeBackend,
+    store: HostKvStore,
+    block_bytes: usize,
+    kv: KvDtype,
+    model: &TinyModel,
+) -> u64 {
+    let mut rig = CacheRig::new(store, block_bytes, kv, &RigOpts::default());
 
     // Everything the loop will need is made before the counter is armed.
     let mut rng = Rng::new(77);
@@ -80,7 +106,7 @@ fn run(level: SimdLevel, dtype: Dtype, kv: KvDtype) {
     // Warm-up, unarmed: one conversation, so lazily initialised state (thread-locals of the
     // I/O threads' wake-ups, for example) exists.
     let (seq, matched) = rig.begin(&prompts[0]);
-    rig.feed_prompt(&mut be, seq, &prompts[0], matched, 32);
+    rig.feed_prompt(be, seq, &prompts[0], matched, 32);
     rig.cache.release(seq).unwrap();
     rig.cache.wait_io().unwrap();
 
@@ -93,13 +119,13 @@ fn run(level: SimdLevel, dtype: Dtype, kv: KvDtype) {
         let (pa, pb) = (&prompts[round % 3], &prompts[(round + 1) % 3]);
         let (a, ma) = rig.begin(pa);
         let (b, mb) = rig.begin(pb);
-        rig.feed_prompt(&mut be, a, pa, ma, 24);
-        rig.feed_prompt(&mut be, b, pb, mb, 24);
+        rig.feed_prompt(be, a, pa, ma, 24);
+        rig.feed_prompt(be, b, pb, mb, 24);
         for _ in 0..12 {
             let (ta, tb) = ([stream[next]], [stream[next + 1]]);
             next = (next + 2) % 398;
             rig.step(
-                &mut be,
+                be,
                 &[
                     RigRow {
                         seq: a,
@@ -124,20 +150,38 @@ fn run(level: SimdLevel, dtype: Dtype, kv: KvDtype) {
     ARMED.with(|a| a.set(false));
 
     let allocations = ALLOCATIONS.with(Cell::get);
+    ALLOCATIONS.with(|n| n.set(0));
     let stats = rig.cache.stats();
-    assert_eq!(
-        allocations, 0,
-        "{allocations} allocations in {steps} decode steps"
-    );
     // The loop did what it claims to cover.
     assert_eq!(steps, 108);
     assert!(stats.prefix_hit_blocks >= 20, "{stats:?}");
     assert!(stats.spilled >= 4 && stats.restored >= 4, "{stats:?}");
-    ALLOCATIONS.with(|n| n.set(0));
+    allocations
 }
 
+// One test, because the counter is per thread and the allocator is the whole binary's.
 #[test]
 fn the_decode_loop_allocates_nothing() {
-    run(SimdLevel::Scalar, Dtype::Q8_0, KvDtype::F16);
-    run(SimdLevel::best(), Dtype::F32, KvDtype::F32);
+    assert_eq!(cpu(SimdLevel::Scalar, Dtype::Q8_0, KvDtype::F16), 0);
+    assert_eq!(cpu(SimdLevel::best(), Dtype::F32, KvDtype::F32), 0);
+
+    // On Metal the counter sees the Rust side of the loop: filling the shared buffers and
+    // encoding the kernels. (What the Metal framework itself allocates for a command buffer
+    // goes straight to the system allocator; invariant 1 is about this engine's code.)
+    //
+    // In a build with debug assertions the Objective-C bindings check the type signature of
+    // every message they send, and that check allocates: a few allocations per kernel call,
+    // none of them the engine's. So the count is asserted only without debug assertions, which
+    // is how the engine is built to run; the local CI runs this test in a release build too.
+    #[cfg(target_os = "macos")]
+    for (dtype, kv) in [(Dtype::Q8_0, KvDtype::F16), (Dtype::Q4_K, KvDtype::F32)] {
+        let allocations = metal(dtype, kv);
+        if cfg!(debug_assertions) {
+            println!(
+                "metal, {dtype}: {allocations} allocations, all in the bindings' debug checks"
+            );
+        } else {
+            assert_eq!(allocations, 0, "metal, {dtype}");
+        }
+    }
 }

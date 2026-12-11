@@ -2,6 +2,8 @@
 //!
 //! - [`cpu::CpuBackend`]: the reference. Plain scalar Rust or NEON, chosen when it is built.
 //!   Every other backend is tested against it.
+//! - [`metal::MetalBackend`] (macOS): Apple-silicon GPUs. The KV pool and the model file are
+//!   shared with the GPU without a copy.
 //!
 //! A backend runs the forward pass of a dense Llama-3 or Qwen-2.5 model
 //! ([`model::ModelWeights`]) over an [`ExecutionBatch`]: it writes each token's keys and values
@@ -25,10 +27,13 @@
 //!
 //! [`logits`](ComputeBackend::logits) is also new, for tests and for samplers other than greedy.
 
+mod batch;
 pub mod cpu;
 pub mod dequant;
 pub mod f16;
 pub mod kv;
+#[cfg(target_os = "macos")]
+pub mod metal;
 pub mod model;
 pub mod rope;
 
@@ -53,7 +58,7 @@ pub struct FenceId(pub u64);
 
 /// What a backend is built for. Every buffer the decode loop uses is sized from these when the
 /// backend is created, and a batch that exceeds them is refused.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BackendOptions {
     /// Tokens per KV block: 16 or 32. Must match the cache's.
     pub block_tokens: u32,

@@ -1,1 +1,11 @@
-Metal kernels (`.metal`): `paged_attention`, `fused_dequant_gemv`, `rmsnorm`, `rope`. Empty until Phase 3.
+Metal kernels (`.metal`), joined in the order below and compiled at start-up by
+`crates/engine-backend/src/metal/gpu.rs` as one library:
+
+- `common.metal`: byte loads and the exact half-float decoder
+- `rmsnorm.metal`: `fused_rmsnorm_residual`
+- `rope.metal`: `rope_inplace`
+- `fused_dequant_gemv.metal`: `fused_dequant_gemv_<format>` for f32, f16, bf16, q4_0, q5_0, q8_0, q4_K, q6_K
+- `paged_attention.metal`: `paged_attention_v1`
+- `misc.metal`: `kv_store`, `swiglu`, and `half_selftest` (run by a test only)
+
+Each reproduces the arithmetic of the CPU reference backend; `tests/metal_parity.rs` compares them.

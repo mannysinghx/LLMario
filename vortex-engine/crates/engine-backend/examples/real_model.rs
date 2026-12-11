@@ -3,7 +3,7 @@
 //! ```text
 //! cargo run --release -p engine-backend --example real_model -- \
 //!     --model <file.gguf> --tokens 1,2,3 [--predict 16] [--top 5] [--simd scalar|neon]
-//!     [--kv f16|f32] [--info]
+//!     [--kv f16|f32] [--backend cpu|metal] [--info]
 //! ```
 //!
 //! The prompt is given as token ids (from `llama-tokenize --ids`, for example), so no tokenizer
@@ -12,7 +12,7 @@
 //! `--info` prints the model's configuration and the format of every matrix, and stops.
 
 use engine_backend::cpu::{CpuBackend, SimdLevel};
-use engine_backend::{BackendOptions, ComputeBackend, KvDtype, ModelWeights};
+use engine_backend::{BackendOptions, ComputeBackend, KvDtype, KvLayout, ModelWeights};
 use engine_proto::{ExecutionBatch, ExecutionResult};
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -27,6 +27,7 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (mut model, mut tokens, mut predict, mut top) = (None, Vec::new(), 16usize, 5usize);
     let (mut simd, mut info, mut kv) = (SimdLevel::best(), false, KvDtype::F16);
+    let mut which = String::from("cpu");
     let mut i = 0;
     while i < args.len() {
         let value = |i: usize| {
@@ -61,6 +62,7 @@ fn main() {
                     _ => fail("--kv takes f16 or f32"),
                 }
             }
+            "--backend" => which = value(i).clone(),
             "--info" => {
                 info = true;
                 i += 1;
@@ -95,18 +97,29 @@ fn main() {
         max_batch_rows: 1,
         max_context: context,
     };
-    let mut backend =
-        CpuBackend::with_simd(weights, opts, simd).unwrap_or_else(|e| fail(&e.to_string()));
+    let block_bytes = KvLayout::for_model(weights.config(), block, kv)
+        .unwrap_or_else(|e| fail(&e.to_string()))
+        .block_bytes();
+    let mut backend: Box<dyn ComputeBackend> = match which.as_str() {
+        "cpu" => {
+            let backend =
+                CpuBackend::with_simd(weights, opts, simd).unwrap_or_else(|e| fail(&e.to_string()));
+            eprintln!("backend: cpu ({})", backend.simd_level().name());
+            Box::new(backend)
+        }
+        #[cfg(target_os = "macos")]
+        "metal" => {
+            let backend = engine_backend::metal::MetalBackend::new(weights, opts)
+                .unwrap_or_else(|e| fail(&e.to_string()));
+            eprintln!("backend: metal ({})", backend.device_name());
+            Box::new(backend)
+        }
+        other => fail(&format!("no backend `{other}` in this build")),
+    };
     let blocks = context.div_ceil(block as usize);
-    let block_bytes = backend.kv_layout().block_bytes();
     backend
         .alloc_kv_pool(blocks, block_bytes)
         .unwrap_or_else(|e| fail(&e.to_string()));
-    eprintln!(
-        "backend: {} ({})",
-        backend.name(),
-        backend.simd_level().name()
-    );
 
     // One sequence in slots 0, 1, 2, ...: block i is slot i.
     let table: Vec<u32> = (0..blocks as u32).collect();

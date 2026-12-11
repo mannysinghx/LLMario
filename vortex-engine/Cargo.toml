@@ -36,6 +36,15 @@ crossbeam-utils = "0.8.23"
 io-uring = "0.7.17"
 libc = "0.2.191"
 memmap2 = "0.9.12"
+# The Metal bindings (macOS only). objc2 and objc2-foundation are what objc2-metal's own API is
+# written in terms of (object references, NSString, NSError). All three: MIT.
+objc2 = "0.6.5"
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSError"] }
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+  "std", "block2", "objc2-core-foundation", "MTLDevice", "MTLBuffer", "MTLResource", "MTLAllocation", "MTLLibrary", "MTLCommandQueue",
+  "MTLCommandBuffer", "MTLCommandEncoder", "MTLComputeCommandEncoder", "MTLComputePipeline",
+  "MTLTypes",
+] }
 safetensors = "0.8.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"

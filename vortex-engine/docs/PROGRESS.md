@@ -8,21 +8,19 @@ are logged in the repository's [docs/OPS_LOG.md](../../docs/OPS_LOG.md).
 "Standalone workspace"). It is not a member of the root workspace and shares no code with the
 existing engine under `crates/engine/`; two files were ported from it by copying (see Phase 1).
 
-## Where it stopped (2026-12-10, after Phase 2)
+## Where it stopped (2026-12-10 late evening, inside Phase 3)
 
-- Branch `claude/vortex-engine-llm-inference-d56b96`, based on `main` 9664ee1. **Phase 2 goes to
-  origin** (owner, 2026-12-10: "Yes, test and push"): 82ede8f (the code), 6f0d397 (documents and
-  `scripts/mutation-check.py`) and the commit that carries this record (documents only). The push
-  happens only after `scripts/ci-local.sh` and `vortex-engine/scripts/ci-local.sh` both pass on
-  that last commit; `git rev-parse origin/claude/vortex-engine-llm-inference-d56b96` equal to the
-  local head means it happened (before it, origin was at 80106f0, Phase 1). No pull request is
-  open, and the branch is not merged into `main`.
-- **Phase 1 is done and Gate 1 passes. Phase 2 is done and Gate 2 passes** on macOS and Linux.
-  The Linux CI leg proves it with the thread-pool I/O engine; the `io_uring` engine's four tests
-  passed in a separate container run with Docker's seccomp profile off (see "Gate 2" below and
-  "Open findings" 1).
-- Nothing uncommitted. Phase 3 has not been started and needs the owner's go-ahead. The build
-  image is detached.
+- Branch `claude/vortex-engine-llm-inference-d56b96`, based on `main` 9664ee1. Origin has
+  Phases 1 and 2 (74bff0a, pushed 2026-12-10 about 22:20 PST after both CI scripts passed on
+  it). **Phase 3 is local only**: three commits on top of 74bff0a (the CPU reference; the
+  llama.cpp check; the Metal backend with this record). Nothing of Phase 3 is pushed, and a
+  push needs the owner's word. No pull request is open; the branch is not merged into `main`.
+- **Phase 3 is in progress** (owner, 2026-12-10: "Yes, start Phase 3"). Done: the
+  `ComputeBackend` trait, the CPU reference (scalar and NEON), its integration with the Phase 2
+  cache, the check against llama.cpp on two real models, and the Metal backend with its parity
+  tests. **Not done: the Vulkan backend, AVX-512, the Phase 3 mutation check, and a CI run on
+  the Phase 3 commits.** Gate 3 therefore does not pass yet: it needs Vulkan.
+- Nothing uncommitted at this commit. The build image is **attached** (since 22:59 PST).
 
 ## Done and verified
 
@@ -220,9 +218,102 @@ ok, bans ok, sources ok, 106 third-party packages. The six crates this phase use
 0.7.17, `libc` 0.2.191 (all MIT OR Apache-2.0), `tracing` 0.1.44 (MIT). Advisories fail: see
 "Open findings" 2.
 
+### Phase 3: compute backends (in progress)
+
+All in `crates/engine-backend` and `shaders/metal`. Commands are run in `vortex-engine/`, on
+macOS 27.0.1 (Apple M4 Max), Rust 1.92.0, debug build unless it says release.
+
+**The trait** (`src/lib.rs`). §5.3's five methods with their names and arguments, plus
+`read_kv_block_async` (device to host: settles former finding 6), `copy_kv_slot` (copy-on-write
+of a tail block), `execute_batch_into` (what the decode loop calls: `execute_batch` returns a
+fresh result, which is an allocation per call) and `logits`. The two raw-pointer copies are
+`unsafe fn`. `BackendOptions` fixes block size, KV element type and the largest batch, row
+count and context, and every buffer is sized from it when a backend is built.
+
+**The CPU reference** (`src/cpu`). One thread, `f32` activations, keys and values stored as
+half floats (default) or `f32`. Kernels: plain Rust in index order (`SimdLevel::Scalar`) or
+NEON (`SimdLevel::Neon`, the default on aarch64); asking for a level the build lacks is an
+error. Weight formats: f32, f16, bf16, q4_0, q5_0, q8_0, q4_K, q6_K; any other is refused by
+name when the model is opened. **bf16 and q5_0 are two more than the plan listed**: bf16 is
+what Hugging Face Llama and Qwen safetensors files use, and q5_0 is what llama.cpp's Q4_K_M
+falls back to for rows that are not a multiple of 256 (133 of the 170 matrices of
+Qwen2.5-0.5B-Instruct Q4_K_M). Models: dense Llama-3 and Qwen-2.5, from GGUF or from
+safetensors with `config.json`; rotary pairing follows the source (GGUF `llama` adjacent pairs,
+GGUF `qwen2` and safetensors half-split). Greedy argmax only; a NaN logit is an error.
+
+Proof, `cargo test -p engine-backend`:
+
+- `tests/cpu_reference.rs` (10 tests): against a second implementation written for the tests
+  (`tests/common`, `Oracle`: `f64`, no KV cache, everything recomputed for every token, its own
+  rotary angles). Every weight format and both families, both KV element types, block sizes 16
+  and 32, both file formats, tied output. Largest logit difference 1.4e-4 with half-float keys
+  and values and 2.2e-6 with `f32` (tolerances 1e-3 and 1e-4; one more token moves the logits
+  by 0.3 to 3.8). A prompt fed whole, in chunks or token by token leaves the same bytes in the
+  pool and the same logits, bit for bit. Rows of a batch do not affect each other, bit for bit.
+- `tests/kv_integration.rs` (5 tests): through the real `engine_kv::KvCache`. A 48-token
+  prompt shared by four requests is computed once; forks copy their tail; blocks that went to
+  the NVMe tier and came back give bit-identical logits; two conversations take turns through
+  NVMe under tight watermarks.
+- `tests/refusals.rs` (3 tests): every refusal and its message.
+- `tests/zero_alloc.rs`: a counting allocator around 108 decode steps with prefill chunks,
+  prefix hits, spills and restores: 0 allocations on the CPU backend.
+
+**Against llama.cpp on real files** (by hand; `scripts/compare-llamacpp.py`, which documents
+the reference set-up, and `examples/real_model.rs`). llama.cpp build 11146 from Homebrew, four
+prompts, 25 greedy steps each, 2026-12-10:
+
+| model | generated tokens | largest log-probability difference, `f32` KV | half-float KV |
+| :--- | :--- | :--- | :--- |
+| SmolLM2-1.7B-Instruct Q4_K_M (GGUF `llama`; q4_K, q6_K) | identical | 0.0004 | 0.006 |
+| Qwen2.5-0.5B-Instruct Q4_K_M (GGUF `qwen2`; q5_0, q8_0, q4_K, q6_K) | identical | 0.0006 | 0.014 |
+
+This is what validates the weight decoders and the rotary conventions, which the oracle shares
+with the backend. It needed llama.cpp set to avoid its own rounding: its CPU path rounds
+activations to 8 bits (differences up to about 1), and its GPU path decodes weights to half
+floats when a graph has several tokens (up to 0.09), so the reference runs with
+`-ngl 99 -np 1 -b 64 -ub 1 -fa off -ctk f32 -ctv f32`.
+
+**The Metal backend** (`src/metal`, `shaders/metal/*.metal`; macOS only). The kernels are
+compiled from source when the backend is built (`EngineError::ShaderCompile` if that fails):
+`fused_rmsnorm_residual`, `rope_inplace`, `fused_dequant_gemv_<format>` for the eight formats,
+`paged_attention_v1`, and `kv_store` and `swiglu`. The model file's mapping is the weights
+buffer and the KV pool is a host allocation that is also the GPU's buffer (shared storage, no
+copy), so the cache's tier-0 store is the same `HostKvStore` as on the CPU backend. Embedding
+lookup and the argmax run on the host over shared buffers. Fast math is off, so a NaN reaches
+the logits and is reported.
+
+Proof:
+
+- `cargo test -p engine-backend --lib metal` (4 tests): a kernel that does not compile and a
+  kernel missing from the source are `ShaderCompile` errors naming it; memory that is not whole
+  pages is refused; on this GPU the shader's integer half decoder, the GPU's own half
+  conversion and its float-to-half rounding agree with the host's for all 65,536 halves, every
+  tie, and 262,144 floats.
+- `cargo test -p engine-backend --test metal_parity` (9 tests): Metal and the CPU reference
+  run the same batches into their own pools; after every batch the logits of every decode row,
+  the chosen tokens and the keys and values just stored are compared. Every weight format,
+  both families, both KV element types, block sizes 16 and 32, safetensors, contexts up to the
+  128th position, batches mixing prefill and decode rows, the real cache with NVMe spill and
+  restore, and blocks copied in by the host. **Largest logit difference: 6.6e-6 with `f32` keys
+  and values (bound 1e-4), 5.2e-4 with half floats (bound 1e-3, the gate's).**
+- `cargo test --release -p engine-backend --test zero_alloc`: 0 allocations in the Metal
+  decode loop. In a debug build the Objective-C bindings check every message's signature and
+  that check allocates, so the Metal count is asserted in release builds only.
+- Real files, `VORTEX_TEST_MODEL=<file> cargo test --release -p engine-backend --test
+  real_model_parity -- --ignored --nocapture` (every logit, 13 steps): with `f32` keys and
+  values 9.9e-5 (SmolLM2-1.7B) and 4.4e-5 (Qwen2.5-0.5B); with half floats 3.2e-3 and 5.5e-3,
+  same token chosen at every step. See finding 10.
+- Whole workspace, this commit's tree: `cargo fmt --all -- --check` clean,
+  `cargo clippy --workspace --all-targets -- -D warnings` clean, `cargo test --workspace`
+  175 passed, 0 failed, 1 ignored (the real-model test), `cargo doc` clean. **Not yet run on
+  Linux, and neither CI script has run on a Phase 3 commit.**
+
 ## In flight / interrupted
 
-Nothing.
+Phase 3, between the Metal backend (committed) and the Vulkan backend (not started). Nothing is
+half-written. Approved by the owner for Phase 3 and not yet done: building a Linux CI image with
+Mesa's software Vulkan driver and a GLSL compiler, and `brew install molten-vk vulkan-loader`.
+Already done under the same approval: the Qwen2.5-0.5B GGUF download (see "How to resume").
 
 ## Open findings and decisions (the owner decides each)
 
@@ -257,19 +348,40 @@ Nothing.
    `(seq_id, token)` but the batch carries nothing to name a sequence, so the id is defined as
    the row's index in the batch (`engine-proto/src/batch.rs`, module documentation). The
    scheduler maps rows to sequences.
-6. **`ComputeBackend` cannot copy a block from device to host** (medium; Phase 3 plan). §5.3
-   has `copy_kv_block_async` from host RAM to a device slot only. Moving a VRAM block down to
-   tier 1 needs the other direction. `engine-kv`'s seam is `Tier0Store` (`engine-kv/src/pool.rs`:
-   `upload`, `download`, `copy`, `host_ptr`, all synchronous for now); Phase 3 has to add a
-   download to the trait or leave VRAM blocks out of demotion.
+6. **Settled in Phase 3**: the trait has `read_kv_block_async` (device to host).
 7. **Minimum Rust version is declared, not tested** (low). `rust-version = "1.85"`; no 1.85
    toolchain is installed, CI uses 1.100.1 and the working tree 1.92.0. Either install 1.85 and
    add a leg, or raise the declared version.
-8. **Phase 3: hardware for Gate 3** (was item 4). No Vulkan GPU and no x86 machine is available.
-   Software Vulkan in a Linux container should be able to prove numerical parity but not speed
-   (not tried). Whether AVX-512 code can be run at all on this Mac is unchecked.
+8. **Phase 3: hardware for Gate 3** (open). No Vulkan GPU and no x86 machine is available.
+   The plan the owner approved: prove the Vulkan backend on Mesa's software driver in a Linux
+   container and on MoltenVK on this Mac (numbers, not speed; neither has a separate transfer
+   queue, so that path will be written but not run). Whether Mesa's software driver exists for
+   arm64 in the CI image, and whether Docker's emulation can run AVX-512, are both unchecked;
+   if AVX-512 cannot be run it is deferred, not shipped unrun.
 9. **Phase 4: n-gram speculation** (was item 5). `docs/engine/ROADMAP.md` records +225 % on
    quoting and -10 % elsewhere, so "only behind an acceptance gate"; `CLAUDE.md` has no gate.
+
+10. **Half-float keys and values on real models: backends differ by more than 1e-3** (medium;
+    the owner decides what Gate 3 asks). On the two-layer test models Metal is within 5.2e-4 of
+    the CPU reference, inside the gate's 1e-3. On real models with the default half-float
+    storage the largest logit difference is 3.2e-3 (SmolLM2-1.7B, 24 layers) and 5.5e-3
+    (Qwen2.5-0.5B), with the same token chosen at every step; with `f32` storage it is 1e-4.
+    Cause: rounding to a half float is a step function, so a value that two backends compute
+    one `f32` bit apart is now and then stored one half-float step apart, and 24 layers
+    accumulate those. It is a property of half-float storage, not of Metal: the same storage
+    moves the CPU backend's own log-probabilities by 0.006 to 0.014 against llama.cpp. Options:
+    keep half floats as the default and read the gate as written, on the parity tests (what is
+    implemented); or make `f32` the default (twice the KV memory); or state the gate for real
+    models as 1e-3 with `f32` storage and a looser bound with half floats.
+11. **Metal kernels are correct, not fast** (medium; performance work, not gate work).
+    `fused_dequant_gemv` uses one thread per output element and decodes the weight row again
+    for every token of a prefill batch; f32/f16/bf16 weights are read a byte at a time so an
+    unaligned tensor needs no special case; attention recomputes each score in its second
+    pass. No speed number has been measured or is claimed.
+12. **`objc2` and `objc2-foundation`, and two features of `objc2-metal`** (low; for the
+    record). The plan named the two crates; `block2` and `objc2-core-foundation` came in as
+    `objc2-metal` features that the no-copy buffer call and the GPU timestamps need. All MIT.
+    cargo-deny has not been run on the new `Cargo.lock`.
 
 ## How Phase 2 reads the specification where it is silent
 
@@ -315,13 +427,17 @@ Nothing.
 
 ## Next steps, in order
 
-1. Owner: findings 1 (an `io_uring` leg in CI), 2 and 4 above; whether and when this branch goes
-   to `main`.
-2. Phase 3 (`engine-backend`) only on the owner's go-ahead, and per `CLAUDE.md` §8 "Plan First":
-   outline the files and confirm the traits before writing code. Settle findings 6 and 8 in that
-   plan. Starting points: `ComputeBackend` as in §5.3; `engine_kv::Tier0Store` is what a backend's
-   KV pool has to implement; `engine_proto::ExecutionBatch::rows` is how a backend walks a batch.
-3. Gate 3: Metal and Vulkan outputs within 1e-3 of the CPU reference.
+1. Vulkan backend (`src/vulkan`, `shaders/vulkan/*.comp`): `ash` and `gpu-allocator`, GLSL
+   compiled to SPIR-V, a device-memory KV pool with a staging buffer and fences, its own
+   `Tier0Store`; a warning when the device has no separate transfer queue. First: build the CI
+   image with Mesa's software driver and check it exists for arm64 (if not, stop and report);
+   `brew install molten-vk vulkan-loader`. Parity tests like `tests/metal_parity.rs`.
+2. AVX-512: check once whether it can be run here; if not, defer and record.
+3. Extend `scripts/mutation-check.py` to Phase 3; add the Vulkan leg and the release run of
+   `zero_alloc` to `scripts/ci-local.sh`; cargo-deny on the new `Cargo.lock`.
+4. Both CI scripts on the last commit, the privacy scan, then ONE push proposal to the owner.
+5. Owner: findings 1, 2, 4, 7, 10; whether and when this branch goes to `main`.
+6. Phase 4 only on the owner's go-ahead.
 
 ## How to resume
 
@@ -348,7 +464,19 @@ git archive <commit> vortex-engine | docker run --rm -i --network none \
 scripts/mutation-check.py                     # about 5 minutes; the tree must be clean afterwards
 cargo deny --manifest-path Cargo.toml --config ../deny.toml check advisories licenses bans sources
 cargo run --release -p engine-kv --example spill_bench -- --dir <a directory on the drive to measure>
+# Phase 3 extras
+cargo test --release -p engine-backend --test zero_alloc     # the Metal count is asserted in release
+VORTEX_TEST_MODEL=<file.gguf> cargo test --release -p engine-backend \
+    --test real_model_parity -- --ignored --nocapture       # Metal against CPU on a real file
+cargo build --release -p engine-backend --example real_model
+scripts/compare-llamacpp.py --model <file.gguf> --kv f32 [--backend metal]   # needs llama-server; see its header
 ```
 
-Inputs: none outside the repository. Every model and tokenizer file the tests use is generated by
-the tests in a temporary directory.
+Inputs: the tests need none outside the repository; every model and tokenizer file they use is
+generated in a temporary directory. The two by-hand checks on real files used (not in the
+repository, and not needed by CI): SmolLM2-1.7B-Instruct Q4_K_M, a file that was already on the
+external drive, and `qwen2.5-0.5b-instruct-q4_k_m.gguf` from Hugging Face
+`Qwen/Qwen2.5-0.5B-Instruct-GGUF` (491,400,032 bytes, SHA-256
+`74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db`), kept in `vortex-models/`
+under the external drive's downloads folder. Any GGUF of a dense Llama or Qwen2 model in the
+eight supported formats will do.

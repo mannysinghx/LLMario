@@ -27,6 +27,7 @@ mod ops;
 
 pub use ops::SimdLevel;
 
+use crate::batch::{check_batch, check_slot};
 use crate::dequant::dequantize_row;
 use crate::f16::{f16_bytes_to_f32, f32_to_f16_bytes};
 use crate::kv::{HostKvStore, KvDtype, KvLayout, SharedPool};
@@ -179,55 +180,8 @@ impl CpuBackend {
 
     fn check_slot(&self, slot: u32, len: usize) -> Result<&SharedPool> {
         let pool = self.pool()?;
-        if slot >= pool.slots() || len > pool.slot_bytes() {
-            return Err(EngineError::Protocol(format!(
-                "block copy of {len} bytes for slot {slot}: the pool has {} slots of {} bytes",
-                pool.slots(),
-                pool.slot_bytes()
-            )));
-        }
+        check_slot(slot, len, pool.slots(), pool.slot_bytes())?;
         Ok(pool)
-    }
-
-    /// Checks everything about a batch that the forward pass indexes with.
-    fn check_batch(&self, batch: &ExecutionBatch, pool: &SharedPool) -> Result<()> {
-        batch.validate(self.opts.block_tokens)?;
-        let bad = |reason: String| Err(EngineError::Protocol(format!("execution batch: {reason}")));
-        if batch.num_tokens() > self.opts.max_batch_tokens {
-            return bad(format!(
-                "{} tokens, the backend was built for {}",
-                batch.num_tokens(),
-                self.opts.max_batch_tokens
-            ));
-        }
-        if batch.num_rows() > self.opts.max_batch_rows {
-            return bad(format!(
-                "{} rows, the backend was built for {}",
-                batch.num_rows(),
-                self.opts.max_batch_rows
-            ));
-        }
-        if let Some(len) = batch
-            .context_lens
-            .iter()
-            .find(|&&len| len as usize > self.opts.max_context)
-        {
-            return bad(format!(
-                "a sequence of {len} tokens, the backend was built for {}",
-                self.opts.max_context
-            ));
-        }
-        let vocab = self.weights.config().vocab_size;
-        if let Some(id) = batch.token_ids.iter().find(|&&id| id >= vocab) {
-            return bad(format!("token id {id}, the vocabulary has {vocab} entries"));
-        }
-        if let Some(slot) = batch.block_tables.iter().find(|&&s| s >= pool.slots()) {
-            return bad(format!(
-                "block table names slot {slot}, the pool has {}",
-                pool.slots()
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -375,7 +329,12 @@ impl ComputeBackend for CpuBackend {
         self.last_rows = 0;
         self.last_decode = 0;
         let pool = self.pool()?.clone();
-        self.check_batch(batch, &pool)?;
+        check_batch(
+            batch,
+            &self.opts,
+            self.weights.config().vocab_size,
+            pool.slots(),
+        )?;
 
         let weights = &*self.weights;
         let cfg = weights.config();
