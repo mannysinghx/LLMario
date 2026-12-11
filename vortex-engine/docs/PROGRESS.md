@@ -8,31 +8,33 @@ are logged in the repository's [docs/OPS_LOG.md](../../docs/OPS_LOG.md).
 "Standalone workspace"). It is not a member of the root workspace and shares no code with the
 existing engine under `crates/engine/`; two files were ported from it by copying (see Phase 1).
 
-## Where it stopped (2026-12-11, about 00:40 PST, end of Phase 3's work)
+## Where it stopped (2026-12-11, about 06:30 PST, Phase 3 pushed)
 
-- Branch `claude/vortex-engine-llm-inference-d56b96`, based on `main` 9664ee1. Origin has
-  Phases 1 and 2 (74bff0a, pushed 2026-12-10 about 22:20 PST after both CI scripts passed on
-  it). **Phase 3 is local only**: six commits on top of 74bff0a (badbe74 the CPU reference;
-  5bc401d the llama.cpp check; 93b3eee the Metal backend; 4ffc18a the Vulkan backend; e8b13a8
-  the mutation check and the CI script; and the commit that carries this record, documents
-  only). Nothing of Phase 3 is pushed, and a push needs the owner's word. No pull request is
-  open; the branch is not merged into `main`.
-- **Phase 3's work is done and waits for the owner** (owner, 2026-12-10: "Yes, start Phase
-  3"): the `ComputeBackend` trait, the CPU reference (scalar and NEON), its integration with
-  the Phase 2 cache, the check against llama.cpp on two real models, the Metal backend, the
-  Vulkan backend, parity tests of both against the CPU reference, the mutation check (36
-  mutations, all noticed) and CI on e8b13a8 (both legs pass). Not written: AVX-512 (finding 13).
+- Branch `claude/vortex-engine-llm-inference-d56b96`, based on `main` 9664ee1. **Origin has
+  Phases 1, 2 and 3 (56f5cbe)**: Phases 1 and 2 (74bff0a) were pushed 2026-12-10 about 22:20
+  PST; Phase 3's six commits (badbe74 the CPU reference; 5bc401d the llama.cpp check; 93b3eee
+  the Metal backend; 4ffc18a the Vulkan backend; e8b13a8 the mutation check and the CI script;
+  56f5cbe the record) were pushed 2026-12-11 06:25 PST (owner: "Yes, push"), without force,
+  after both CI scripts passed on 56f5cbe. `git ls-remote` shows the branch at 56f5cbe and
+  `main` unchanged at 9664ee1. The commit that carries this record (documents only: this file
+  and the ops log) is **local, not pushed**; it goes out with the next approved push. No pull
+  request is open; the branch is not merged into `main`.
+- **Phase 3's work is done** (owner, 2026-12-10: "Yes, start Phase 3"): the `ComputeBackend`
+  trait, the CPU reference (scalar and NEON), its integration with the Phase 2 cache, the
+  check against llama.cpp on two real models, the Metal backend, the Vulkan backend, parity
+  tests of both against the CPU reference, the mutation check (36 mutations, all noticed) and
+  CI on e8b13a8 and on 56f5cbe (both legs pass). Not written: AVX-512 (finding 13).
 - **Gate 3** ("Numerical parity tests confirm Metal and Vulkan outputs match the CPU reference
   within `1e-3` (FP16) across prefill and decode steps"): **the parity tests pass**, for Metal
   and for Vulkan (on MoltenVK and on Mesa's software driver), with half-float and with `f32`
   keys and values, at every prefill and decode step: largest difference 5.4e-4. Three things
-  are the owner's to weigh before the gate is called passed: on two real 24-layer models the
-  half-float difference is 3.2e-3 to 7.0e-3, above 1e-3, with the same token chosen at every
-  step (finding 10); Vulkan has run on no vendor GPU driver and on no transfer-only queue
-  (finding 8); the CPU reference has no AVX-512 path (finding 13).
+  are the owner's to weigh before the gate is called passed, and the owner has not yet said:
+  on two real 24-layer models the half-float difference is 3.2e-3 to 7.0e-3, above 1e-3, with
+  the same token chosen at every step (finding 10); Vulkan has run on no vendor GPU driver and
+  on no transfer-only queue (finding 8); the CPU reference has no AVX-512 path (finding 13).
 - **Phase 4 is not started** and needs the owner's go-ahead.
 - Nothing uncommitted at this commit. The build image is **attached** (since 2026-12-10 22:59
-  PST).
+  PST) and was left attached; `hdiutil detach /Volumes/LLMarioBuild` detaches it.
 
 ## Done and verified
 
@@ -230,7 +232,7 @@ ok, bans ok, sources ok, 106 third-party packages. The six crates this phase use
 0.7.17, `libc` 0.2.191 (all MIT OR Apache-2.0), `tracing` 0.1.44 (MIT). Advisories fail: see
 "Open findings" 2.
 
-### Phase 3: compute backends (in progress)
+### Phase 3: compute backends (work done; Gate 3 is the owner's to call)
 
 All in `crates/engine-backend` and `shaders/metal`. Commands are run in `vortex-engine/`, on
 macOS 27.0.1 (Apple M4 Max), Rust 1.92.0, debug build unless it says release.
@@ -410,14 +412,18 @@ PST; record `<git common dir>/ci-local/vortex-e8b13a8….pass`):
   lines.
 - Still ignored on both legs: the two real-model comparisons, which need a model file (run by
   hand, results above), and on Linux the four `io_uring` tests (finding 1).
-- The commit that carries this record changes documents only. Both CI scripts are run on it
-  after it is made; `<git common dir>/ci-local/vortex-<sha>.pass` and `<sha>.pass` for the head
-  of the branch mean those runs passed.
+- 56f5cbe (documents only, the commit that was pushed as the head of Phase 3), 2026-12-11
+  00:37 to 00:43 PST: `vortex-engine/scripts/ci-local.sh` PASS on both legs with the same
+  counts (macOS 194 passed, 0 failed, 18 ignored; Linux 179 passed, 0 failed, 21 ignored; 0
+  warning lines; Vulkan tests run on both), record `vortex-56f5cbe….pass`; the repository's
+  `scripts/ci-local.sh` PASS in 3m18s (linux-test 493 passed, macos-test 514 passed and 1
+  ignored, linux-engine 4, macos-engine 4, macos-desktop 32 node tests, licences ok; the
+  Windows legs cannot be reproduced on a Mac), record `56f5cbe….pass`.
 
 ## In flight / interrupted
 
-Nothing. Phase 3's code, tests, mutation check and CI script are committed. What is left is the
-owner's: the push, and the findings below.
+Nothing. Phase 3's code, tests, mutation check and CI script are committed and pushed. What is
+left is the owner's: whether Gate 3 is passed, and the findings below.
 
 ## Open findings and decisions (the owner decides each)
 
@@ -556,8 +562,8 @@ owner's: the push, and the findings below.
 
 ## Next steps, in order
 
-1. Owner: approve or refuse the push of Phase 3 (six local commits) to the branch on origin.
-   Both CI scripts must have passed on the head commit first.
+1. Done 2026-12-11 06:25 PST: Phase 3 pushed to the branch on origin (56f5cbe). The record
+   commit after it is local and goes out with the next approved push.
 2. Owner: whether Gate 3 is passed (findings 8, 10, 13), and findings 1, 2, 4, 7, 16; whether
    and when this branch goes to `main`.
 3. Phase 4 only on the owner's go-ahead. Plan first (§8): the scheduler needs sequence ids in
