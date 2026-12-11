@@ -232,6 +232,17 @@ impl Sim {
         Ok(())
     }
 
+    /// Takes back the tokens of sequence `i` that were appended and not committed. Returns
+    /// how many.
+    pub fn rollback(&mut self, i: usize) -> Result<usize, EngineError> {
+        let dropped = self.cache.rollback(self.seqs[i].id)?;
+        let seq = &mut self.seqs[i];
+        assert_eq!(dropped, seq.tokens.len() - seq.committed);
+        seq.tokens.truncate(seq.committed);
+        seq.prefix.truncate(seq.committed);
+        Ok(dropped)
+    }
+
     /// `append` then `commit`: what one executed batch does to a sequence.
     pub fn feed(&mut self, i: usize, tokens: &[u32]) -> Result<(), EngineError> {
         self.append(i, tokens)?;

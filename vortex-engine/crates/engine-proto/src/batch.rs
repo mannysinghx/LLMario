@@ -4,7 +4,9 @@
 //!
 //! # Layout of a batch
 //!
-//! A batch has one **row** per sequence taking part: `context_lens.len()` rows.
+//! A batch is a list of **rows**, `context_lens.len()` of them. A row is a run of adjacent
+//! tokens of one sequence. Usually a sequence has one row in a batch; see "Several rows of one
+//! sequence" for when it has more.
 //!
 //! - Row `r`'s block table is `block_tables[block_table_offsets[r] .. block_table_offsets[r + 1]]`
 //!   (so `block_table_offsets` has one more entry than there are rows). Entry `i` is the tier-0
@@ -21,6 +23,22 @@
 //!   Prefill tokens (`num_prefill_tokens` of them) produce no output. Each decode row produces
 //!   one sampled token. A prompt's last token is scheduled as a decode row, which is how the
 //!   first generated token is obtained.
+//!
+//! # Several rows of one sequence
+//!
+//! A sequence may have more than one row in a batch, as long as its rows come in position
+//! order and each row's block table covers its own `context_lens` entry. A backend stores the
+//! keys and values of every token of the batch before any token attends, so a row sees what
+//! the sequence's earlier rows in the same batch stored. Two uses:
+//!
+//! - **Checking a speculative draft.** The last sampled token and `k` drafted tokens go in as
+//!   `k + 1` decode rows at consecutive positions. Row `i`'s sampled token is what the model
+//!   produces after the draft's first `i` tokens, so the draft is checked in one batch.
+//! - **The end of a prompt.** The last prefill chunk and the prompt's last token (a decode
+//!   row) can share a batch.
+//!
+//! `engine-backend`'s parity tests prove both, bit for bit, on every backend
+//! (`several_decode_rows_of_one_sequence`).
 //!
 //! # Rows in the result
 //!

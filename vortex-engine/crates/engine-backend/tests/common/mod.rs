@@ -804,6 +804,14 @@ pub struct Work<'a> {
     pub decode: bool,
 }
 
+/// The sequence a draft's decode rows belong to.
+pub enum Drafted<'a> {
+    /// A sequence with no other row in the batch.
+    Seq(&'a mut Seq),
+    /// The sequence of `work[i]`: its prefill row and the draft share the batch.
+    RowOf(usize),
+}
+
 impl Driver {
     pub fn new(block_tokens: u32, pool_slots: u32) -> Driver {
         Driver {
@@ -848,32 +856,83 @@ impl Driver {
     /// Fills the batch with `work` (prefill rows must come first) and appends the tokens to
     /// their sequences. The batch is in `self.batch`.
     pub fn build(&mut self, work: &mut [Work<'_>]) {
+        self.build_with_draft(work, None);
+    }
+
+    /// As [`build`](Self::build), followed by one decode row per token of `draft.1`, all rows
+    /// of the one sequence `draft.0` at consecutive positions. That is how a speculative draft
+    /// is checked: row `i` attends over what rows `0..i` of the same batch stored.
+    pub fn build_with_draft(
+        &mut self,
+        work: &mut [Work<'_>],
+        draft: Option<(Drafted<'_>, &[u32])>,
+    ) {
         let b = self.block_tokens;
         self.batch.clear();
         self.batch.batch_id = self.next_batch;
         self.next_batch += 1;
         for w in work.iter_mut() {
             let first = w.seq.tokens.len() as u32;
-            let mut slots = Vec::with_capacity(w.tokens.len());
-            for (i, &token) in w.tokens.iter().enumerate() {
-                let pos = first + i as u32;
-                if pos % b == 0 {
-                    let slot = self.slot();
-                    w.seq.table.push(slot);
-                }
-                slots.push(w.seq.table[(pos / b) as usize] * b + pos % b);
-                w.seq.tokens.push(token);
-            }
+            let slots = self.extend(w.seq, w.tokens);
             self.batch
                 .push_row(first, w.tokens, &slots, &w.seq.table, w.decode)
                 .expect("a valid row");
         }
+        if let Some((drafted, tokens)) = draft {
+            let seq = match drafted {
+                Drafted::Seq(seq) => seq,
+                Drafted::RowOf(i) => &mut *work[i].seq,
+            };
+            for token in tokens {
+                let first = seq.tokens.len() as u32;
+                let slots = self.extend(seq, std::slice::from_ref(token));
+                self.batch
+                    .push_row(first, std::slice::from_ref(token), &slots, &seq.table, true)
+                    .expect("a valid draft row");
+            }
+        }
         self.batch.validate(b).expect("a valid batch");
+    }
+
+    /// Appends `tokens` to `seq`, giving it a new slot at every block boundary. Returns each
+    /// token's place in the pool.
+    fn extend(&mut self, seq: &mut Seq, tokens: &[u32]) -> Vec<u32> {
+        let b = self.block_tokens;
+        let first = seq.tokens.len() as u32;
+        let mut slots = Vec::with_capacity(tokens.len());
+        for (i, &token) in tokens.iter().enumerate() {
+            let pos = first + i as u32;
+            if pos % b == 0 {
+                let slot = self.slot();
+                seq.table.push(slot);
+            }
+            slots.push(seq.table[(pos / b) as usize] * b + pos % b);
+            seq.tokens.push(token);
+        }
+        slots
     }
 
     /// Builds the batch for `work` and runs it. The result is in `self.result`.
     pub fn run(&mut self, backend: &mut dyn ComputeBackend, work: &mut [Work<'_>]) {
         self.build(work);
+        backend
+            .execute_batch_into(&self.batch, &mut self.result)
+            .expect("execute the batch");
+        self.result
+            .validate_for(&self.batch)
+            .expect("a result for this batch");
+    }
+
+    /// Runs `work`, then a draft of `tokens` for `seq` as decode rows of the same batch (see
+    /// [`build_with_draft`](Self::build_with_draft)).
+    pub fn run_with_draft(
+        &mut self,
+        backend: &mut dyn ComputeBackend,
+        work: &mut [Work<'_>],
+        drafted: Drafted<'_>,
+        tokens: &[u32],
+    ) {
+        self.build_with_draft(work, Some((drafted, tokens)));
         backend
             .execute_batch_into(&self.batch, &mut self.result)
             .expect("execute the batch");
@@ -903,7 +962,8 @@ impl Driver {
                 }],
             );
         } else {
-            // Two rows of one sequence cannot share a batch, so the body goes first.
+            // The body goes first, in a batch of its own (`Work` borrows the sequence, so one
+            // call cannot hold two rows of it; `run_with_draft` can).
             self.run(
                 backend,
                 &mut [Work {

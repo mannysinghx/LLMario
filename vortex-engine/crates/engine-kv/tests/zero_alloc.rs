@@ -60,7 +60,7 @@ fn allocations() -> u64 {
 }
 
 const B: usize = 16;
-const OPS: [&str; 9] = [
+const OPS: [&str; 10] = [
     "begin_sequence",
     "append",
     "commit",
@@ -70,6 +70,7 @@ const OPS: [&str; 9] = [
     "poll_io",
     "wait_io",
     "status",
+    "rollback",
 ];
 
 struct Tally([u64; OPS.len()]);
@@ -140,6 +141,8 @@ fn decode_loop(unified: bool) {
     let mut slots = [0u32; 64];
     let mut tally = Tally([0; OPS.len()]);
     let mut steps_with_a_token = 0u32;
+    let mut draft = [0u32; 20];
+    let mut drafts = 0u32;
 
     ARMED.with(|armed| armed.set(true));
     for step in 0..30_000usize {
@@ -192,6 +195,23 @@ fn decode_loop(unified: bool) {
                     cache.tier0_mut().slot_mut(slot / B as u32)[slot as usize % B] = step as u8;
                     tally.charge(2, || cache.commit(id, 1)).unwrap();
                     steps_with_a_token += 1;
+                    // A speculative draft of 20 tokens of which the first 3 are confirmed:
+                    // they are the tokens this sequence would have produced anyway.
+                    if step % 7 == 3 {
+                        for (i, t) in draft.iter_mut().enumerate() {
+                            let truth = token(7919 * (p + 1) + len + 1 + i);
+                            *t = if i < 3 { truth } else { truth ^ 1 };
+                        }
+                        let appended =
+                            tally.charge(1, || cache.append(id, &draft, &mut slots[..20]));
+                        if !exhausted(&appended) {
+                            appended.unwrap();
+                            tally.charge(2, || cache.commit(id, 3)).unwrap();
+                            let dropped = tally.charge(9, || cache.rollback(id)).unwrap();
+                            assert_eq!(dropped, 17);
+                            drafts += 1;
+                        }
+                    }
                     // A fork that writes one token of its own (copying the shared tail) and
                     // goes away.
                     if step % 11 == 0 {
@@ -232,6 +252,8 @@ fn decode_loop(unified: bool) {
     // The loop did go everywhere it was meant to.
     cache.audit().unwrap();
     assert!(steps_with_a_token > 15_000, "{steps_with_a_token}");
+    assert!(drafts > 1000, "{drafts}");
+    assert_eq!(stats.rolled_back, 17 * u64::from(drafts));
     assert!(stats.blocks_sealed > 1000, "{stats:?}");
     assert!(stats.prefix_hit_blocks > 100, "{stats:?}");
     assert!(stats.dedup_at_seal > 100, "{stats:?}");

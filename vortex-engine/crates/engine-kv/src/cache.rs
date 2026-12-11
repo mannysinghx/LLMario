@@ -15,7 +15,9 @@
 //!    at the same time still end up sharing it.
 //! 4. [`fork`](KvCache::fork) gives a second sequence the same blocks. The partly filled tail is
 //!    shared until one of them appends, and is copied then (copy-on-write).
-//! 5. [`release`](KvCache::release) unpins everything. Sealed blocks stay cached for later
+//! 5. [`rollback`](KvCache::rollback) takes back tokens that were appended but will not be
+//!    committed: the rejected part of a speculative draft, or a batch that failed.
+//! 6. [`release`](KvCache::release) unpins everything. Sealed blocks stay cached for later
 //!    prefix matches; the unsealed tail is freed.
 //!
 //! # No allocation after construction
@@ -107,6 +109,8 @@ pub struct KvStats {
     pub private_seals: u64,
     pub blocks_sealed: u64,
     pub cow_copies: u64,
+    /// Tokens taken back by [`KvCache::rollback`].
+    pub rolled_back: u64,
     pub moved_to_tier1: u64,
     pub promoted_from_tier1: u64,
     /// Blocks written to NVMe (writes completed).
@@ -935,6 +939,48 @@ impl<T: Tier0Store> KvCache<T> {
         seq.unsealed.drain(..b);
         self.stats.blocks_sealed += 1;
         Ok(())
+    }
+
+    /// Takes back every token that was appended but not committed, and frees the blocks that
+    /// held only such tokens. Returns how many tokens were taken back.
+    ///
+    /// This is how a speculative draft is undone: the tokens the model confirmed are committed,
+    /// then the rest is rolled back. A batch that failed is undone the same way. Whatever a
+    /// backend wrote for the tokens taken back lies beyond the sequence's length, is never
+    /// read, and is overwritten when those positions are appended again.
+    pub fn rollback(&mut self, seq: SeqId) -> Result<usize> {
+        let s = self.seq_index(seq)?;
+        let b = u64::from(self.block_tokens);
+        let seq = &self.seqs[s];
+        let dropped = (seq.appended - seq.committed) as usize;
+        if dropped == 0 {
+            return Ok(0);
+        }
+        let keep = seq.committed.div_ceil(b) as usize;
+        // A block past the committed length was made by this sequence's `append` and nothing
+        // could share it since: a fork needs everything committed, and only full, committed
+        // blocks are sealed.
+        for &id in &seq.blocks[keep..] {
+            let meta = &self.metas[id as usize];
+            if meta.refs() != 1 || meta.is_sealed() || meta.state() != BlockState::Active {
+                return Err(internal(
+                    "a block of uncommitted tokens is shared or sealed",
+                ));
+            }
+        }
+        for i in (keep..self.seqs[s].blocks.len()).rev() {
+            let id = self.seqs[s].blocks[i];
+            self.unpin(id);
+        }
+        let seq = &mut self.seqs[s];
+        seq.blocks.truncate(keep);
+        seq.table.truncate(keep);
+        seq.ready_cursor = seq.ready_cursor.min(keep as u32);
+        let unsealed = seq.unsealed.len() - dropped;
+        seq.unsealed.truncate(unsealed);
+        seq.appended = seq.committed;
+        self.stats.rolled_back += dropped as u64;
+        Ok(dropped)
     }
 
     /// A second sequence with the same contents. Sealed blocks are shared for good; the partly

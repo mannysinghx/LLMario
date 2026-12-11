@@ -54,6 +54,47 @@ impl Watermarks {
     }
 }
 
+/// N-gram lookahead speculation (`CLAUDE.md` §7, Phase 4): a draft of the next tokens is taken
+/// from an earlier place in the sequence where the same tokens occurred, and the model checks
+/// the whole draft in one batch. Output is the same with it on or off; only speed changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SpeculationConfig {
+    /// Off by default: a rejected draft costs batch rows that produced nothing.
+    pub enabled: bool,
+    /// Tokens that must repeat before a draft is taken from what followed them.
+    pub ngram: u32,
+    /// Longest draft, in tokens.
+    pub max_draft: u32,
+    /// A sequence stops drafting while fewer than this percentage of its recent draft tokens
+    /// were accepted.
+    pub min_acceptance_pct: u8,
+}
+
+impl Default for SpeculationConfig {
+    fn default() -> Self {
+        SpeculationConfig {
+            enabled: false,
+            ngram: 3,
+            max_draft: 8,
+            min_acceptance_pct: 50,
+        }
+    }
+}
+
+impl SpeculationConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.ngram == 0 || self.max_draft == 0 || self.min_acceptance_pct > 100 {
+            return Err(EngineError::Config(format!(
+                "speculation needs ngram >= 1, max_draft >= 1 and min_acceptance_pct <= 100, got \
+                 {} / {} / {}",
+                self.ngram, self.max_draft, self.min_acceptance_pct
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct EngineConfig {
@@ -62,6 +103,21 @@ pub struct EngineConfig {
     pub watermarks: Watermarks,
     /// Largest number of prompt tokens one sequence contributes to a single batch.
     pub max_prefill_chunk: u32,
+    /// Most tokens in one batch, prefill and decode together.
+    pub max_batch_tokens: u32,
+    /// Most rows in one batch. A decoding sequence takes one row, and one more per drafted
+    /// token.
+    pub max_batch_rows: u32,
+    /// Longest sequence, in tokens (prompt and output together).
+    pub max_context: u32,
+    /// Most sequences computed at once. Further requests wait in a queue.
+    pub max_running: u32,
+    /// Waiting requests that are begun ahead of their turn, so that the blocks of their prompt
+    /// that are on NVMe are read back while the running sequences compute.
+    pub admission_lookahead: u32,
+    /// Most requests waiting for a turn. One more is refused.
+    pub max_queued: u32,
+    pub speculation: SpeculationConfig,
 }
 
 impl Default for EngineConfig {
@@ -70,6 +126,13 @@ impl Default for EngineConfig {
             kv_block_tokens: 16,
             watermarks: Watermarks::default(),
             max_prefill_chunk: 512,
+            max_batch_tokens: 512 + 64,
+            max_batch_rows: 64,
+            max_context: 4096,
+            max_running: 16,
+            admission_lookahead: 4,
+            max_queued: 256,
+            speculation: SpeculationConfig::default(),
         }
     }
 }
@@ -82,10 +145,12 @@ impl EngineConfig {
             serde_json::from_str(json).map_err(|e| EngineError::Config(e.to_string()))?;
         // serde also accepts a JSON array for a struct (fields by position), so `[]` would
         // otherwise parse as "all defaults". Only objects are configuration.
-        let watermarks = value.get("watermarks");
-        if !value.is_object() || watermarks.is_some_and(|w| !w.is_object()) {
+        let nested_is_object = |key: &str| value.get(key).is_none_or(serde_json::Value::is_object);
+        if !value.is_object() || !nested_is_object("watermarks") || !nested_is_object("speculation")
+        {
             return Err(EngineError::Config(
-                "the configuration and its `watermarks` must be JSON objects".into(),
+                "the configuration, its `watermarks` and its `speculation` must be JSON objects"
+                    .into(),
             ));
         }
         let config: EngineConfig =
@@ -95,17 +160,33 @@ impl EngineConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
+        let bad = |reason: String| Err(EngineError::Config(reason));
         if !KV_BLOCK_TOKENS.contains(&self.kv_block_tokens) {
-            return Err(EngineError::Config(format!(
+            return bad(format!(
                 "kv_block_tokens must be 16 or 32, got {}",
                 self.kv_block_tokens
-            )));
-        }
-        if self.max_prefill_chunk == 0 {
-            return Err(EngineError::Config(
-                "max_prefill_chunk must be at least 1".into(),
             ));
         }
+        if self.max_prefill_chunk == 0 {
+            return bad("max_prefill_chunk must be at least 1".into());
+        }
+        if self.max_batch_tokens == 0
+            || self.max_batch_rows == 0
+            || self.max_running == 0
+            || self.max_queued == 0
+        {
+            return bad(
+                "max_batch_tokens, max_batch_rows, max_running and max_queued must be at least 1"
+                    .into(),
+            );
+        }
+        if self.max_context < 2 {
+            return bad(format!(
+                "max_context must be at least 2 (one prompt token and one of output), got {}",
+                self.max_context
+            ));
+        }
+        self.speculation.validate()?;
         self.watermarks.validate()
     }
 }
@@ -119,6 +200,7 @@ mod tests {
         let c = EngineConfig::default();
         assert_eq!(c.kv_block_tokens, 16);
         assert_eq!(c.max_prefill_chunk, 512);
+        assert!(!c.speculation.enabled);
         assert_eq!(
             (
                 c.watermarks.low_pct,
@@ -142,6 +224,14 @@ mod tests {
         assert_eq!(c.watermarks.high_pct, 80);
         assert_eq!(c.watermarks.low_pct, 70);
         assert_eq!(c.max_prefill_chunk, 512);
+        let c = EngineConfig::from_json_str(
+            r#"{"max_running": 4, "speculation": {"enabled": true, "max_draft": 5}}"#,
+        )
+        .unwrap();
+        assert_eq!(c.max_running, 4);
+        assert_eq!(c.max_batch_rows, 64);
+        assert!(c.speculation.enabled);
+        assert_eq!((c.speculation.ngram, c.speculation.max_draft), (3, 5));
     }
 
     #[test]
@@ -156,6 +246,15 @@ mod tests {
             r#"[]"#,
             r#"{"watermarks": []}"#,
             r#"{"watermarks": [60, 80, 90]}"#,
+            r#"{"max_batch_rows": 0}"#,
+            r#"{"max_running": 0}"#,
+            r#"{"max_queued": 0}"#,
+            r#"{"max_context": 1}"#,
+            r#"{"speculation": []}"#,
+            r#"{"speculation": {"ngram": 0}}"#,
+            r#"{"speculation": {"max_draft": 0}}"#,
+            r#"{"speculation": {"min_acceptance_pct": 101}}"#,
+            r#"{"speculation": {"draft": 4}}"#,
             r#"not json"#,
         ] {
             let err = EngineConfig::from_json_str(json).unwrap_err();

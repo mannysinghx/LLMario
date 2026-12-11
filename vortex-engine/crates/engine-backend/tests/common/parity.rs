@@ -258,6 +258,101 @@ impl<D: Device> Twin<D> {
         chosen
     }
 
+    /// Runs, on both backends, one batch of `before` followed by a decode row per token of
+    /// `tokens`, all of them rows of sequence `s` (which may also have a prefill row in
+    /// `before`). Compares the two backends' logits of those rows and returns them: the
+    /// reference's, then the device's.
+    pub fn draft_step(
+        &mut self,
+        before: &[Row<'_>],
+        s: usize,
+        tokens: &[u32],
+    ) -> (Vec<Vec<f32>>, Vec<Vec<f32>>) {
+        fn run(
+            driver: &mut Driver,
+            be: &mut dyn ComputeBackend,
+            seqs: &mut [Seq],
+            before: &[Row<'_>],
+            s: usize,
+            tokens: &[u32],
+        ) {
+            let mut taken: Vec<Seq> = before
+                .iter()
+                .map(|r| std::mem::take(&mut seqs[r.0]))
+                .collect();
+            let in_before = before.iter().position(|r| r.0 == s);
+            let mut own = match in_before {
+                Some(_) => Seq::default(),
+                None => std::mem::take(&mut seqs[s]),
+            };
+            {
+                let mut work: Vec<Work<'_>> = taken
+                    .iter_mut()
+                    .zip(before)
+                    .map(|(seq, r)| Work {
+                        seq,
+                        tokens: r.1,
+                        decode: r.2,
+                    })
+                    .collect();
+                let drafted = match in_before {
+                    Some(i) => Drafted::RowOf(i),
+                    None => Drafted::Seq(&mut own),
+                };
+                driver.run_with_draft(be, &mut work, drafted, tokens);
+            }
+            for (seq, r) in taken.into_iter().zip(before) {
+                seqs[r.0] = seq;
+            }
+            if in_before.is_none() {
+                seqs[s] = own;
+            }
+        }
+        assert!(
+            before.iter().all(|r| !r.2),
+            "rows before a draft are prefill rows"
+        );
+        run(
+            &mut self.cpu_driver,
+            &mut self.cpu,
+            &mut self.cpu_seqs,
+            before,
+            s,
+            tokens,
+        );
+        run(
+            &mut self.dev_driver,
+            &mut self.dev,
+            &mut self.dev_seqs,
+            before,
+            s,
+            tokens,
+        );
+        let label = &self.label;
+        let (mut cpu_logits, mut dev_logits) = (Vec::new(), Vec::new());
+        for i in 0..tokens.len() {
+            let r = before.len() + i;
+            let want = self.cpu.logits(r).expect("cpu logits").to_vec();
+            let got = self.dev.logits(r).expect("device logits").to_vec();
+            let diff = max_abs_diff(&got, &want);
+            assert!(
+                diff <= LOGIT_TOLERANCE,
+                "{label}: draft row {i}: logits differ by {diff:e}"
+            );
+            self.worst_logit = self.worst_logit.max(diff);
+            self.decode_rows += 1;
+            cpu_logits.push(want);
+            dev_logits.push(got);
+        }
+        assert_eq!(
+            self.cpu_driver.result.sampled_tokens.len(),
+            tokens.len(),
+            "{label}: one chosen token per draft row"
+        );
+        assert_eq!(self.dev_driver.result.sampled_tokens.len(), tokens.len());
+        (cpu_logits, dev_logits)
+    }
+
     /// A prompt for sequence `s` (prefill of all but the last token, then the last token), then
     /// `steps` greedy decode steps.
     pub fn prompt_and_decode(&mut self, s: usize, prompt: &[u32], steps: usize) {
@@ -404,6 +499,73 @@ pub fn mixed_batches_of_prefill_and_decode_rows<D: Device>() {
     }
     assert_eq!(twin.decode_rows, 2 + 1 + 9 + 4 + 48);
     twin.report();
+}
+
+/// Several decode rows of one sequence in one batch, at consecutive positions: how the
+/// scheduler checks a speculative draft (Phase 4). Row `i` must see what rows `0..i` of the same
+/// batch stored, so its logits must be those of feeding the same tokens one batch at a time:
+/// bit for bit on the reference, and on the device too.
+pub fn several_decode_rows_of_one_sequence<D: Device>() {
+    for (block_tokens, kv) in [(16, KvDtype::F16), (32, KvDtype::F32)] {
+        let model = write_gguf(&TinySpec::small(ModelArch::Qwen25, Dtype::Q8_0));
+        let vocab = model.spec.vocab;
+        let mut twin = Twin::<D>::new(&model, options(block_tokens, kv), 4);
+        let mut rng = Rng::new(71);
+        // The prompt ends three tokens short of a block, so the draft crosses into the next.
+        let prompt = rng.tokens(block_tokens as usize - 3, vocab);
+        let body = &prompt[..prompt.len() - 1];
+        let draft: Vec<u32> = [prompt[prompt.len() - 1]]
+            .into_iter()
+            .chain(rng.tokens(6, vocab))
+            .collect();
+        let other = rng.tokens(20, vocab);
+
+        // Sequence 0: one token per batch.
+        twin.step(&[(0, body, false)]);
+        let (mut want_cpu, mut want_dev) = (Vec::new(), Vec::new());
+        for token in &draft {
+            twin.step(&[(0, std::slice::from_ref(token), true)]);
+            want_cpu.push(twin.cpu.logits(0).unwrap().to_vec());
+            want_dev.push(twin.dev.logits(0).unwrap().to_vec());
+        }
+
+        // Sequence 1: the same seven tokens as seven decode rows of one batch, behind another
+        // sequence's prefill row. Sequence 2: its prefill row and the seven rows in one batch.
+        twin.step(&[(1, body, false)]);
+        let one_batch = twin.draft_step(&[(3, &other, false)], 1, &draft);
+        let with_prefill = twin.draft_step(&[(2, body, false)], 2, &draft);
+        let bits = |rows: &[Vec<f32>]| -> Vec<Vec<u32>> {
+            rows.iter()
+                .map(|row| row.iter().map(|x| x.to_bits()).collect())
+                .collect()
+        };
+        for (what, (got_cpu, got_dev)) in [
+            ("seven decode rows", &one_batch),
+            ("a prefill row and seven decode rows", &with_prefill),
+        ] {
+            assert!(
+                bits(got_cpu) == bits(&want_cpu),
+                "{}: {what} of one sequence: the reference's logits are not those of one \
+                 token per batch",
+                twin.label
+            );
+            assert!(
+                bits(got_dev) == bits(&want_dev),
+                "{}: {what} of one sequence: the device's logits are not those of one token \
+                 per batch",
+                twin.label
+            );
+        }
+
+        // All three sequences hold the same tokens now and go on alike.
+        let next = rng.tokens(1, vocab);
+        twin.step(&[(0, &next, true), (1, &next, true), (2, &next, true)]);
+        for r in 1..3 {
+            assert!(twin.cpu.logits(r).unwrap() == twin.cpu.logits(0).unwrap());
+            assert!(twin.dev.logits(r).unwrap() == twin.dev.logits(0).unwrap());
+        }
+        twin.report();
+    }
 }
 
 /// A conversation script run through the real cache of `engine-kv`: shared prompts, and tight
@@ -695,6 +857,7 @@ macro_rules! parity_tests {
             safetensors_models_and_tied_output,
             long_contexts_and_wide_rows,
             mixed_batches_of_prefill_and_decode_rows,
+            several_decode_rows_of_one_sequence,
             through_the_paged_cache_and_the_nvme_tier,
             blocks_copied_in_are_what_the_device_attends_over,
             the_backend_refuses_what_it_was_not_built_for,

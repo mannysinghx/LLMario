@@ -11,6 +11,6 @@ pub mod tokenizer;
 
 pub use align::{DIRECT_IO_ALIGN, align_down, align_up, ensure_direct_io_aligned, is_aligned};
 pub use arch::{GgufMetadata, ModelArch, ModelConfig};
-pub use config::{EngineConfig, Watermarks};
+pub use config::{EngineConfig, SpeculationConfig, Watermarks};
 pub use error::{EngineError, Result};
 pub use tokenizer::{StreamDecoder, Tokenizer};

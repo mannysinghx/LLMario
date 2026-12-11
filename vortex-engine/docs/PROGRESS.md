@@ -8,7 +8,7 @@ are logged in the repository's [docs/OPS_LOG.md](../../docs/OPS_LOG.md).
 "Standalone workspace"). It is not a member of the root workspace and shares no code with the
 existing engine under `crates/engine/`; two files were ported from it by copying (see Phase 1).
 
-## Where it stopped (2026-12-11, about 06:30 PST, Phase 3 pushed)
+## Where it stopped (2026-12-11, Phase 4 in progress; see "In flight")
 
 - Branch `claude/vortex-engine-llm-inference-d56b96`, based on `main` 9664ee1. **Origin has
   Phases 1, 2 and 3 (56f5cbe)**: Phases 1 and 2 (74bff0a) were pushed 2026-12-10 about 22:20
@@ -32,7 +32,8 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   on two real 24-layer models the half-float difference is 3.2e-3 to 7.0e-3, above 1e-3, with
   the same token chosen at every step (finding 10); Vulkan has run on no vendor GPU driver and
   on no transfer-only queue (finding 8); the CPU reference has no AVX-512 path (finding 13).
-- **Phase 4 is not started** and needs the owner's go-ahead.
+- **Phase 4 is in progress** (owner, 2026-12-11: "Yes, start Phase 4"). Its commits are
+  local; "In flight" below has the plan and which steps are done.
 - Nothing uncommitted at this commit. The build image is **attached** (since 2026-12-10 22:59
   PST) and was left attached; `hdiutil detach /Volumes/LLMarioBuild` detaches it.
 
@@ -420,10 +421,73 @@ PST; record `<git common dir>/ci-local/vortex-e8b13a8….pass`):
   ignored, linux-engine 4, macos-engine 4, macos-desktop 32 node tests, licences ok; the
   Windows legs cannot be reproduced on a Mac), record `56f5cbe….pass`.
 
+### Phase 4: scheduler, speculation and server (in progress)
+
+Commands are run in `vortex-engine/` on macOS 27 (Apple M4 Max), Rust 1.92.0, debug build.
+
+**Step 1, groundwork** (2026-12-11):
+
+- `KvCache::rollback(seq)` (`engine-kv/src/cache.rs`): takes back tokens that were appended
+  and not committed and frees the blocks only they used; `KvStats::rolled_back` counts them.
+  `cargo test -p engine-kv --test rollback`: 5 passed (a rejected draft leaves usage and the
+  block table as they were; the accepted part is kept and sealed; a draft on a tail shared
+  with a fork; a stale handle; a seeded stress of drafts, forks and spills with the full audit
+  after every operation and an empty cache at the end). The zero-allocation loop
+  (`tests/zero_alloc.rs`) now drafts 20 tokens and rolls 17 back every seventh step: 0
+  allocations.
+- `EngineConfig` (`engine-core/src/config.rs`) gained `max_batch_tokens`, `max_batch_rows`,
+  `max_context`, `max_running`, `admission_lookahead`, `max_queued` and `speculation`
+  (`SpeculationConfig`: `enabled` false by default, `ngram`, `max_draft`,
+  `min_acceptance_pct`). `cargo test -p engine-core`: 24 passed.
+- **No change to `ExecutionBatch` was needed.** A sequence may have several rows in one batch
+  (documented in `engine-proto/src/batch.rs`): `several_decode_rows_of_one_sequence` in the
+  shared parity harness feeds seven tokens as seven decode rows of one batch, alone and behind
+  the same sequence's prefill row, and compares every logit **bit for bit** with one token per
+  batch. It passes on the CPU reference, on Metal and on Vulkan (MoltenVK); llvmpipe runs it
+  in CI. Finding 5 (no sequence ids in a batch) is settled the way it was written: the
+  scheduler maps rows to sequences.
+- `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets -- -D warnings`
+  clean; `cargo test --workspace`: 184 passed, 0 failed, 18 ignored; Vulkan device tests on
+  MoltenVK: 3 + 12 passed.
+
 ## In flight / interrupted
 
-Nothing. Phase 3's code, tests, mutation check and CI script are committed and pushed. What is
-left is the owner's: whether Gate 3 is passed, and the findings below.
+**Phase 4 is in progress** (owner, 2026-12-11: "Yes, start Phase 4", on the plan below; the
+approval covers adding the `tokio` and `axum` crates and downloading Qwen2.5-0.5B-Instruct's
+`tokenizer.json` from Hugging Face to `/Volumes/ARGUS5/AIPROJECTS/vortex-models/`). Starting it
+treats Gate 3 as passed on the parity tests; findings 8, 10 and 13 stay open. Commits are local
+until the one push proposal at the end.
+
+The approved plan, in order. A step is done when it says so here.
+
+1. **Groundwork: done** (see "Phase 4" under "Done and verified").
+2. Scheduler core in `engine-scheduler`, single-threaded and deterministic: sequences, batch
+   building, chunked prefill (at most 512 prompt tokens of a sequence per batch), admission
+   with lookahead (waiting requests are begun early so NVMe restores overlap compute; a request
+   whose prompt shares a prefix with one still prefilling waits for those blocks to be sealed),
+   preemption when the cache asks for it, cancellation. Tested against one-token-per-batch
+   decoding.
+3. Execution thread fed through the two SPSC rings, sampler (greedy, temperature, top-p,
+   seeded), `Engine::start` / `EngineHandle::{submit, metrics, shutdown}`, and a
+   counting-allocator test of the decode loop on both threads.
+4. N-gram speculation: a draft of k tokens is checked as k + 1 decode rows of one sequence in
+   one batch; accepted tokens are committed, the rest rolled back. Off unless enabled, and it
+   switches itself off per sequence when too few drafts are accepted. Output must be identical
+   with it on or off.
+5. `engine-server`: `POST /v1/chat/completions` (SSE and not), `GET /metrics` (Prometheus
+   text, written by hand; no `opentelemetry`), `GET /v1/models`, `GET /health`. Built-in ChatML
+   and Llama-3 chat templates, picked from the model's own template text. Unsupported request
+   fields are a 400. HTTP/1.1 and cleartext HTTP/2 on `127.0.0.1` by default, no TLS.
+6. `engine-cli`: `vortex serve` and `vortex bench`, hand-written argument parser. Real-model
+   check with the Qwen GGUF and its `tokenizer.json`.
+7. Gate 4 test (8 concurrent streaming requests sharing a system prompt of at least 4,000
+   tokens, over a loopback socket, on a tiny synthetic model: every stream ends with `[DONE]`
+   and matches the same request alone; seven of eight reuse the prompt's blocks; after shutdown
+   both engine threads have joined, no block is leaked or pinned, the cache file is gone),
+   mutation check for Phase 4, CI script and CI on the commit, records, one push proposal.
+
+Left out by the plan: `opentelemetry`, `clap`, Jinja templates, a tokenizer built from GGUF
+metadata, TLS, tool calling.
 
 ## Open findings and decisions (the owner decides each)
 
@@ -566,8 +630,7 @@ left is the owner's: whether Gate 3 is passed, and the findings below.
    commit after it is local and goes out with the next approved push.
 2. Owner: whether Gate 3 is passed (findings 8, 10, 13), and findings 1, 2, 4, 7, 16; whether
    and when this branch goes to `main`.
-3. Phase 4 only on the owner's go-ahead. Plan first (§8): the scheduler needs sequence ids in
-   `ExecutionBatch` results (finding 5).
+3. Phase 4: carry on with the first step of "In flight" that is not marked done.
 4. If asked for: an AVX2 or AVX-512 path (finding 13); Metal and Vulkan kernel speed (finding
    11); matrices split across buffers for small-limit Vulkan drivers (finding 14).
 
