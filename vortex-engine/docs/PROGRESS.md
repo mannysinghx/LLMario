@@ -488,6 +488,49 @@ Commands are run in `vortex-engine/` on macOS 27 (Apple M4 Max), Rust 1.92.0, de
   `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p engine-scheduler` clean;
   `cargo test --workspace`: 207 passed, 0 failed, 18 ignored.
 
+**Step 3, engine threads and sampler** (2026-12-11; `crates/engine-scheduler`):
+
+- `engine.rs`: `Engine::start(cfg, scheduler, backend) -> EngineHandle`. A control thread
+  (`vortex-control`) owns the scheduler and the cache; an execution thread (`vortex-exec`)
+  owns the backend and the sampler. One `Job` travels between them through two SPSC rings by
+  value; idle threads park and are unparked by whoever gives them work. While a batch is
+  computed the control thread takes requests, collects NVMe completions and begins waiting
+  sequences. `EngineHandle::{submit, metrics, is_running, backend, shutdown}`; `submit` works
+  from any thread (a bounded `crossbeam-channel`, already in the lock file); `shutdown`
+  finishes the batch in flight, ends every request with `Failure::Shutdown`, joins both
+  threads, empties the cache, audits it and returns a `ShutdownReport` (`is_clean()`).
+  Dropping the handle shuts down. The only lock is the metrics snapshot (control thread once
+  per batch, and readers); the execution thread never takes it.
+- `sampler.rs`: temperature and top-p. The one random number of a choice is
+  `Sampling::draw(position)` (splitmix64 of seed and position), so a request's tokens do not
+  depend on what shares its batches. The nucleus is found by partial selection (the heaviest
+  64, widening by 4 if needed), checked against a full sort.
+- `engine-scheduler` now depends on `engine-backend` (for the `ComputeBackend` trait).
+- `cargo test -p engine-scheduler`: 12 unit tests, 18 scheduler tests, 7 engine tests
+  (`tests/engine.rs`) and the allocation test pass. Engine tests: twelve requests from four
+  threads, greedy and sampled, each equal to the reference (the reference samples from its
+  own logits with the same draw); a sampled request alone and in company gives the same
+  tokens, another seed and greedy give others; a reader woken by its waker instead of polling;
+  a full queue refuses and shutdown ends requests that were running, queued, and not yet
+  taken; cancelling frees the running slot; a batch the backend refuses fails its requests and
+  the engine carries on; a backend that panics stops the engine without hanging and without a
+  leaked block. After every shutdown: both threads joined, `audit_empty` clean, cache file
+  removed.
+- `tests/zero_alloc.rs`: a counting global allocator armed for **every thread of the process**
+  (control, execution, the cache's I/O threads, the reader) while 8 requests are submitted,
+  read their shared prompt back from NVMe (at least 6 blocks restored), prefill in chunks,
+  decode with greedy and sampled rows and end: **0 allocations**, and the outputs equal the
+  references. The counter was checked: a `Box` per batch planted on the execution thread gave
+  131, a `Vec` per token planted on the control thread gave 460 (both removed again).
+- The engine and allocation tests were run 25 times in a row: 0 failures.
+- `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`,
+  `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p engine-scheduler` clean;
+  `cargo test --workspace`: 222 passed, 0 failed, 18 ignored.
+- Not covered yet: the engine on Metal or Vulkan (the Gate 4 test and the real-model check
+  will run it on Metal; the rings and scheduler are backend-agnostic, and a device backend's
+  restores during a batch rely on the rule in `engine-backend/src/kv.rs` that the cache never
+  touches a block named in the batch in flight).
+
 ## In flight / interrupted
 
 **Phase 4 is in progress** (owner, 2026-12-11: "Yes, start Phase 4", on the plan below; the
@@ -506,7 +549,8 @@ The approved plan, in order. A step is done when it says so here.
    whose prompt shares a prefix with one still prefilling waits for those blocks to be sealed),
    preemption when the cache asks for it, cancellation. Tested against one-token-per-batch
    decoding.
-3. Execution thread fed through the two SPSC rings, sampler (greedy, temperature, top-p,
+3. **Engine threads and sampler: done** (see "Phase 4" under "Done and verified"). As planned:
+   execution thread fed through the two SPSC rings, sampler (greedy, temperature, top-p,
    seeded), `Engine::start` / `EngineHandle::{submit, metrics, shutdown}`, and a
    counting-allocator test of the decode loop on both threads.
 4. N-gram speculation: a draft of k tokens is checked as k + 1 decode rows of one sequence in

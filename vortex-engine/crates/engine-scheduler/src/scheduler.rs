@@ -236,7 +236,7 @@ fn row_sampling(sampling: Sampling, position: usize) -> RowSampling {
     RowSampling {
         temperature: sampling.temperature,
         top_p: sampling.top_p,
-        draw: draw(sampling.seed, position as u64),
+        draw: sampling.draw(position as u64),
     }
 }
 
@@ -318,6 +318,11 @@ impl<T: Tier0Store> Scheduler<T> {
 
     pub fn stats(&self) -> SchedulerStats {
         self.stats
+    }
+
+    /// The number of tokens the model has.
+    pub fn vocab(&self) -> u32 {
+        self.vocab
     }
 
     /// Requests not yet finished.

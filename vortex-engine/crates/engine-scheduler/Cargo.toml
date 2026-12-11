@@ -8,13 +8,14 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+crossbeam-channel.workspace = true
+engine-backend.workspace = true
 engine-core.workspace = true
 engine-kv.workspace = true
 engine-proto.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
-engine-backend.workspace = true
 engine-weights.workspace = true
 safetensors.workspace = true
 tempfile.workspace = true

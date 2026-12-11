@@ -19,11 +19,13 @@ use engine_core::{EngineConfig, EngineError, ModelArch};
 use engine_kv::io::IoEngineKind;
 use engine_kv::{HashDomain, KvCache, KvConfig, NvmeConfig};
 use engine_scheduler::{
-    FinishReason, GenerationRequest, Job, Sampling, Scheduler, StreamEvent, TokenStream, Usage,
+    Engine, EngineHandle, FinishReason, GenerationRequest, Job, RowSampling, Sampler, Sampling,
+    Scheduler, StreamEvent, TokenStream, Usage,
 };
 use engine_weights::Dtype;
 use kit::{Driver, TinyModel, TinySpec, write_gguf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
 #[derive(Debug, Clone)]
@@ -89,41 +91,119 @@ pub fn backend_options(cfg: &EngineConfig, kv_dtype: KvDtype) -> BackendOptions 
     }
 }
 
+/// A scheduler over a cache over a CPU backend, on a model file in a temporary directory.
+pub struct Parts {
+    pub sched: Scheduler<HostKvStore>,
+    pub backend: CpuBackend,
+    pub weights: Arc<ModelWeights>,
+    pub vocab: u32,
+    pub model: TinyModel,
+    pub dir: TempDir,
+}
+
+pub fn parts(opts: &RigOpts) -> Parts {
+    let model = write_gguf(&TinySpec::small(ModelArch::Qwen25, Dtype::Q8_0));
+    let weights = Arc::new(model.open());
+    let vocab = weights.config().vocab_size;
+    let mut backend =
+        CpuBackend::new(weights.clone(), backend_options(&opts.cfg, opts.kv_dtype)).unwrap();
+    let block_bytes = backend.kv_layout().block_bytes();
+    backend
+        .alloc_kv_pool(opts.tier0_slots as usize, block_bytes)
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let (max_sequences, max_blocks_per_seq, max_unsealed_tokens) =
+        Scheduler::<HostKvStore>::kv_limits(&opts.cfg);
+    let kv = KvConfig {
+        block_tokens: opts.cfg.kv_block_tokens,
+        block_bytes,
+        tier1_slots: 0,
+        pin_tier1: false,
+        nvme: (opts.nvme_slots > 0).then(|| NvmeConfig {
+            path: dir.path().join("kv_cache.bin"),
+            slots: opts.nvme_slots,
+            direct_io: true,
+            engine: IoEngineKind::ThreadPool,
+            io_depth: 4,
+            io_threads: 2,
+        }),
+        max_sequences,
+        max_blocks_per_seq,
+        max_unsealed_tokens,
+        watermarks: opts.cfg.watermarks,
+    };
+    let domain = HashDomain::new(1, opts.kv_dtype.hash_tag(), 0, HashDomain::SINGLE_USER_SALT);
+    let cache = KvCache::new(kv, domain, backend.kv_store().unwrap()).unwrap();
+    let sched = Scheduler::new(&opts.cfg, cache, vocab, &opts.eos).unwrap();
+    Parts {
+        sched,
+        backend,
+        weights,
+        vocab,
+        model,
+        dir,
+    }
+}
+
+/// What the model produces for `prompt` with nothing between it and the backend: the tokens,
+/// and why they end.
+pub fn reference(
+    weights: &Arc<ModelWeights>,
+    opts: &RigOpts,
+    prompt: &[u32],
+    max_tokens: u32,
+    sampling: Sampling,
+) -> (Vec<u32>, FinishReason) {
+    let cfg = &opts.cfg;
+    let backend = BackendOptions {
+        max_batch_tokens: cfg.max_context as usize,
+        ..backend_options(cfg, opts.kv_dtype)
+    };
+    let mut be = CpuBackend::new(weights.clone(), backend).unwrap();
+    let slots = cfg.max_context.div_ceil(cfg.kv_block_tokens);
+    let block_bytes = be.kv_layout().block_bytes();
+    be.alloc_kv_pool(slots as usize, block_bytes).unwrap();
+    let mut driver = Driver::new(cfg.kv_block_tokens, slots);
+    let mut sampler = Sampler::new(weights.config().vocab_size as usize);
+    // The token that follows the one at `position`: every batch here has one decode row.
+    let mut choose = |be: &CpuBackend, greedy: u32, position: usize| {
+        if sampling.is_greedy() {
+            return greedy;
+        }
+        let how = RowSampling {
+            temperature: sampling.temperature,
+            top_p: sampling.top_p,
+            draw: sampling.draw(position as u64),
+        };
+        sampler.sample(be.logits(0).expect("the decode row's logits"), how)
+    };
+    let mut seq = driver.prompt(&mut be, prompt);
+    let mut token = choose(&be, driver.result.sampled_tokens[0].1, prompt.len() - 1);
+    let mut out = Vec::new();
+    loop {
+        if opts.eos.contains(&token) {
+            return (out, FinishReason::Stop);
+        }
+        out.push(token);
+        if out.len() >= max_tokens as usize || prompt.len() + out.len() >= cfg.max_context as usize
+        {
+            return (out, FinishReason::Length);
+        }
+        let greedy = driver.decode(&mut be, &mut seq, token);
+        token = choose(&be, greedy, prompt.len() + out.len() - 1);
+    }
+}
+
 impl Rig {
     pub fn new(opts: RigOpts) -> Rig {
-        let model = write_gguf(&TinySpec::small(ModelArch::Qwen25, Dtype::Q8_0));
-        let weights = Arc::new(model.open());
-        let vocab = weights.config().vocab_size;
-        let mut backend =
-            CpuBackend::new(weights.clone(), backend_options(&opts.cfg, opts.kv_dtype)).unwrap();
-        let block_bytes = backend.kv_layout().block_bytes();
-        backend
-            .alloc_kv_pool(opts.tier0_slots as usize, block_bytes)
-            .unwrap();
-        let dir = tempfile::tempdir().unwrap();
-        let (max_sequences, max_blocks_per_seq, max_unsealed_tokens) =
-            Scheduler::<HostKvStore>::kv_limits(&opts.cfg);
-        let kv = KvConfig {
-            block_tokens: opts.cfg.kv_block_tokens,
-            block_bytes,
-            tier1_slots: 0,
-            pin_tier1: false,
-            nvme: (opts.nvme_slots > 0).then(|| NvmeConfig {
-                path: dir.path().join("kv_cache.bin"),
-                slots: opts.nvme_slots,
-                direct_io: true,
-                engine: IoEngineKind::ThreadPool,
-                io_depth: 4,
-                io_threads: 2,
-            }),
-            max_sequences,
-            max_blocks_per_seq,
-            max_unsealed_tokens,
-            watermarks: opts.cfg.watermarks,
-        };
-        let domain = HashDomain::new(1, opts.kv_dtype.hash_tag(), 0, HashDomain::SINGLE_USER_SALT);
-        let cache = KvCache::new(kv, domain, backend.kv_store().unwrap()).unwrap();
-        let sched = Scheduler::new(&opts.cfg, cache, vocab, &opts.eos).unwrap();
+        let Parts {
+            sched,
+            backend,
+            weights,
+            vocab,
+            model,
+            dir,
+        } = parts(&opts);
         Rig {
             sched,
             backend,
@@ -246,33 +326,96 @@ impl Rig {
         panic!("NVMe transfers never finished");
     }
 
-    /// What the model produces for `prompt` with nothing between it and the backend: the
-    /// tokens, and why they end.
+    /// The greedy [`reference`] output.
     pub fn reference(&self, prompt: &[u32], max_tokens: u32) -> (Vec<u32>, FinishReason) {
-        let cfg = &self.opts.cfg;
-        let opts = BackendOptions {
-            max_batch_tokens: cfg.max_context as usize,
-            ..backend_options(cfg, self.opts.kv_dtype)
-        };
-        let mut be = CpuBackend::new(self.weights.clone(), opts).unwrap();
-        let slots = cfg.max_context.div_ceil(cfg.kv_block_tokens);
-        let block_bytes = be.kv_layout().block_bytes();
-        be.alloc_kv_pool(slots as usize, block_bytes).unwrap();
-        let mut driver = Driver::new(cfg.kv_block_tokens, slots);
-        let mut seq = driver.prompt(&mut be, prompt);
-        let mut token = driver.result.sampled_tokens[0].1;
-        let mut out = Vec::new();
-        loop {
-            if self.opts.eos.contains(&token) {
-                return (out, FinishReason::Stop);
+        reference(
+            &self.weights,
+            &self.opts,
+            prompt,
+            max_tokens,
+            Sampling::GREEDY,
+        )
+    }
+}
+
+/// The same parts as [`Rig`], running as an [`Engine`]: two threads and the rings.
+pub struct EngineRig {
+    pub engine: EngineHandle,
+    pub weights: Arc<ModelWeights>,
+    pub opts: RigOpts,
+    pub vocab: u32,
+    _model: TinyModel,
+    dir: TempDir,
+}
+
+impl EngineRig {
+    pub fn new(opts: RigOpts) -> EngineRig {
+        Self::with_backend(opts, |backend| Box::new(backend))
+    }
+
+    /// As [`new`](Self::new), with the backend wrapped by `wrap`.
+    pub fn with_backend(
+        opts: RigOpts,
+        wrap: impl FnOnce(CpuBackend) -> Box<dyn ComputeBackend>,
+    ) -> EngineRig {
+        let Parts {
+            sched,
+            backend,
+            weights,
+            vocab,
+            model,
+            dir,
+        } = parts(&opts);
+        let engine = Engine::start(&opts.cfg, sched, wrap(backend)).expect("start the engine");
+        EngineRig {
+            engine,
+            weights,
+            opts,
+            vocab,
+            _model: model,
+            dir,
+        }
+    }
+
+    pub fn cache_file(&self) -> std::path::PathBuf {
+        self.dir.path().join("kv_cache.bin")
+    }
+
+    pub fn submit(&self, prompt: &[u32], max_tokens: u32, sampling: Sampling) -> TokenStream {
+        let (request, stream) =
+            GenerationRequest::new(prompt.to_vec(), max_tokens, sampling).unwrap();
+        self.engine
+            .submit(request)
+            .expect("the request is accepted");
+        stream
+    }
+
+    pub fn reference(
+        &self,
+        prompt: &[u32],
+        max_tokens: u32,
+        sampling: Sampling,
+    ) -> (Vec<u32>, FinishReason) {
+        reference(&self.weights, &self.opts, prompt, max_tokens, sampling)
+    }
+}
+
+/// Waits for a stream to end. Returns its tokens and its final event.
+pub fn collect(stream: &mut TokenStream) -> (Vec<u32>, FinishReason, Usage) {
+    let deadline = Instant::now() + Duration::from_secs(120);
+    let mut tokens = Vec::new();
+    loop {
+        match stream.try_next() {
+            Some(StreamEvent::Token(t)) => tokens.push(t),
+            Some(StreamEvent::Done { reason, usage }) => return (tokens, reason, usage),
+            None => {
+                assert!(
+                    !stream.is_abandoned(),
+                    "the stream was dropped by the engine"
+                );
+                assert!(Instant::now() < deadline, "the stream never ended");
+                std::thread::sleep(Duration::from_micros(200));
             }
-            out.push(token);
-            if out.len() >= max_tokens as usize
-                || prompt.len() + out.len() >= cfg.max_context as usize
-            {
-                return (out, FinishReason::Length);
-            }
-            token = driver.decode(&mut be, &mut seq, token);
         }
     }
 }

@@ -34,6 +34,12 @@ impl Sampling {
         seed: 0,
     };
 
+    /// The number in `[0, 1)` that picks the token computed from the token at `position`. It
+    /// depends on nothing but the seed and the position.
+    pub fn draw(&self, position: u64) -> f32 {
+        crate::scheduler::draw(self.seed, position)
+    }
+
     pub fn is_greedy(&self) -> bool {
         self.temperature == 0.0
     }
@@ -159,6 +165,24 @@ impl GenerationRequest {
     }
 
     /// Has the scheduler call `wake` whenever it has pushed events to this request's stream.
+    /// Ends a request that never reached the scheduler.
+    pub(crate) fn fail(mut self, failure: Failure) {
+        let usage = Usage {
+            prompt_tokens: self.prompt_len,
+            cached_tokens: 0,
+            completion_tokens: 0,
+        };
+        let done = StreamEvent::Done {
+            reason: FinishReason::Failed(failure),
+            usage,
+        };
+        // The ring has room: nothing was ever put in it.
+        let _ = self.events.push(done);
+        if let Some(wake) = &self.wake {
+            wake();
+        }
+    }
+
     pub fn with_waker(mut self, wake: Waker) -> GenerationRequest {
         self.wake = Some(wake);
         self
