@@ -8,7 +8,7 @@ are logged in the repository's [docs/OPS_LOG.md](../../docs/OPS_LOG.md).
 "Standalone workspace"). It is not a member of the root workspace and shares no code with the
 existing engine under `crates/engine/`; two files were ported from it by copying (see Phase 1).
 
-## Where it stopped (2026-12-11, Phase 4's work done; its CI waits for Docker)
+## Where it stopped (2026-12-11, Phase 4 done and checked; the push waits for the owner)
 
 - Branch `claude/vortex-engine-llm-inference-d56b96`, based on `main` 9664ee1. **Origin has
   Phases 1, 2 and 3 (56f5cbe)**: Phases 1 and 2 (74bff0a) were pushed 2026-12-10 about 22:20
@@ -34,19 +34,16 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   on no transfer-only queue (finding 8); the CPU reference has no AVX-512 path (finding 13).
 - **Phase 4's work is done** (owner, 2026-12-11: "Yes, start Phase 4"): all seven steps of
   the plan under "In flight". Its commits are **local, not pushed**: f9710ad (the Phase 3
-  push record), 46de93f, dc9f388, 989ed70, 8f70773, 3c69e23, e86201d, 1c2bebb, e345c64 (the
-  last code commit) and the record commit that carries this text.
+  push record), 46de93f, dc9f388, 989ed70, 8f70773, 3c69e23, e86201d, 1c2bebb, e345c64,
+  b1267ec (a record), ea3cbf0 (the last code commit: what the first run on Linux found) and
+  the record commit that carries this text.
 - **Gate 4** ("End-to-end integration test serves 8 concurrent streaming requests sharing a
   4k-token system prompt, verifying prefix-cache hits and clean shutdown"): **the test passes**
-  on the CPU, Metal and Vulkan (MoltenVK) backends; see "Step 7" under "Done and verified".
-- **CI on e345c64 is not complete, so no push has been proposed.** Docker Desktop was not
-  running when CI was started (2026-12-11 08:46 PST; its socket directory was emptied at
-  08:20; this work did not stop it and did not start it: starting a service is the owner's
-  call). Without Docker `vortex-engine/scripts/ci-local.sh` runs nothing, not even its macOS
-  leg. Done instead: the macOS leg's nine steps by hand on a clean extract of e345c64 with
-  Rust 1.100.1, all passing. **Not run on e345c64: the Linux leg (Mesa's software Vulkan,
-  the Gate 4 test and the command-line tests in a container) and the repository's
-  `scripts/ci-local.sh`.** Phase 4's code has never run on Linux.
+  on the CPU and Metal backends (macOS; CPU also on Linux) and on Vulkan through MoltenVK. It
+  cannot run on Mesa 22.3's software Vulkan driver, which computes no context that long
+  (finding 21); the engine refuses there instead of answering wrongly.
+- **CI on ea3cbf0: both scripts pass** (see "Step 7" under "Done and verified"). **No push has
+  been made; the one push proposal is the owner's to answer.**
 - Nothing uncommitted at this commit. The build image is **attached** (since 2026-12-10 22:59
   PST) and was left attached; `hdiutil detach /Volumes/LLMarioBuild` detaches it.
 
@@ -654,7 +651,7 @@ Commands are run in `vortex-engine/` on macOS 27 (Apple M4 Max), Rust 1.92.0, de
   error, exit status 2). `setup.rs`: the options both commands share (`--tokenizer`,
   `--chat-template`, `--backend`, `--config` for an `EngineConfig` JSON file, `--context`,
   `--parallel`, `--kv-memory-mb`, `--kv-host-mb`, `--kv-dir`, `--kv-file-mb`, `--kv-dtype`,
-  `--no-direct-io`, `--speculate`, `--log-level`). `log.rs`: a `tracing` subscriber of about
+  `--kv-io` (added with the first Linux run, below), `--no-direct-io`, `--speculate`, `--log-level`). `log.rs`: a `tracing` subscriber of about
   60 lines that writes one line per event to standard error, so warnings are seen (no
   `tracing-subscriber` crate). No new crate in this step; `engine-scheduler` re-exports
   `KvDtype`.
@@ -801,9 +798,79 @@ Commands are run in `vortex-engine/` on macOS 27 (Apple M4 Max), Rust 1.92.0, de
     Gate 4 test on Vulkan); 0 warning lines. This is evidence, not a recorded pass.
   - The Linux leg and the repository's `scripts/ci-local.sh`: **not run** (both need Docker).
 
+**Phase 4's first run on Linux, and what it found** (2026-12-11 from 09:58 PST; owner: "Yes,
+start Docker"; Docker Desktop turned out to be running again already):
+
+- `vortex-engine/scripts/ci-local.sh e345c64`: macOS **PASS** (304 passed, 0 failed, 22
+  ignored, 0 warning lines, Vulkan tests run); Linux **FAIL** (4 tests). Three causes, all
+  fixed in the commit after e345c64:
+  1. **The launcher could only use the platform's own cache-file I/O**, which on Linux is
+     `io_uring`, and Docker's seccomp profile forbids it (finding 1). `launch` refused to
+     start, loudly and correctly, but there was no way to choose the thread pool: every test
+     that launches an engine with a cache file failed in the container, and so would
+     `vortex serve --kv-dir` in any such container. Now `LaunchOptions::io_engine`
+     (`IoEngineKind`, default `Platform`) and `--kv-io platform|io-uring|threads`. Nothing
+     falls back by itself; the tests choose the thread pool. New test: on macOS `io-uring`
+     is an explicit error and leaves no cache file.
+  2. **On Mesa 22.3's software driver the Vulkan backend computed long contexts wrongly, with
+     no error** (finding 21). The Gate 4 test on Vulkan showed it: tokens that were neither
+     the CPU's nor MoltenVK's. Narrowed with a throwaway test: right up to a context of 1,235
+     tokens, wrong from 1,236, alone and through the server alike, at every try. The cause is
+     the driver, not the kernel's arithmetic: llvmpipe ends every loop of a shader invocation
+     once the invocation has made 65,535 loop rounds in all, and the kernel carries on with
+     what it has. The attention kernel makes `context * (3 * (head_dim + 1) + 2) + 2 *
+     (head_dim + 1) + 2` rounds for a token, which with the test model's heads of 16 passes
+     65,535 between 1,235 and 1,236: exactly where it went wrong. MoltenVK has no such limit.
+     Now: when a Vulkan backend starts it runs `shaders/vulkan/loop_selftest.comp` (one loop
+     of 4,194,304 rounds, reporting how many ran). If the driver cut it short, the backend
+     logs a warning, works out the longest context whose attention fits, and **refuses any
+     batch beyond it with an error**; `launch` refuses a configuration whose context is longer
+     (and `--backend auto` then takes the CPU, with the usual warning); a model whose rows are
+     too wide for the other kernels' loops is refused when the backend is created. Tests:
+     the arithmetic (everywhere); on a device, "a long context is right or refused" (on
+     llvmpipe: 1,235 tokens within 3.0e-6 of the CPU reference, 1,236 refused; on MoltenVK:
+     1,400 tokens within 2.3e-5) and the refusal at launch.
+  3. **`vortex-engine/scripts/ci-local.sh` went on after a failed step.** A leg is called from an `if`,
+     where `set -e` does nothing, so after the failed step the rest ran and the leg's result
+     was the last step's. Here the last step failed too, so the leg was (rightly) FAIL, but a
+     failed `clippy` followed by passing tests would have been recorded as a pass. Fixed:
+     every step and set-up command ends the leg on failure, and a leg whose log has a failed
+     test result is FAIL whatever its exit status. **The earlier pass records were checked
+     again**: none of the logs of the eight recorded runs has an `error` line, a failed test
+     result or a formatting difference, so they stand.
+- **Gate 4 on Vulkan** is therefore proven on MoltenVK only. On Mesa 22.3's llvmpipe it cannot
+  run (4,200 tokens of context; that driver computes 1,235 with the test model), and the
+  engine says so at launch. The CI script runs that one test on the Mac only and says so in
+  the Linux log.
+
+- **Mutation check after these fixes** (2026-12-11 10:17 to 10:19 PST): the eight Vulkan
+  kernel mutations that had waited for Docker (46 to 53) and four new ones (88 "the chosen
+  cache-file I/O is ignored", 89 "`--kv-io threads` is taken for the platform's way", 90 "the
+  context limit forgets the round that ends each loop", 91 "a batch beyond the loop limit is
+  computed"): **12 caught, 0 not caught.** With the earlier runs, all 91 mutations in the
+  script have been caught on the current code or on code that differs only in these fixes.
+  Not covered by a mutation on the Mac: that the loop self-test's answer is used at all
+  (MoltenVK has no limit); the Linux leg's two device tests cover it.
+- **CI on ea3cbf0** (2026-12-11 10:21 to 10:23 PST, `VORTEX_CI_CACHE=/Volumes/LLMarioBuild/vortex-ci
+  vortex-engine/scripts/ci-local.sh`, clean checkout, Rust 1.100.1): **PASS.** macOS: 310
+  passed, 0 failed, 25 ignored (49 suites), 0 warning lines, Vulkan tests run (MoltenVK),
+  Gate 4 on Vulkan among them. Linux (arm64, Mesa 22.3.6 llvmpipe): 291 passed, 0 failed, 28
+  ignored (48 suites), 0 warning lines, Vulkan tests run, Gate 4 on Vulkan not run there.
+  Record: `<git common dir>/ci-local/vortex-ea3cbf0e205c94231ff8cd5c9cab2992be47cdfe.pass`.
+  The four `io_uring` tests are still ignored in the Linux leg (finding 1).
+- **The repository's CI on ea3cbf0** (2026-12-11 10:23 to 10:26 PST, `LLMARIO_CI_NO_PULL=1
+  scripts/ci-local.sh`, run 20261211182319-92305, clean checkout; the pull of a newer Rust
+  image was switched off so that nothing was downloaded): **PASS**, all six jobs (linux-test
+  493 passed, macos-test 514 passed and 1 ignored, linux-engine 4, macos-engine 4,
+  macos-desktop 32 node tests, licenses ok; 0 failed). It does not build this workspace
+  (finding 3). Record: `<git common dir>/ci-local/ea3cbf0e205c94231ff8cd5c9cab2992be47cdfe.pass`.
+- cargo-deny on this workspace's lock file (unchanged since step 5: 160 packages; run again
+  2026-12-11 08:45): licences, bans and sources ok; advisories fail on RUSTSEC-2024-0436
+  alone (`paste`, finding 2).
+
 ## In flight / interrupted
 
-**Phase 4's work is done; what is left is CI's Linux leg and the push.** (Owner, 2026-12-11:
+**Phase 4's work is done; what is left is the push, which waits for the owner.** (Owner, 2026-12-11:
 "Yes, start Phase 4", on the plan below; the
 approval covers adding the `tokio` and `axum` crates and downloading Qwen2.5-0.5B-Instruct's
 `tokenizer.json` from Hugging Face to `/Volumes/ARGUS5/AIPROJECTS/vortex-models/`). Starting it
@@ -837,9 +904,9 @@ The approved plan, in order. A step is done when it says so here.
 6. **Command line: done** (see "Phase 4" under "Done and verified"). As planned:
    `engine-cli`: `vortex serve` and `vortex bench`, hand-written argument parser. Real-model
    check with the Qwen GGUF and its `tokenizer.json`.
-7. **Gate 4 test, mutation check, CI script: done** (see "Step 7" under "Done and verified").
-   **Still to do: CI on the commit** (the Linux leg and the repository's script; they wait for
-   Docker), **then the one push proposal** (nothing has been pushed or proposed).
+7. **Gate 4 test, mutation check, CI script, CI on the commit: done** (see "Step 7" and
+   "Phase 4's first run on Linux" under "Done and verified"). **Still to do: the push**, on
+   the owner's word to the one push proposal.
 
 Left out by the plan: `opentelemetry`, `clap`, Jinja templates, a tokenizer built from GGUF
 metadata, TLS, tool calling.
@@ -852,7 +919,10 @@ metadata, TLS, tool calling.
    the seccomp profile off (see "Gate 2"), which the owner approved for that one run. They are
    not rerun automatically: after a change to `engine-kv/src/io/uring.rs` or `tiering.rs`, run
    the command in "How to resume" again (it switches a security setting off for one container,
-   so it needs the owner's word each time, or a standing one). Open: whether
+   so it needs the owner's word each time, or a standing one). Since 2026-12-11 an engine
+   can be told to use the thread pool instead (`LaunchOptions::io_engine`, `vortex ...
+   --kv-io threads`); in a container with Docker's default seccomp profile, `--kv-dir` needs
+   it. Open: whether
    `vortex-engine/scripts/ci-local.sh` should get that as a third leg. The platform default on
    Linux is `io_uring` and fails loudly where it is forbidden; the thread-pool engine has to be
    selected explicitly (`IoEngineKind::ThreadPool`). Tested on one kernel only (6.12, arm64).
@@ -1010,21 +1080,32 @@ metadata, TLS, tool calling.
     Rust, and all of them still pass; the release-build tests in CI are unchanged. Removing
     the stanza puts everything back and makes the CPU gate test take about 2.5 minutes.
 
+21. **Mesa 22.3's llvmpipe ends shader loops after 65,535 rounds** (medium; found 2026-12-11
+    by Gate 4 on Linux; the silent wrong result is fixed, the limit itself is the driver's).
+    On that driver the Vulkan backend computes contexts of at most 1,235 tokens with the test
+    model and about 331 with heads of 64 elements (a real model), and refuses longer ones. So
+    the software driver is good for the short-context parity tests and for nothing long, and
+    Gate 4 on Vulkan rests on MoltenVK alone (see also finding 8). Not verified: whether a
+    newer Mesa has the limit (the self-test measures it, so nothing needs changing if it does
+    not), and whether any vendor driver has one. Owner's options: leave it; put a newer Mesa
+    in the CI image (a download) and see; or split the attention kernel's loop over the
+    context across several invocations (a redesign of a Phase 3 kernel, with a buffer of
+    partial sums the present design avoids).
+
 ## Next steps, in order
 
 1. Done 2026-12-11 06:25 PST: Phase 3 pushed to the branch on origin (56f5cbe). The record
    commit after it is local and goes out with the next approved push.
 2. Owner: whether Gate 3 is passed (findings 8, 10, 13), and findings 1, 2, 4, 7, 16; whether
    and when this branch goes to `main`.
-3. Phase 4, what is left: with Docker running, `VORTEX_CI_CACHE=/Volumes/LLMarioBuild/vortex-ci
-   vortex-engine/scripts/ci-local.sh e345c64` and the repository's `scripts/ci-local.sh` on
-   the head commit (from the repository root). Phase 4 has not run on Linux: expect to look at
-   the command-line tests (they run the built `vortex` and signal it with `kill`) and the
-   server tests (loopback sockets) in the container. Also rerun the eight Vulkan kernel
-   mutations (`scripts/mutation-check.py 46 47 48 49 50 51 52 53`). Fix what fails, rerun, record, then
-   propose ONE push of the local commits listed under "Where it stopped" and wait for the
-   owner's word. The push redeploys nothing (no workflow or service watches this branch).
-4. If asked for: an AVX2 or AVX-512 path (finding 13); Metal and Vulkan kernel speed (finding
+3. Phase 4, what is left: the owner's answer to the push proposal. On a yes: `git push origin
+   claude/vortex-engine-llm-inference-d56b96` (no force), check `git ls-remote`, log it in the
+   ops log, update this file. If anything is committed to `vortex-engine/` before the push,
+   run both CI scripts on the new head first. The push redeploys nothing (no workflow or
+   service watches this branch).
+4. Owner: the Phase 4 decisions listed in findings 18, 20 and 21, and whether Gate 4 is
+   called passed with Vulkan proven on MoltenVK only.
+5. If asked for: an AVX2 or AVX-512 path (finding 13); Metal and Vulkan kernel speed (finding
    11); matrices split across buffers for small-limit Vulkan drivers (finding 14).
 
 ## How to resume
@@ -1072,6 +1153,9 @@ scripts/compare-llamacpp.py --model <file.gguf> --kv f32 [--backend metal|vulkan
 # Phase 4
 cargo test -p engine-scheduler -p engine-server -p engine-cli
 cargo test -p engine-scheduler --test launch --test devices -- --ignored   # Vulkan; needs the loader variable above
+cargo test -p engine-server --test gate4                    # Gate 4 on the CPU and on Metal
+cargo test -p engine-server --test gate4 -- --ignored       # Gate 4 on Vulkan (MoltenVK; not Mesa 22's llvmpipe)
+scripts/mutation-check.py [numbers]                         # the Vulkan kernel ones (46 to 53) need Docker
 cargo build --release -p engine-cli            # the binary is target/release/vortex
 M=/Volumes/ARGUS5/AIPROJECTS/vortex-models
 target/release/vortex bench --model $M/qwen2.5-0.5b-instruct-q4_k_m.gguf \
