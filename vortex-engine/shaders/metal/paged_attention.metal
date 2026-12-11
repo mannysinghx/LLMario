@@ -36,6 +36,8 @@ struct AttnParams {
     float scale;
     uint first_token;   // the call's first token in the batch
     uint segs;          // segments a token has room for in `partial`
+    uint combine_threads;  // paged_attention_combine: threads of one threadgroup
+    uint combine_width;    // paged_attention_combine: threads of one SIMD group
     uint _pad;
 };
 
@@ -49,7 +51,13 @@ static inline float dot_key(device const float *q, device const uchar *key, uint
     if (f16 != 0u) {
         device const packed_half4 *k4 = (device const packed_half4 *)key;
         device const half *k = (device const half *)key;
-        for (uint i = 0; i < quads; i++) {
+        uint i = 0;
+        for (; i + 8u <= quads; i += 8u) {
+            for (uint k = 0; k < 8u; k++) {
+                sum += float4(q4[i + k]) * float4(half4(k4[i + k]));
+            }
+        }
+        for (; i < quads; i++) {
             sum += float4(q4[i]) * float4(half4(k4[i]));
         }
         for (uint d = quads * 4u; d < n; d++) {
@@ -58,7 +66,13 @@ static inline float dot_key(device const float *q, device const uchar *key, uint
     } else {
         device const packed_float4 *k4 = (device const packed_float4 *)key;
         device const float *k = (device const float *)key;
-        for (uint i = 0; i < quads; i++) {
+        uint i = 0;
+        for (; i + 8u <= quads; i += 8u) {
+            for (uint k = 0; k < 8u; k++) {
+                sum += float4(q4[i + k]) * float4(k4[i + k]);
+            }
+        }
+        for (; i < quads; i++) {
             sum += float4(q4[i]) * float4(k4[i]);
         }
         for (uint d = quads * 4u; d < n; d++) {
@@ -135,12 +149,24 @@ kernel void paged_attention_v2(
             threadgroup const float *w = weights + (j - first);
             if (p.f16 != 0u) {
                 device const half *v = (device const half *)(pool + at) + d;
-                for (uint t = 0; t < run; t++) {
+                uint t = 0;
+                for (; t + 16u <= run; t += 16u) {
+                    for (uint k = 0; k < 16u; k++) {
+                        acc += w[t + k] * float(v[(t + k) * token_elems]);
+                    }
+                }
+                for (; t < run; t++) {
                     acc += w[t] * float(v[t * token_elems]);
                 }
             } else {
                 device const float *v = (device const float *)(pool + at) + d;
-                for (uint t = 0; t < run; t++) {
+                uint t = 0;
+                for (; t + 16u <= run; t += 16u) {
+                    for (uint k = 0; k < 16u; k++) {
+                        acc += w[t + k] * v[(t + k) * token_elems];
+                    }
+                }
+                for (; t < run; t++) {
                     acc += w[t] * v[t * token_elems];
                 }
             }
@@ -152,37 +178,67 @@ kernel void paged_attention_v2(
 
 // paged_attention_combine: the attention output of each (head, token) from its segments'
 // (m, s, o). Segment i's sums were taken against its own maximum m_i; exp(m_i - M) brings them
-// to the largest, M (and is exactly 1 for the segment that holds it). One thread per
-// (dimension, head, token).
+// to the largest, M (and is exactly 1 for the segment that holds it).
+//
+// One threadgroup of `combine_threads` threads (the head's dimensions, rounded up to whole
+// SIMD groups) per (head, token):
+//
+//   1. every SIMD group finds M, its threads sharing out the segments;
+//   2. COMBINE_STRIP segments at a time, the first threads compute a segment's worth
+//      exp(m_i - M) each, into threadgroup memory, and then thread d adds the strip to its
+//      sums for dimension d, in the segments' order.
+
+// Segments whose worths threadgroup memory holds at a time.
+#define COMBINE_STRIP 8
+
 kernel void paged_attention_combine(
     constant AttnParams &p [[buffer(0)]],
     device const float *partial [[buffer(1)]],
     device float *out [[buffer(2)]],
     device const uint *positions [[buffer(3)]],
-    uint3 id [[thread_position_in_grid]])
+    uint3 group [[threadgroup_position_in_grid]],
+    ushort thread_id [[thread_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]])
 {
-    uint d = id.x;
-    uint head = id.y;
-    if (d >= p.head_dim || head >= p.heads || id.z >= p.tokens) {
-        return;
-    }
-    uint token = p.first_token + id.z;
+    threadgroup float worth[COMBINE_STRIP];
+    uint head = group.x;
+    uint token = p.first_token + group.y;
     uint context = positions[token] + 1u;
     uint segs = (context + SEGMENT - 1u) / SEGMENT;
     uint stride = p.head_dim + 2u;
-    device const float *base = partial + (ulong(id.z) * p.heads + head) * p.segs * stride;
+    device const float *base = partial + (ulong(group.y) * p.heads + head) * p.segs * stride;
 
+    // 1. The largest maximum.
     float largest = -INFINITY;
-    for (uint i = 0; i < segs; i++) {
+    for (uint i = lane; i < segs; i += p.combine_width) {
         largest = max(largest, base[i * stride]);
     }
+    largest = simd_max(largest);
+
+    // 2. A strip of segments at a time.
+    uint d = thread_id;
     float s = 0.0f;
     float o = 0.0f;
-    for (uint i = 0; i < segs; i++) {
-        device const float *part = base + i * stride;
-        float worth = part[0] == largest ? 1.0f : exp(part[0] - largest);
-        s += worth * part[1];
-        o += worth * part[2u + d];
+    for (uint strip = 0; strip < segs; strip += COMBINE_STRIP) {
+        uint end = min(strip + COMBINE_STRIP, segs);
+        // The last strip's worths are no longer being read.
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (thread_id < COMBINE_STRIP) {
+            // Past the last segment: no worth, and (below) the last segment's sums again.
+            float m = base[min(strip + thread_id, end - 1u) * stride];
+            float w = m == largest ? 1.0f : exp(m - largest);
+            worth[thread_id] = strip + thread_id < end ? w : 0.0f;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (d < p.head_dim) {
+            for (uint e = 0; e < COMBINE_STRIP; e++) {
+                device const float *part = base + min(strip + e, end - 1u) * stride;
+                s += worth[e] * part[1];
+                o += worth[e] * part[2u + d];
+            }
+        }
     }
-    out[(ulong(token) * p.heads + head) * p.head_dim + d] = o / s;
+    if (d < p.head_dim) {
+        out[(ulong(token) * p.heads + head) * p.head_dim + d] = o / s;
+    }
 }

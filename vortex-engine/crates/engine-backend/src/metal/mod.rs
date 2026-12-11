@@ -36,8 +36,9 @@
 //!
 //! - Attention cuts a token's context into segments of `SEGMENT` positions, one threadgroup
 //!   each, so that one decode token over a long context keeps the GPU busy; a second kernel
-//!   adds the segments up in order. The partial results live in a buffer made once, and a
+//!   adds the segments up in order, one threadgroup a head. The partial results live in a buffer made once, and a
 //!   batch whose segments do not all fit it is computed some tokens at a time.
+//! - The norm adds a token's squares in an order the hidden size and the device decide.
 //! - The two families of matrix kernels (one for a few tokens, one for many) sum a row in the
 //!   same order, a chunk of 64 columns at a time with fused multiply-adds, so it does not
 //!   matter which of them a batch's size picks.
@@ -117,6 +118,21 @@ fn gemv_shape(cols: usize, width: usize, most_threads: usize) -> (usize, usize) 
     }
 }
 
+/// SIMD groups in a threadgroup of the norm kernel, at most (`NORM_GROUPS` in the shader).
+const NORM_GROUPS: usize = 32;
+
+/// The threadgroup of the norm kernel for `hidden` elements, where a SIMD group is `width`
+/// threads and a threadgroup at most `most_threads`: its SIMD groups, as many as give every
+/// thread one element where the device allows it, and never more than one SIMD group can
+/// reduce the sums of.
+fn norm_groups(hidden: usize, width: usize, most_threads: usize) -> usize {
+    hidden
+        .div_ceil(width)
+        .min(most_threads / width)
+        .min(width)
+        .clamp(1, NORM_GROUPS)
+}
+
 /// Positions in one segment of a token's context (`SEGMENT` in the shader).
 const SEGMENT: u32 = 64;
 
@@ -149,10 +165,10 @@ struct NormParams {
     src_first: u32,
     dst_first: u32,
     has_delta: u32,
-    width: u32,
+    threads: u32,
     weight_offset: u32,
     eps: f32,
-    _pad: u32,
+    groups: u32,
 }
 
 #[repr(C)]
@@ -195,6 +211,8 @@ struct AttnParams {
     scale: f32,
     first_token: u32,
     segs: u32,
+    combine_threads: u32,
+    combine_width: u32,
     _pad: u32,
 }
 
@@ -215,7 +233,7 @@ struct KvStoreParams {
 const _: () = assert!(size_of::<NormParams>() == 32);
 const _: () = assert!(size_of::<RopeParams>() == 16);
 const _: () = assert!(size_of::<GemvParams>() == 40);
-const _: () = assert!(size_of::<AttnParams>() == 72);
+const _: () = assert!(size_of::<AttnParams>() == 80);
 const _: () = assert!(size_of::<KvStoreParams>() == 48);
 
 fn gemv_kernel(dtype: Dtype) -> Result<Kernel> {
@@ -309,6 +327,9 @@ pub struct MetalBackend {
     partial_slots: usize,
     /// The most threads a threadgroup of the small-batch matrix kernels is given.
     gemv_threads: usize,
+    /// Threads in a threadgroup of the kernel that combines attention segments: one for
+    /// every dimension of a head, in whole SIMD groups.
+    combine_threads: usize,
     /// Rows of the last batch, and how many of the last were decode rows.
     last_rows: usize,
     last_decode: usize,
@@ -354,6 +375,17 @@ impl MetalBackend {
                     gpu.name()
                 )));
             }
+        }
+        let combine_width = gpu.width(Kernel::AttentionCombine);
+        let combine_threads = (cfg.head_dim() as usize).div_ceil(combine_width) * combine_width;
+        if combine_threads > gpu.max_group(Kernel::AttentionCombine) {
+            return Err(EngineError::Unsupported(format!(
+                "attention heads of {} dimensions; `{}` runs threadgroups of at most {} \
+                 threads, and the Metal attention kernels give every dimension one",
+                cfg.head_dim(),
+                gpu.name(),
+                gpu.max_group(Kernel::AttentionCombine)
+            )));
         }
         // The model file, shared as it is mapped. A mapping covers whole pages, so its length
         // rounded up to a page is still mapped (the tail past the end of the file reads as
@@ -440,6 +472,7 @@ impl MetalBackend {
             table_capacity,
             partial_slots,
             gemv_threads: most_threads,
+            combine_threads,
             last_rows: 0,
             last_decode: 0,
         })
@@ -556,22 +589,28 @@ impl MetalBackend {
         let half_split = u32::from(self.weights.rope_pairing() == RopePairing::HalfSplit);
         let slot_bytes = self.pool()?.slot_bytes() as u64;
 
+        let norm_width = self.gpu.width(Kernel::Norm);
+        let norm_groups = norm_groups(
+            hidden as usize,
+            norm_width,
+            self.gpu.max_group(Kernel::Norm),
+        );
         let norm = |first: usize, count: usize, to: usize, has_delta: bool, weight: u32| {
             let params = NormParams {
                 hidden,
                 src_first: first as u32,
                 dst_first: to as u32,
                 has_delta: u32::from(has_delta),
-                width: self.gpu.width(Kernel::Norm) as u32,
+                threads: (norm_groups * norm_width) as u32,
                 weight_offset: weight,
                 eps: cfg.rms_norm_eps,
-                _pad: 0,
+                groups: norm_groups as u32,
             };
             pass.run(
                 Kernel::Norm,
                 &params,
                 &[(&b.x, 0), (&b.proj, 0), (&b.n, 0), (&b.vectors, 0)],
-                Grid::Groups(count, 1, 1),
+                Grid::Sized(norm_groups * norm_width, count, 1, 1),
             );
         };
         let rope = |values: &Buf, heads: u32| {
@@ -651,6 +690,8 @@ impl MetalBackend {
                     scale: 1.0 / (head_dim as f32).sqrt(),
                     first_token: first as u32,
                     segs,
+                    combine_threads: self.combine_threads as u32,
+                    combine_width: self.gpu.width(Kernel::AttentionCombine) as u32,
                     _pad: 0,
                 };
                 pass.run(
@@ -670,7 +711,7 @@ impl MetalBackend {
                     Kernel::AttentionCombine,
                     &attention,
                     &[(&b.partial, 0), (&b.attn, 0), (&b.positions, 0)],
-                    Grid::Threads(head_dim as usize, heads as usize, count),
+                    Grid::Sized(self.combine_threads, heads as usize, count, 1),
                 );
                 first += count;
             }
@@ -883,6 +924,20 @@ mod tests {
         // No room for even one token is the caller's error to report.
         assert_eq!(attention_call(&[640], 8), (0, 0));
         assert_eq!(attention_call(&[], 8), (0, 0));
+    }
+
+    #[test]
+    fn the_norm_kernel_is_given_a_thread_an_element_where_it_can_be() {
+        // 896 elements are 28 SIMD groups of 32; 64 are two; 16 are part of one.
+        assert_eq!(norm_groups(896, 32, 1024), 28);
+        assert_eq!(norm_groups(64, 32, 1024), 2);
+        assert_eq!(norm_groups(16, 32, 1024), 1);
+        // No more SIMD groups than the device's threadgroups hold, than the kernel has room
+        // for, or than one SIMD group has threads to reduce the sums of.
+        assert_eq!(norm_groups(896, 32, 256), 8);
+        assert_eq!(norm_groups(4096, 32, 1024), 32);
+        assert_eq!(norm_groups(8192, 64, 4096), NORM_GROUPS);
+        assert_eq!(norm_groups(4096, 16, 1024), 16);
     }
 
     #[test]
