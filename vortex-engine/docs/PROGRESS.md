@@ -40,9 +40,10 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   pushed:** 1327f8f (the record of that push, documents only), 7438c6a (the gate verdicts,
   `scripts/bench-llamacpp.py` and the benchmark record), b07655e (finding 22, Qwen4),
   9af1007 (**code**: the Metal attention kernel in segments, speed step 1), baed842 (its
-  record), 3e901a8 (**code**: the Metal matrix kernels, speed steps 2 and 3) and the record
-  commit after it. They go out with the next approved push, after both CI scripts on the
-  head; neither CI script has run on 9af1007 or 3e901a8.
+  record), 3e901a8 (**code**: the Metal matrix kernels, speed steps 2 and 3), 848f2ea (its
+  record), 2ace16f (**code**: the default KV pool size, speed step 4) and the record commit
+  after it. They go out with the next approved push, after both CI scripts on the head;
+  neither CI script has run on 9af1007, 3e901a8 or 2ace16f.
 - **Gate 4** ("End-to-end integration test serves 8 concurrent streaming requests sharing a
   4k-token system prompt, verifying prefix-cache hits and clean shutdown"): **the test passes**
   on the CPU and Metal backends (macOS; CPU also on Linux) and on Vulkan through MoltenVK. It
@@ -993,7 +994,7 @@ parity tests green, gets its mutations, and ends with the benchmark above run ag
 3. **Done in a first form (3e901a8).** Matrix kernel for decode: a few rows shared out
    across a SIMD group. 7.8 ms a token became 6.6 ms; decoding the weights is now most of
    it (see "what is left" below).
-4. Default cache size from `--context` x `--parallel` (memory).
+4. **Done (2ace16f, see below).** Default cache size from `--context` x `--parallel` (memory).
 5. The same three kernels in Vulkan's GLSL (which also shortens the loops that finding 21 is
    about), parity run on MoltenVK and llvmpipe.
 6. CPU reference backend on several threads, still the numerical reference.
@@ -1167,12 +1168,60 @@ What was tried and measured on the way (each a profile of the same request):
   contexts; then the tile kernel itself (finding 23).
 - Eight rows decoding together: matrices 15.9 ms, attention 4.0 ms a pass.
 
+### Step 4: the default size of the KV pool (2026-12-11, commit 2ace16f, local)
+
+Tier 0 was 1 GiB unless `--kv-memory-mb` said otherwise. With no size given it is now what
+`--parallel` sequences of `--context` tokens need to stay under the critical watermark (at
+which a sequence is preempted), and **at most 1 GiB, as before, unless one sequence needs
+more** (`automatic_tier0_blocks`, `crates/engine-scheduler/src/launch.rs`). So the default
+only ever got smaller, except for a model whose single sequence did not fit 1 GiB, which was
+refused before and now gets what one sequence needs. `LaunchOptions::kv_memory_bytes` is an
+`Option` for this (the cross-crate change: `engine-scheduler`, `engine-cli`, and the tests of
+`engine-server`). A size that is given is used as before.
+
+Worth knowing: at the defaults (16 sequences of 4,096 tokens) a model with large blocks does
+not get room for all 16 at full length (an 8B model with half-float keys and values would
+need about 9 GB); it gets 1 GiB as before, and the cache evicts and preempts as it does with
+any size.
+
+Checked on 2ace16f's code (macOS, working tree, before the commit):
+
+- `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets -- -D warnings`
+  clean; `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p engine-scheduler -p engine-cli`
+  clean.
+- `cargo test --workspace`: **292 passed, 0 failed, 24 ignored** (41 suites). New: a unit
+  test of the rule and `without_a_size_the_pool_is_what_the_sequences_need`
+  (`crates/engine-scheduler/tests/launch.rs`).
+- `cargo test --release -p engine-scheduler --locked --test zero_alloc`: 1 passed.
+- Mutations 105 to 107 (`scripts/mutation-check.py 105 106 107`): 3 caught; sources restored
+  (107 in all).
+- Footprint (`scripts/bench-llamacpp.py --backends gpu --repeats 1 --system-tokens 600
+  --max-tokens 32`, no size given, `--context 1016 --parallel 8`): **440 MiB** (1,451 MiB
+  before this step; llama.cpp 484 MiB in the same run). At `--context 4512 --parallel 8`
+  with no size given: 805 MiB (785 MiB with the 432 MiB the benchmark gives).
+- **Not run:** either CI script, the Linux leg.
+
 ## In flight / interrupted
 
 **Nothing is in flight.** Phase 4's work is done and pushed. The speed work (see "After
-Phase 4: speed") is approved ("Speed work first"); its steps 1 to 3 are done and committed
-locally (3 in a first form), nothing is half-written, and step 4 (the default cache size) is
-next and not started.
+Phase 4: speed") is approved ("Speed work first"); its steps 1 to 4 are done and committed
+locally (3 in a first form), nothing is half-written. Step 5 (the Metal kernels' counterparts
+in Vulkan's GLSL) is next and **not started** (its sources were read, nothing was changed). It
+does not wait for finding 23: GLSL has no SIMD-group matrices, so Vulkan gets the spelt-out
+kernels either way.
+
+**Asked of the owner 2026-12-11 12:55 PST, not yet answered: the order of what is left.** The
+plan says Vulkan next. The profile says the largest gap to llama.cpp on Metal is now decode
+(103 against 313 tokens a second), and closing it means changing the weight decoders and
+probably the order of summation ("what is left" under steps 2 and 3). Recommended: finish
+that on Metal first and mirror the kernels to Vulkan once, since a Vulkan mirror written now
+would be written again after it. Notes for the Vulkan step, from reading its sources:
+`shaders/vulkan/fused_dequant_gemv.comp` is one invocation per output element and
+`paged_attention.comp` one per (head, token) with two passes over the keys; the new kernels
+need workgroup shared memory and barriers (no subgroup operations, which are an optional
+feature), `precise` sums so that two kernels add alike on any driver, fifteen more SPIR-V
+modules from `scripts/build-shaders.sh`, the loop limit of finding 21 worked out again (a
+group walks 64 positions, not a whole context), and Vulkan mutations 46 to 53 rewritten.
 (Owner, 2026-12-11:
 "Yes, start Phase 4", on the plan below; the
 approval covers adding the `tokio` and `axum` crates and downloading Qwen2.5-0.5B-Instruct's
@@ -1448,9 +1497,9 @@ metadata, TLS, tool calling.
 4. Owner: the Phase 4 decisions listed in findings 18, 20 and 21, and whether Gate 4 is
    called passed with Vulkan proven on MoltenVK only.
 5. **Next in the speed plan** ("After Phase 4: speed"): steps 1 to 3 are done on Metal
-   (3e901a8). Then, in the plan's order, step 4 (default cache size from `--context` x
-   `--parallel`), step 5 (the same kernels in Vulkan's GLSL), step 6 (CPU on several
-   threads); "what is left" under steps 2 and 3 lists what would make Metal faster still
+   (3e901a8) and step 4 (2ace16f). Then, in the plan's order, step 5 (the same kernels in
+   Vulkan's GLSL, the spelt-out ones: GLSL has no SIMD-group matrices) and step 6 (CPU on
+   several threads); "what is left" under steps 2 and 3 lists what would make Metal faster still
    (the weight decoders first), and finding 23 is the owner's. Qwen4 support (finding 22)
    comes after the speed work, by the owner's choice. After each step: `cargo test --workspace`,
    the Metal and Vulkan parity tests, the mutation check for the changed kernel, and
