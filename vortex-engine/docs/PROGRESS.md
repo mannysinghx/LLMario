@@ -22,23 +22,24 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   check against llama.cpp on two real models, the Metal backend, the Vulkan backend, parity
   tests of both against the CPU reference, the mutation check (36 mutations, all noticed) and
   CI on e8b13a8 and on 56f5cbe (both legs pass). Not written: AVX-512 (finding 13).
-- **Gate 3** ("Numerical parity tests confirm Metal and Vulkan outputs match the CPU reference
-  within `1e-3` (FP16) across prefill and decode steps"): **the parity tests pass**, for Metal
-  and for Vulkan (on MoltenVK and on Mesa's software driver), with half-float and with `f32`
-  keys and values, at every prefill and decode step: largest difference 5.4e-4. Three things
-  are the owner's to weigh before the gate is called passed, and the owner has not yet said:
-  on two real 24-layer models the half-float difference is 3.2e-3 to 7.0e-3, above 1e-3, with
-  the same token chosen at every step (finding 10); Vulkan has run on no vendor GPU driver and
-  on no transfer-only queue (finding 8); the CPU reference has no AVX-512 path (finding 13).
+- **Gate 3: passed, exceptions recorded** (owner, 2026-12-11, asked with the evidence in
+  front of them: "Passed, exceptions recorded"). The parity tests pass for Metal and for
+  Vulkan (on MoltenVK and on Mesa's software driver), with half-float and with `f32` keys
+  and values, at every prefill and decode step: largest difference 5.4e-4. The exceptions,
+  which stay open as known limits: on two real 24-layer models the half-float difference is
+  3.2e-3 to 7.0e-3, above 1e-3, with the same token chosen at every step (finding 10); Vulkan
+  has run on no vendor GPU driver and on no transfer-only queue (finding 8); the CPU
+  reference has no AVX-512 path (finding 13).
 - **Phase 4's work is done and pushed** (owner, 2026-12-11: "Yes, start Phase 4", then "Yes,
   push"): all seven steps of the plan under "In flight". **Origin has the branch at f3fd0d0**
   since 2026-12-11 10:49 PST: twelve commits, pushed without force after both CI scripts
   passed on ea3cbf0, the last code commit (f9710ad the Phase 3 push record; 46de93f, dc9f388,
   989ed70, 8f70773, 3c69e23, e86201d, 1c2bebb the seven steps; e345c64 the mutation check and
   CI steps; b1267ec a record; ea3cbf0 what the first run on Linux found; f3fd0d0 a record).
-  `git ls-remote` shows the branch at f3fd0d0 and `main` unchanged at 9664ee1. The commit
-  that carries this record (documents only) is **local, not pushed**; it goes out with the
-  next approved push.
+  `git ls-remote` shows the branch at f3fd0d0 and `main` unchanged at 9664ee1. **Local, not
+  pushed:** 1327f8f (the record of that push, documents only) and the commit after it (the
+  gate verdicts, `scripts/bench-llamacpp.py` and the benchmark record; no engine code). They
+  go out with the next approved push, after both CI scripts on the head.
 - **Gate 4** ("End-to-end integration test serves 8 concurrent streaming requests sharing a
   4k-token system prompt, verifying prefix-cache hits and clean shutdown"): **the test passes**
   on the CPU and Metal backends (macOS; CPU also on Linux) and on Vulkan through MoltenVK. It
@@ -47,9 +48,12 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 - **CI on ea3cbf0: both scripts pass** (see "Step 7" under "Done and verified"). The push
   redeployed nothing: the GitHub workflows run on pushes to `main` or `beta` and on pull
   requests, and this branch has no pull request.
-- **Whether Gate 4 is called passed is the owner's to say**: the test passes, with Vulkan
-  proven on MoltenVK only (findings 8 and 21). No phase follows Phase 4 in the specification;
-  nothing further is to be started without the owner asking.
+- **Gate 4: passed, with Vulkan proven on MoltenVK only** (owner, 2026-12-11: "Passed,
+  MoltenVK only"; finding 21 stays open as a known limit of the CI image's driver). No phase
+  follows Phase 4 in the specification.
+- **After Phase 4** (owner, 2026-12-11: "start item 1 and then item 2, starting with the
+  llama.cpp benchmark"): item 1 was the two verdicts above; item 2 is making the engine fast,
+  beginning with a like-for-like benchmark against llama.cpp. See "After Phase 4: speed".
 - Nothing uncommitted at this commit. The build image is **attached** (since 2026-12-10 22:59
   PST) and was left attached; `hdiutil detach /Volumes/LLMarioBuild` detaches it.
 
@@ -874,9 +878,122 @@ start Docker"; Docker Desktop turned out to be running again already):
   2026-12-11 08:45): licences, bans and sources ok; advisories fail on RUSTSEC-2024-0436
   alone (`paste`, finding 2).
 
+## After Phase 4: speed (owner, 2026-12-11: "start item 1 and then item 2, starting with the llama.cpp benchmark")
+
+Item 1 was the two gate verdicts (see "Where it stopped"). Item 2 is making the engine fast.
+What exists so far is a measurement and a profile; **no kernel or engine code has been
+changed for speed.**
+
+### The benchmark against llama.cpp (2026-12-11 11:05 to 11:25 PST)
+
+`scripts/bench-llamacpp.py` (new; its header says what it does). Both engines are driven over
+HTTP on loopback, `/v1/chat/completions`, streamed, temperature 0; the script starts and stops
+each server, and the engines take turns. Model Qwen2.5-0.5B-Instruct Q4_K_M (24 layers, hidden
+896, 14 heads; its matrices are Q5_0, Q4_K, Q6_K and Q8_0). llama.cpp 0.5.0 (build 11146,
+Homebrew), as shipped: `-np 8 -c 36096` (it rounds to 4,608 tokens per slot), `-ngl 99` or
+`-ngl 0`. vortex: release build of f3fd0d0's code, `--context 4512 --parallel 8
+--kv-memory-mb 432` (432 MiB is what llama.cpp's 36,864 tokens of half-float keys and values
+take, so the two hold the same amount). System prompt 4,004 tokens, 128 tokens asked for.
+
+Machine (Apple M4 Max, 12 + 4 cores, 64 GB), checked at 11:03 before the runs: compute scaled
+11.1x over 12 processes; memory pressure level 1 (normal), 55 % free; swap 4.7 of 6.1 GB used;
+on mains power. Chrome, a Multipass VM and Docker Desktop were running, each under 10 % of a
+core. llama.cpp's own log agrees with the client's timing (single request, GPU: 10,644 prompt
+tokens/s and 276.7 decode tokens/s in its log; 10,544 and 276.8 at the client).
+
+GPU (vortex on Metal, llama.cpp on Metal; medians of 3 alternating runs):
+
+| Workload | Measure | vortex | llama.cpp | llama.cpp is |
+| :--- | :--- | ---: | ---: | ---: |
+| single (new 4,004-token prompt) | prompt tokens/s | 863 | 10,544 | 12.2x faster |
+| | decode tokens/s at that context | 19.4 | 296.5 | 15.3x |
+| shared (8 at once, one new system prompt) | wall time | 12.21 s | 4.34 s | 2.8x |
+| | first token, median / last | 5.20 / 5.20 s | 1.82 / 3.29 s | |
+| | prompt tokens from cache | 28,000 of 32,352 | 12 | |
+| shared-again (prompt already cached) | wall time | 7.55 s | 1.29 s | 5.8x |
+| | first token, median | 0.63 s | 0.07 s | |
+| | generated tokens/s, all 8 | 120.7 | 752.9 | 6.2x |
+| short (8 at once, 38-token prompts) | generated tokens/s, all 8 | 197 | 432 | 2.2x |
+| memory (`/usr/bin/footprint`, after the workloads) | | 871 MiB | 1,499 MiB | 1.7x larger |
+
+CPU (vortex's reference backend, which runs on one thread; llama.cpp with `-ngl 0` on its 12
+threads; 2 alternating runs, both values given):
+
+| Workload | Measure | vortex | llama.cpp | llama.cpp is |
+| :--- | :--- | ---: | ---: | ---: |
+| single | prompt tokens/s | 31.3, 32.1 | 445, 486 | about 15x faster |
+| | decode tokens/s at that context | 7.8, 7.9 | 123, 193 | 16x to 24x |
+| shared | wall time | 202, 200 s | 84, 78 s | 2.5x |
+| | first token, median / last | 142 / 142 s | 45 / 80 s, 42 / 73 s | |
+| shared-again | wall time | 70, 73 s | 5.1, 4.8 s | about 14x |
+| short | generated tokens/s, all 8 | 15.4, 11.9 | 328, 288 | about 20x |
+| memory (`/usr/bin/footprint`; mapped weights not counted) | | 549 MiB | 1,587, 1,583 MiB | 2.9x larger |
+
+All 14 server runs (GPU and CPU) ended with exit status 0 on SIGTERM. A release build of the
+profiling variant ran on four cores for 34 seconds during the first CPU run of vortex (11:09);
+its two CPU runs agree within 3 %.
+
+What the numbers say:
+
+- **The prefix cache does its job and it is not enough.** In `shared`, vortex computed the
+  system prompt once and llama.cpp eight times, and llama.cpp still finished in a third of
+  the time, because it computes a token about twelve times faster.
+- **Memory is the one measure vortex wins**, at equal cache capacity. But vortex's default
+  cache is 1,024 MiB whatever the context: in a first try with a 613-token prompt (one run,
+  per-request context 1,016, defaults) vortex's footprint was 1,451 MiB against llama.cpp's
+  485 MiB. The default should follow `--context` x `--parallel`.
+- In `short` and `shared-again` the two engines did not generate the same number of tokens
+  (396 against 521; 911 against 912), though both take the likeliest token. Not looked into;
+  llama.cpp's GPU path with several tokens in a graph rounds the weights to half floats (see
+  `scripts/compare-llamacpp.py`), which can move a close call. The rates are per token.
+
+### Where vortex's time goes on Metal (profile, 2026-12-11 11:10)
+
+Taken with a temporary patch to `crates/engine-backend/src/metal/gpu.rs` (an environment
+variable that prints each pass's GPU and wall time, and at a second level runs every kernel
+call in a command buffer of its own and prints its GPU time); the patch was undone with `git
+checkout` and never committed. One request, 4,003-token system prompt, `vortex bench`.
+
+- **The engine around the kernels costs under 1 %.** A decode pass at a 4,040-token context:
+  61.2 ms on the GPU, 61.6 ms in all, 0.03 ms to encode. The scheduler, the ring, sampling
+  and the server are not what is slow.
+- **Decode, one token, context 4,040**: attention 41.6 ms, the matrix kernel 8.1 ms,
+  everything else 1.2 ms. At a context of a few tokens: attention 0.5 ms, matrix kernel
+  8.0 ms, the rest 1.2 ms. (llama.cpp's whole token: 3.4 ms at 4,040, 2.8 ms at 600.)
+- **Prefill, 512 tokens a pass**: the matrix kernel 294 ms whatever the context; attention
+  32 ms for the first pass (context 0 to 512) rising by about 73 ms a pass to 479 ms (context
+  3,072 to 3,584); the rest 5 ms. The matrix kernel alone caps prefill at 1,740 tokens/s.
+- Attention costs about 45 times more per token in a one-token pass than in a 512-token pass
+  at the same context: a one-token pass keeps only 448 GPU threads busy.
+
+Read from the kernels, as likely causes, **not yet tested one by one**:
+
+- `paged_attention_v1`: one SIMD group (32 threads) per head and token, however long the
+  context; two passes over the keys; a private array of 256 floats per thread; a divide and a
+  remainder per position; the half-float or float choice made inside the inner loops.
+- `fused_dequant_gemv`: one thread per output element; a prefill pass decodes each weight row
+  again for every one of its 512 tokens; a one-token call on a 4,864-column row is 896 threads
+  each walking the row alone (170 microseconds a call against 50 for the wider matrices).
+
+### The plan for speed (proposed 2026-12-11; the owner has not yet said yes to it)
+
+Metal first, because it is the backend that can be measured here; each step keeps the Gate 3
+parity tests green, gets its mutations, and ends with the benchmark above run again.
+
+1. Attention kernel: one pass over the keys (a running maximum), a token's context spread
+   over several thread groups with a small combining step, loops over constants.
+2. Matrix kernel for prefill: decode a block of weights once and apply it to a tile of tokens.
+3. Matrix kernel for decode: a long row shared out across a SIMD group.
+4. Default cache size from `--context` x `--parallel` (memory).
+5. The same three kernels in Vulkan's GLSL (which also shortens the loops that finding 21 is
+   about), parity run on MoltenVK and llvmpipe.
+6. CPU reference backend on several threads, still the numerical reference.
+
 ## In flight / interrupted
 
-**Nothing is in flight. Phase 4's work is done and pushed.** (Owner, 2026-12-11:
+**Nothing is in flight.** Phase 4's work is done and pushed; the speed work (see "After
+Phase 4: speed") has a benchmark and a profile and waits for the owner's word on its plan.
+(Owner, 2026-12-11:
 "Yes, start Phase 4", on the plan below; the
 approval covers adding the `tokio` and `axum` crates and downloading Qwen2.5-0.5B-Instruct's
 `tokenizer.json` from Hugging Face to `/Volumes/ARGUS5/AIPROJECTS/vortex-models/`). Starting it
@@ -992,8 +1109,10 @@ metadata, TLS, tool calling.
     for every token of a prefill batch; f32/f16/bf16 weights are read a byte at a time so an
     unaligned tensor needs no special case; attention recomputes each score in its second
     pass. The Vulkan kernels are simpler still: one invocation per token for the norm and per
-    head and token for attention, with plain loops. No speed number has been measured or is
-    claimed.
+    head and token for attention, with plain loops. **Measured 2026-12-11** against llama.cpp
+    and profiled: see "After Phase 4: speed". llama.cpp is about 12 times faster on prompts
+    and 15 times on decode at a 4,000-token context, and the two kernels named here are where
+    the time goes.
 12. **`objc2` and `objc2-foundation`, and two features of `objc2-metal`** (low; for the
     record). The plan named the two crates; `block2` and `objc2-core-foundation` came in as
     `objc2-metal` features that the no-copy buffer call and the GPU timestamps need. All MIT.
@@ -1109,8 +1228,12 @@ metadata, TLS, tool calling.
    `vortex-engine/` needs both CI scripts on the new head before it is pushed.
 4. Owner: the Phase 4 decisions listed in findings 18, 20 and 21, and whether Gate 4 is
    called passed with Vulkan proven on MoltenVK only.
-5. If asked for: an AVX2 or AVX-512 path (finding 13); Metal and Vulkan kernel speed (finding
-   11); matrices split across buffers for small-limit Vulkan drivers (finding 14).
+5. **Next: the speed plan** in "After Phase 4: speed", step 1 first (the Metal attention
+   kernel), once the owner says yes to the plan. After each step: `cargo test --workspace`,
+   the Metal and Vulkan parity tests, the mutation check for the changed kernel, and
+   `scripts/bench-llamacpp.py` again on a free machine.
+6. If asked for: an AVX2 or AVX-512 path (finding 13); matrices split across buffers for
+   small-limit Vulkan drivers (finding 14).
 
 ## How to resume
 
@@ -1154,6 +1277,10 @@ VORTEX_TEST_MODEL=<file.gguf> cargo test --release -p engine-backend \
     --test real_model_parity -- --ignored --nocapture [metal|vulkan]   # a backend against CPU on a real file
 cargo build --release -p engine-backend --example real_model
 scripts/compare-llamacpp.py --model <file.gguf> --kv f32 [--backend metal|vulkan]   # needs llama-server; see its header
+# Speed against llama.cpp (starts and stops both servers itself; check the machine is free first)
+cargo build --release -p engine-cli
+scripts/bench-llamacpp.py --model <file.gguf> --tokenizer <tokenizer.json> --backends gpu,cpu \
+  --repeats 3 --vortex-arg=--kv-memory-mb --vortex-arg=432 --logs <dir> --out <results.json>
 # Phase 4
 cargo test -p engine-scheduler -p engine-server -p engine-cli
 cargo test -p engine-scheduler --test launch --test devices -- --ignored   # Vulkan; needs the loader variable above
