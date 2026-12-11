@@ -31,6 +31,10 @@ engine-weights = { path = "crates/engine-weights" }
 
 # Versions checked on crates.io on 2026-12-10. Every licence is MIT and/or Apache-2.0, except
 # xxhash-rust, which is BSL-1.0 (Boost; on the repository's deny.toml allow-list).
+# The Vulkan bindings and a memory allocator for them (both MIT OR Apache-2.0). `loaded` finds the
+# Vulkan loader when the backend is created, so building needs no Vulkan SDK.
+ash = { version = "0.38.0", default-features = false, features = ["std", "loaded"] }
+gpu-allocator = { version = "0.28.0", default-features = false, features = ["std", "vulkan"] }
 crossbeam-channel = "0.5.17"
 crossbeam-utils = "0.8.23"
 io-uring = "0.7.17"

@@ -1,0 +1,87 @@
+#version 450
+// paged_attention_v1: every token attends over positions 0..=position of its own sequence,
+// reading keys and values from the paged KV pool through the sequence's block table.
+//
+// One invocation per (head, token). The softmax is computed in two passes over the keys, so no
+// buffer of scores is needed however long the context is: first the largest score, then
+// `exp(score - largest)` as the weight of each value. The pool is addressed in 32-bit words.
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 1) in;
+
+layout(push_constant) uniform Params {
+    uint slot_words;    // words between pool slots
+    uint key_base;      // word offset of this layer's keys in a block
+    uint value_base;    // word offset of this layer's values in a block
+    uint token_words;   // one token's keys (all key/value heads)
+    uint heads;
+    uint kv_heads;
+    uint head_dim;
+    uint block_tokens;
+    uint f16;           // 1: the pool holds half floats; 0: floats
+    uint tokens;
+    float scale;
+} p;
+
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) buffer Out { float attn[]; };
+layout(set = 0, binding = 2) readonly buffer Pool { uint pool[]; };
+layout(set = 0, binding = 3) readonly buffer Positions { uint positions[]; };
+layout(set = 0, binding = 4) readonly buffer TableOffsets { uint table_offsets[]; };
+layout(set = 0, binding = 5) readonly buffer BlockTables { uint block_tables[]; };
+
+// Element `e` of the token's keys (or values) that start at word `base`.
+float kv_at(uint base, uint e) {
+    if (p.f16 != 0u) {
+        return half_bits_to_float((pool[base + (e >> 1)] >> ((e & 1u) << 4)) & 0xFFFFu);
+    }
+    return uintBitsToFloat(pool[base + e]);
+}
+
+void main() {
+    uint head = gl_GlobalInvocationID.x;
+    uint token = gl_GlobalInvocationID.y;
+    if (head >= p.heads || token >= p.tokens) {
+        return;
+    }
+    uint context = positions[token] + 1u;
+    // Query head h reads key/value head h / (heads / kv_heads).
+    uint first = (head / (p.heads / p.kv_heads)) * p.head_dim;
+    uint qo = (token * p.heads + head) * p.head_dim;
+    uint table = table_offsets[token];
+
+    float best = -3.402823466e38;
+    for (uint j = 0u; j < context; j++) {
+        uint at = block_tables[table + j / p.block_tokens] * p.slot_words
+            + (j % p.block_tokens) * p.token_words + p.key_base;
+        float s = 0.0;
+        for (uint d = 0u; d < p.head_dim; d++) {
+            s += q[qo + d] * kv_at(at, first + d);
+        }
+        best = max(best, s * p.scale);
+    }
+
+    for (uint d = 0u; d < p.head_dim; d++) {
+        attn[qo + d] = 0.0;
+    }
+    float sum = 0.0;
+    for (uint j = 0u; j < context; j++) {
+        uint at = block_tables[table + j / p.block_tokens] * p.slot_words
+            + (j % p.block_tokens) * p.token_words;
+        float s = 0.0;
+        for (uint d = 0u; d < p.head_dim; d++) {
+            s += q[qo + d] * kv_at(at + p.key_base, first + d);
+        }
+        float weight = exp(s * p.scale - best);
+        sum += weight;
+        for (uint d = 0u; d < p.head_dim; d++) {
+            attn[qo + d] += weight * kv_at(at + p.value_base, first + d);
+        }
+    }
+    float inverse = 1.0 / sum;
+    for (uint d = 0u; d < p.head_dim; d++) {
+        attn[qo + d] *= inverse;
+    }
+}

@@ -10,6 +10,8 @@
 
 #![allow(dead_code)]
 
+pub mod parity;
+
 use engine_backend::dequant::dequantize_row;
 use engine_backend::f16::{f16_to_f32, f32_to_f16};
 use engine_backend::{ComputeBackend, KvDtype, Matrix, ModelWeights, RopePairing};

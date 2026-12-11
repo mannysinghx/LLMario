@@ -4,6 +4,8 @@
 //!   Every other backend is tested against it.
 //! - [`metal::MetalBackend`] (macOS): Apple-silicon GPUs. The KV pool and the model file are
 //!   shared with the GPU without a copy.
+//! - [`vulkan::VulkanBackend`]: any GPU with a Vulkan 1.3 driver. Weights and the KV pool are in
+//!   device memory, and blocks move in and out on a transfer queue.
 //!
 //! A backend runs the forward pass of a dense Llama-3 or Qwen-2.5 model
 //! ([`model::ModelWeights`]) over an [`ExecutionBatch`]: it writes each token's keys and values
@@ -36,6 +38,7 @@ pub mod kv;
 pub mod metal;
 pub mod model;
 pub mod rope;
+pub mod vulkan;
 
 pub use kv::{HostKvStore, KvDtype, KvLayout, SharedPool};
 pub use model::{LayerWeights, Matrix, ModelWeights, RopePairing};

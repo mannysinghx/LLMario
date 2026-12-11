@@ -3,7 +3,7 @@
 //! ```text
 //! cargo run --release -p engine-backend --example real_model -- \
 //!     --model <file.gguf> --tokens 1,2,3 [--predict 16] [--top 5] [--simd scalar|neon]
-//!     [--kv f16|f32] [--backend cpu|metal] [--info]
+//!     [--kv f16|f32] [--backend cpu|metal|vulkan] [--info]
 //! ```
 //!
 //! The prompt is given as token ids (from `llama-tokenize --ids`, for example), so no tokenizer
@@ -112,6 +112,16 @@ fn main() {
             let backend = engine_backend::metal::MetalBackend::new(weights, opts)
                 .unwrap_or_else(|e| fail(&e.to_string()));
             eprintln!("backend: metal ({})", backend.device_name());
+            Box::new(backend)
+        }
+        "vulkan" => {
+            let backend = engine_backend::vulkan::VulkanBackend::new(weights, opts)
+                .unwrap_or_else(|e| fail(&e.to_string()));
+            eprintln!(
+                "backend: vulkan ({}, transfer queue {:?})",
+                backend.device_name(),
+                backend.transfer_queue()
+            );
             Box::new(backend)
         }
         other => fail(&format!("no backend `{other}` in this build")),

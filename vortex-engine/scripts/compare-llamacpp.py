@@ -4,7 +4,7 @@
 Not part of CI: it needs a model file and llama.cpp (llama-server, llama-tokenize) on the PATH.
 
     scripts/compare-llamacpp.py --model <file.gguf> [--port 18177] [--predict 24]
-        [--simd neon|scalar] [--kv f16|f32] [--backend cpu|metal]
+        [--simd neon|scalar] [--kv f16|f32] [--backend cpu|metal|vulkan]
 
 Start the reference first, on the same model:
 
@@ -108,7 +108,7 @@ def main():
     parser.add_argument("--top", type=int, default=5)
     parser.add_argument("--simd", default="neon")
     parser.add_argument("--kv", default="f16", choices=["f16", "f32"])
-    parser.add_argument("--backend", default="cpu", choices=["cpu", "metal"])
+    parser.add_argument("--backend", default="cpu", choices=["cpu", "metal", "vulkan"])
     parser.add_argument("--tolerance", type=float, default=0.02)
     args = parser.parse_args()
 

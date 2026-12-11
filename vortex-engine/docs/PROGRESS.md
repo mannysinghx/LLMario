@@ -8,19 +8,26 @@ are logged in the repository's [docs/OPS_LOG.md](../../docs/OPS_LOG.md).
 "Standalone workspace"). It is not a member of the root workspace and shares no code with the
 existing engine under `crates/engine/`; two files were ported from it by copying (see Phase 1).
 
-## Where it stopped (2026-12-10 late evening, inside Phase 3)
+## Where it stopped (2026-12-11 early morning, inside Phase 3)
 
 - Branch `claude/vortex-engine-llm-inference-d56b96`, based on `main` 9664ee1. Origin has
   Phases 1 and 2 (74bff0a, pushed 2026-12-10 about 22:20 PST after both CI scripts passed on
-  it). **Phase 3 is local only**: three commits on top of 74bff0a (the CPU reference; the
-  llama.cpp check; the Metal backend with this record). Nothing of Phase 3 is pushed, and a
-  push needs the owner's word. No pull request is open; the branch is not merged into `main`.
+  it). **Phase 3 is local only**: four commits on top of 74bff0a (the CPU reference; the
+  llama.cpp check; the Metal backend; the Vulkan backend with this record). Nothing of Phase 3
+  is pushed, and a push needs the owner's word. No pull request is open; the branch is not
+  merged into `main`.
 - **Phase 3 is in progress** (owner, 2026-12-10: "Yes, start Phase 3"). Done: the
   `ComputeBackend` trait, the CPU reference (scalar and NEON), its integration with the Phase 2
-  cache, the check against llama.cpp on two real models, and the Metal backend with its parity
-  tests. **Not done: the Vulkan backend, AVX-512, the Phase 3 mutation check, and a CI run on
-  the Phase 3 commits.** Gate 3 therefore does not pass yet: it needs Vulkan.
-- Nothing uncommitted at this commit. The build image is **attached** (since 22:59 PST).
+  cache, the check against llama.cpp on two real models, the Metal backend and the Vulkan
+  backend, each with parity tests against the CPU reference. **Not done: the Phase 3 mutation
+  check, the CI script's Vulkan legs, and a CI run on the Phase 3 commits.** AVX-512 is
+  deferred (finding 13).
+- **Gate 3, as far as it has been run:** the parity tests pass for Metal and for Vulkan within
+  `1e-3` at every prefill and decode step, on the tests' models. On two real models the
+  backends agree within `1e-3` only with `f32` keys and values (finding 10; the owner decides
+  what the gate asks). The gate is not claimed until the mutation check and CI have run.
+- Nothing uncommitted at this commit. The build image is **attached** (since 2026-12-10 22:59
+  PST).
 
 ## Done and verified
 
@@ -308,12 +315,63 @@ Proof:
   175 passed, 0 failed, 1 ignored (the real-model test), `cargo doc` clean. **Not yet run on
   Linux, and neither CI script has run on a Phase 3 commit.**
 
+**The Vulkan backend** (`src/vulkan`, `shaders/vulkan/*.comp`; every platform). `ash` with
+the loader found at run time, `gpu-allocator` for device memory. The kernels are GLSL compiled
+ahead of time to SPIR-V 1.6 by `scripts/build-shaders.sh` (glslang 12.0.0 in the CI image); the
+`.spv` files are committed, `build-shaders.sh --check` fails if one differs from what its source
+compiles to, and a module that is not SPIR-V is `EngineError::ShaderCompile` before a driver
+sees it. The kernels use no optional device feature (no 8-, 16- or 64-bit types): weights and
+the pool are read as 32-bit words and half floats are converted in integer arithmetic.
+
+Unlike Metal, nothing is shared with the host. Weights are copied to device memory, one buffer
+per matrix. The KV pool is device memory; blocks enter and leave through staging buffers by
+copies on the transfer queue, each with a fence (`poll_fence` completes a copy that has
+finished; eight can be under way). `VulkanKvStore` is the cache's tier-0 store over it, with no
+host addresses, so the cache keeps a tier 1 in host memory between it and NVMe. A batch is one
+command buffer on the compute queue: embeddings in, kernels, logits back. Queues: compute on a
+family that does not draw if there is one; copies on a transfer-only family if there is one
+(`TransferQueue::Dedicated`), else another queue (`Separate`), else the compute queue
+(`Shared`, with a `tracing::warn!`; a software device is also a warning).
+
+Proof, on two Vulkan implementations: **MoltenVK 1.4.2** on this Mac (`Apple M4 Max`, transfer
+queue `Separate`; `VORTEX_VULKAN_LOADER=/opt/homebrew/lib/libvulkan.dylib`) and **Mesa llvmpipe
+22.3.6** (Vulkan 1.3.230, software, one queue, `Shared`) in the Linux container image
+`vortex-ci-vulkan:1.100.1`. Device tests are `#[ignore]`d and run with `-- --ignored`:
+
+- `cargo test -p engine-backend --lib vulkan` (2 tests, no device needed): the choice of queues
+  on the families real devices report, a transfer-only family included; the shipped kernels are
+  SPIR-V and five kinds of bytes that are not are refused by name.
+- `cargo test -p engine-backend --lib vulkan -- --ignored` (3 tests): device buffers start
+  zeroed; a buffer larger than a kernel can address, more kernel calls than a batch was built
+  for and more work groups than the device runs are errors; the kernels' half-float
+  conversions agree with the host's for all 65,536 halves, every tie and 325,630 floats.
+- `cargo test -p engine-backend --test vulkan_parity -- --ignored` (11 tests): the nine
+  comparisons of the Metal list above, from the same code (`tests/common/parity.rs`, generic
+  over the backend), with stored keys and values read back through the store; plus 24 uploads
+  and 24 reads started before any fence is polled, and a store that outlives its backend.
+  **Largest logit difference: MoltenVK 6.7e-6 with `f32` keys and values and 5.4e-4 with half
+  floats; llvmpipe 6.3e-6 and 5.2e-4.** Through the real cache: blocks went pool, host memory,
+  NVMe and back (`moved_to_tier1: 25, promoted_from_tier1: 6, spilled: 7, restored: 17,
+  io_errors: 0`).
+- `cargo test -p engine-backend --test zero_alloc -- --ignored`: 0 allocations in the Vulkan
+  decode loop, debug and release, on MoltenVK and on llvmpipe. It first found one: the standard library's mutex
+  on macOS allocates itself at its first lock, which is now taken when the mutex is created.
+  The same run is the first zero-allocation coverage of the cache's tier-1 path.
+- Real files on MoltenVK (`real_model_parity ... vulkan`, every logit, 13 steps): `f32` keys
+  and values 4.6e-5 (Qwen2.5-0.5B) and 1.8e-4 (SmolLM2-1.7B); half floats 7.0e-3 on both; same
+  token at every step. Not run on llvmpipe: Qwen's output matrix is 145 MB and that driver
+  lets a kernel address 128 MiB, which the backend refuses by name.
+- Whole workspace on macOS, this commit's tree: fmt clean, clippy clean, `cargo test
+  --workspace` 178 passed, 0 failed, 17 ignored (15 need a Vulkan device, 2 a model file).
+  The 15 were then run on MoltenVK and on llvmpipe (2026-12-11, after the last code change):
+  all pass on both.
+
 ## In flight / interrupted
 
-Phase 3, between the Metal backend (committed) and the Vulkan backend (not started). Nothing is
-half-written. Approved by the owner for Phase 3 and not yet done: building a Linux CI image with
-Mesa's software Vulkan driver and a GLSL compiler, and `brew install molten-vk vulkan-loader`.
-Already done under the same approval: the Qwen2.5-0.5B GGUF download (see "How to resume").
+Phase 3, between the Vulkan backend (committed) and its mutation check. Nothing is
+half-written. `scripts/ci-local.sh` does not yet run the Vulkan tests, the release
+zero-allocation test or `build-shaders.sh --check`; until it does, those are run by hand with
+the commands under "How to resume".
 
 ## Open findings and decisions (the owner decides each)
 
@@ -352,36 +410,60 @@ Already done under the same approval: the Qwen2.5-0.5B GGUF download (see "How t
 7. **Minimum Rust version is declared, not tested** (low). `rust-version = "1.85"`; no 1.85
    toolchain is installed, CI uses 1.100.1 and the working tree 1.92.0. Either install 1.85 and
    add a leg, or raise the declared version.
-8. **Phase 3: hardware for Gate 3** (open). No Vulkan GPU and no x86 machine is available.
-   The plan the owner approved: prove the Vulkan backend on Mesa's software driver in a Linux
-   container and on MoltenVK on this Mac (numbers, not speed; neither has a separate transfer
-   queue, so that path will be written but not run). Whether Mesa's software driver exists for
-   arm64 in the CI image, and whether Docker's emulation can run AVX-512, are both unchecked;
-   if AVX-512 cannot be run it is deferred, not shipped unrun.
+8. **Vulkan: what no machine here could run** (medium; the owner decides whether Gate 3 may
+   pass without it). Proven on a software driver and on MoltenVK, as the approved plan said.
+   Not run anywhere: a discrete or integrated GPU with its vendor's driver; Windows; a device
+   with a transfer-only queue family (the choice of queues is unit-tested on such a device's
+   families, and the copies run on a second general queue on MoltenVK and on the shared queue
+   on llvmpipe); an x86-64 build of any of the workspace (both CI legs are arm64).
 9. **Phase 4: n-gram speculation** (was item 5). `docs/engine/ROADMAP.md` records +225 % on
    quoting and -10 % elsewhere, so "only behind an acceptance gate"; `CLAUDE.md` has no gate.
 
 10. **Half-float keys and values on real models: backends differ by more than 1e-3** (medium;
-    the owner decides what Gate 3 asks). On the two-layer test models Metal is within 5.2e-4 of
-    the CPU reference, inside the gate's 1e-3. On real models with the default half-float
-    storage the largest logit difference is 3.2e-3 (SmolLM2-1.7B, 24 layers) and 5.5e-3
-    (Qwen2.5-0.5B), with the same token chosen at every step; with `f32` storage it is 1e-4.
-    Cause: rounding to a half float is a step function, so a value that two backends compute
-    one `f32` bit apart is now and then stored one half-float step apart, and 24 layers
-    accumulate those. It is a property of half-float storage, not of Metal: the same storage
-    moves the CPU backend's own log-probabilities by 0.006 to 0.014 against llama.cpp. Options:
-    keep half floats as the default and read the gate as written, on the parity tests (what is
-    implemented); or make `f32` the default (twice the KV memory); or state the gate for real
-    models as 1e-3 with `f32` storage and a looser bound with half floats.
-11. **Metal kernels are correct, not fast** (medium; performance work, not gate work).
+    the owner decides what Gate 3 asks). On the two-layer test models Metal and Vulkan are
+    within 5.4e-4 of the CPU reference, inside the gate's 1e-3. On real models with the default
+    half-float storage the largest logit difference is 3.2e-3 (Metal, SmolLM2-1.7B, 24 layers),
+    5.5e-3 (Metal, Qwen2.5-0.5B) and 7.0e-3 (Vulkan, both), with the same token chosen at every
+    step; with `f32` storage it is at most 1.8e-4. Cause: rounding to a half float is a step
+    function, so a value that two backends compute one `f32` bit apart is now and then stored
+    one half-float step apart, and 24 layers accumulate those. It is a property of half-float
+    storage, not of a backend: the same storage moves the CPU backend's own log-probabilities
+    by 0.006 to 0.014 against llama.cpp. Options: keep half floats as the default and read the
+    gate as written, on the parity tests (what is implemented); or make `f32` the default
+    (twice the KV memory); or state the gate for real models as 1e-3 with `f32` storage and a
+    looser bound with half floats.
+11. **Metal and Vulkan kernels are correct, not fast** (medium; performance work, not gate work).
     `fused_dequant_gemv` uses one thread per output element and decodes the weight row again
     for every token of a prefill batch; f32/f16/bf16 weights are read a byte at a time so an
     unaligned tensor needs no special case; attention recomputes each score in its second
-    pass. No speed number has been measured or is claimed.
+    pass. The Vulkan kernels are simpler still: one invocation per token for the norm and per
+    head and token for attention, with plain loops. No speed number has been measured or is
+    claimed.
 12. **`objc2` and `objc2-foundation`, and two features of `objc2-metal`** (low; for the
     record). The plan named the two crates; `block2` and `objc2-core-foundation` came in as
     `objc2-metal` features that the no-copy buffer call and the GPU timestamps need. All MIT.
     cargo-deny has not been run on the new `Cargo.lock`.
+
+13. **AVX-512 is not written** (medium; the owner decides). §7 names it for the CPU backend.
+    The plan was to check once whether it can be run here and to defer it if not: Docker's
+    x86-64 emulation on this Mac is Rosetta, whose CPU reports AVX2 and FMA but not AVX-512
+    (checked 2026-12-11 with `/proc/cpuinfo` in an x86-64 container), so AVX-512 code could not
+    be executed, and code that cannot be run is not shipped. On x86-64 the CPU backend uses the
+    scalar kernels. Also open from the plan: AVX-512 intrinsics are stable from Rust 1.89, above
+    the declared minimum of 1.85. An AVX2 path could be written and run under Rosetta; it is
+    not in the specification and was not asked for.
+14. **The software Vulkan driver in CI cannot run real models** (low). llvmpipe lets a kernel
+    address 128 MiB per buffer (`maxStorageBufferRange`); a matrix larger than that is refused
+    when the backend is built, with the device's limit in the message. Splitting a matrix
+    across buffers would lift it and is not done. MoltenVK has no such limit in practice.
+15. **`ash`, `gpu-allocator` and what they bring** (low; for the record). Both are in §2's
+    list. They add `libloading` (ISC), `presser` and `log` to `Cargo.lock`. cargo-deny has not
+    been run on the new lock file yet.
+16. **Homebrew removed `openssl@4` from this Mac** (owner decides; see `docs/OPS_LOG.md`,
+    2026-12-10 23:48). A side effect of `brew install molten-vk vulkan-loader`: Homebrew ran
+    its periodic cleanup and uninstalled `openssl@4` as an unused dependency. Nothing in the
+    Homebrew, cargo or `/usr/local` binaries links to it. To put it back: `brew install
+    openssl@4`.
 
 ## How Phase 2 reads the specification where it is silent
 
@@ -427,17 +509,14 @@ Already done under the same approval: the Qwen2.5-0.5B GGUF download (see "How t
 
 ## Next steps, in order
 
-1. Vulkan backend (`src/vulkan`, `shaders/vulkan/*.comp`): `ash` and `gpu-allocator`, GLSL
-   compiled to SPIR-V, a device-memory KV pool with a staging buffer and fences, its own
-   `Tier0Store`; a warning when the device has no separate transfer queue. First: build the CI
-   image with Mesa's software driver and check it exists for arm64 (if not, stop and report);
-   `brew install molten-vk vulkan-loader`. Parity tests like `tests/metal_parity.rs`.
-2. AVX-512: check once whether it can be run here; if not, defer and record.
-3. Extend `scripts/mutation-check.py` to Phase 3; add the Vulkan leg and the release run of
-   `zero_alloc` to `scripts/ci-local.sh`; cargo-deny on the new `Cargo.lock`.
-4. Both CI scripts on the last commit, the privacy scan, then ONE push proposal to the owner.
-5. Owner: findings 1, 2, 4, 7, 10; whether and when this branch goes to `main`.
-6. Phase 4 only on the owner's go-ahead.
+1. Extend `scripts/mutation-check.py` to Phase 3 (the CPU kernels and decoders, the Metal and
+   Vulkan kernels, the Vulkan pool) and run it; fix any gap it shows.
+2. `scripts/ci-local.sh`: on macOS add the release zero-allocation run and, where MoltenVK is
+   installed, the Vulkan tests; on Linux use the Vulkan image and run the Vulkan tests on
+   llvmpipe; `build-shaders.sh --check` once. cargo-deny on the new `Cargo.lock`.
+3. Both CI scripts on the last commit, the privacy scan, then ONE push proposal to the owner.
+4. Owner: findings 1, 2, 4, 7, 8, 10, 13, 16; whether and when this branch goes to `main`.
+5. Phase 4 only on the owner's go-ahead.
 
 ## How to resume
 
@@ -464,13 +543,32 @@ git archive <commit> vortex-engine | docker run --rm -i --network none \
 scripts/mutation-check.py                     # about 5 minutes; the tree must be clean afterwards
 cargo deny --manifest-path Cargo.toml --config ../deny.toml check advisories licenses bans sources
 cargo run --release -p engine-kv --example spill_bench -- --dir <a directory on the drive to measure>
+# Phase 3: Vulkan (device tests are #[ignore]d; they need a Vulkan 1.3 device)
+scripts/build-shaders.sh --check                             # needs Docker and the image below
+export VORTEX_VULKAN_LOADER=/opt/homebrew/lib/libvulkan.dylib    # MoltenVK on a Mac (brew install molten-vk vulkan-loader)
+cargo test -p engine-backend --lib vulkan -- --ignored --test-threads=1
+cargo test -p engine-backend --test vulkan_parity -- --ignored --test-threads=1 --nocapture
+cargo test -p engine-backend --test zero_alloc -- --ignored
+# The same three on Mesa's software driver, working tree mounted read-only:
+docker run --rm -v "$PWD:/src/vortex-engine:ro" -w /src/vortex-engine \
+    -v llmario-ci-cargo-home-cache:/cargo-home -v vortex-ci-linux-target-cache:/target \
+    -e CARGO_HOME=/cargo-home -e CARGO_TARGET_DIR=/target -e XDG_RUNTIME_DIR=/tmp \
+    vortex-ci-vulkan:1.100.1 cargo test -p engine-backend --locked --test vulkan_parity -- --ignored --test-threads=1
 # Phase 3 extras
 cargo test --release -p engine-backend --test zero_alloc     # the Metal count is asserted in release
 VORTEX_TEST_MODEL=<file.gguf> cargo test --release -p engine-backend \
-    --test real_model_parity -- --ignored --nocapture       # Metal against CPU on a real file
+    --test real_model_parity -- --ignored --nocapture [metal|vulkan]   # a backend against CPU on a real file
 cargo build --release -p engine-backend --example real_model
-scripts/compare-llamacpp.py --model <file.gguf> --kv f32 [--backend metal]   # needs llama-server; see its header
+scripts/compare-llamacpp.py --model <file.gguf> --kv f32 [--backend metal|vulkan]   # needs llama-server; see its header
 ```
+
+The image `vortex-ci-vulkan:1.100.1` is local, not in a registry. To rebuild it:
+`docker build -t vortex-ci-vulkan:1.100.1 -` with a Dockerfile of two lines on standard input:
+`FROM llmario-ci-rust:1.100.1` and `RUN apt-get update && apt-get install -y
+--no-install-recommends mesa-vulkan-drivers libvulkan1 vulkan-tools glslang-tools spirv-tools`
+(the base image is the one `scripts/ci-local.sh` builds). The committed SPIR-V was written by
+glslang 12.0.0, which is what Debian 12 installs; another version produces other bytes, and
+`build-shaders.sh --check` says so.
 
 Inputs: the tests need none outside the repository; every model and tokenizer file they use is
 generated in a temporary directory. The two by-hand checks on real files used (not in the

@@ -1,8 +1,7 @@
 //! Invariant 1 for the execution side: no allocation in the per-token loop.
 //!
-//! A counting global allocator is armed while a backend (the CPU reference, and Metal on macOS)
-//! and the real cache run what the
-//! decode loop runs: reserving slots, building a recycled batch, executing prefill chunks and
+//! A counting global allocator is armed while a backend (the CPU reference, Metal on macOS, and
+//! Vulkan where there is a device) and the real cache run what the decode loop runs: reserving slots, building a recycled batch, executing prefill chunks and
 //! decode rows, committing, housekeeping, and conversations leaving and coming back through the
 //! NVMe tier. One allocation anywhere fails the test.
 
@@ -10,8 +9,9 @@ mod common;
 
 use common::*;
 use engine_backend::cpu::{CpuBackend, SimdLevel};
-use engine_backend::{BackendOptions, ComputeBackend, HostKvStore, KvDtype};
+use engine_backend::{BackendOptions, ComputeBackend, KvDtype};
 use engine_core::ModelArch;
+use engine_kv::Tier0Store;
 use engine_weights::Dtype;
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -75,7 +75,7 @@ fn cpu(level: SimdLevel, dtype: Dtype, kv: KvDtype) -> u64 {
     let block_bytes = be.kv_layout().block_bytes();
     be.alloc_kv_pool(12, block_bytes).unwrap();
     let store = be.kv_store().unwrap();
-    run(&mut be, store, block_bytes, kv, &model)
+    run(&mut be, store, 0, block_bytes, kv, &model)
 }
 
 #[cfg(target_os = "macos")]
@@ -86,18 +86,34 @@ fn metal(dtype: Dtype, kv: KvDtype) -> u64 {
     let block_bytes = be.kv_layout().block_bytes();
     be.alloc_kv_pool(12, block_bytes).unwrap();
     let store = be.kv_store().unwrap();
-    run(&mut be, store, block_bytes, kv, &model)
+    run(&mut be, store, 0, block_bytes, kv, &model)
+}
+
+fn vulkan(dtype: Dtype, kv: KvDtype) -> u64 {
+    use engine_backend::vulkan::VulkanBackend;
+    let model = write_gguf(&TinySpec::for_dtype(ModelArch::Qwen25, dtype));
+    let mut be = VulkanBackend::new(Arc::new(model.open()), options(kv)).unwrap();
+    let block_bytes = be.kv_layout().block_bytes();
+    be.alloc_kv_pool(12, block_bytes).unwrap();
+    let store = be.kv_store().unwrap();
+    // The pool is device memory, so the cache needs host memory between it and the NVMe tier.
+    run(&mut be, store, 2, block_bytes, kv, &model)
 }
 
 /// The loop, on a backend whose pool of 12 slots exists. Returns the allocations it made.
-fn run(
+fn run<S: Tier0Store>(
     be: &mut dyn ComputeBackend,
-    store: HostKvStore,
+    store: S,
+    tier1_slots: u32,
     block_bytes: usize,
     kv: KvDtype,
     model: &TinyModel,
 ) -> u64 {
-    let mut rig = CacheRig::new(store, block_bytes, kv, &RigOpts::default());
+    let opts = RigOpts {
+        tier1_slots,
+        ..RigOpts::default()
+    };
+    let mut rig = CacheRig::new(store, block_bytes, kv, &opts);
 
     // Everything the loop will need is made before the counter is armed.
     let mut rng = Rng::new(77);
@@ -159,7 +175,8 @@ fn run(
     allocations
 }
 
-// One test, because the counter is per thread and the allocator is the whole binary's.
+// One test for the backends every machine has, because the counter is per thread and the
+// allocator is the whole binary's.
 #[test]
 fn the_decode_loop_allocates_nothing() {
     assert_eq!(cpu(SimdLevel::Scalar, Dtype::Q8_0, KvDtype::F16), 0);
@@ -183,5 +200,17 @@ fn the_decode_loop_allocates_nothing() {
         } else {
             assert_eq!(allocations, 0, "metal, {dtype}");
         }
+    }
+}
+
+/// On Vulkan the counter sees the Rust side of the loop: writing the batch's inputs, recording
+/// the command buffer (descriptor sets included, which is why they are allocated through the
+/// function table and not the wrapper that returns a `Vec`), the block copies of the cache's
+/// store, and reading the logits. What the driver allocates is the driver's.
+#[test]
+#[ignore = "needs a Vulkan device"]
+fn the_vulkan_decode_loop_allocates_nothing() {
+    for (dtype, kv) in [(Dtype::Q8_0, KvDtype::F16), (Dtype::Q4_K, KvDtype::F32)] {
+        assert_eq!(vulkan(dtype, kv), 0, "vulkan, {dtype}");
     }
 }

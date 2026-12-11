@@ -1,8 +1,9 @@
-//! Metal against the CPU reference on a real model file. Not run by default: it needs a model.
+//! Metal and Vulkan against the CPU reference on a real model file. Not run by default: it
+//! needs a model, and for Vulkan a device.
 //!
 //! ```text
 //! VORTEX_TEST_MODEL=<file.gguf> cargo test --release -p engine-backend \
-//!     --test real_model_parity -- --ignored --nocapture
+//!     --test real_model_parity -- --ignored --nocapture [metal|vulkan]
 //! ```
 //!
 //! Every logit of every decode step is compared, for both key/value element types. With `f32`
@@ -11,20 +12,42 @@
 //! boundary on one backend is stored one half-float step away, and through the 24 or more
 //! layers of a real model those steps add up to more than the synthetic two-layer models show.
 
-#![cfg(target_os = "macos")]
-
 mod common;
 
 use common::*;
 use engine_backend::cpu::CpuBackend;
-use engine_backend::metal::MetalBackend;
 use engine_backend::{BackendOptions, ComputeBackend, KvDtype, ModelWeights};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+type Build = fn(Arc<ModelWeights>, BackendOptions) -> engine_core::Result<Box<dyn ComputeBackend>>;
+
+#[cfg(target_os = "macos")]
 #[test]
 #[ignore = "needs VORTEX_TEST_MODEL=<model file>"]
 fn metal_matches_the_cpu_reference_on_a_real_model() {
+    compare("Metal", |weights, opts| {
+        let be = engine_backend::metal::MetalBackend::new(weights, opts)?;
+        println!("Metal on `{}`", be.device_name());
+        Ok(Box::new(be))
+    });
+}
+
+#[test]
+#[ignore = "needs VORTEX_TEST_MODEL=<model file> and a Vulkan device"]
+fn vulkan_matches_the_cpu_reference_on_a_real_model() {
+    compare("Vulkan", |weights, opts| {
+        let be = engine_backend::vulkan::VulkanBackend::new(weights, opts)?;
+        println!(
+            "Vulkan on `{}`, transfer queue {:?}",
+            be.device_name(),
+            be.transfer_queue()
+        );
+        Ok(Box::new(be))
+    });
+}
+
+fn compare(label: &str, build: Build) {
     let path = PathBuf::from(
         std::env::var("VORTEX_TEST_MODEL").expect("set VORTEX_TEST_MODEL to a model file"),
     );
@@ -43,21 +66,21 @@ fn metal_matches_the_cpu_reference_on_a_real_model() {
             max_context: 64,
         };
         let mut reference = CpuBackend::new(weights.clone(), opts).unwrap();
-        let mut metal = MetalBackend::new(weights.clone(), opts).unwrap();
+        let mut device = build(weights.clone(), opts).unwrap();
         let block_bytes = reference.kv_layout().block_bytes();
         reference.alloc_kv_pool(4, block_bytes).unwrap();
-        metal.alloc_kv_pool(4, block_bytes).unwrap();
+        device.alloc_kv_pool(4, block_bytes).unwrap();
         let (mut driver_c, mut driver_m) = (Driver::new(16, 4), Driver::new(16, 4));
         let mut seq_c = driver_c.prompt(&mut reference, &prompt);
-        let mut seq_m = driver_m.prompt(&mut metal, &prompt);
+        let mut seq_m = driver_m.prompt(device.as_mut(), &prompt);
         let (mut worst, mut same_tokens, mut span) = (0.0f32, 0, 0.0f32);
         for step in 0..=STEPS {
             let row = driver_c.batch.num_rows() - 1;
-            let (want, got) = (reference.logits(row).unwrap(), metal.logits(row).unwrap());
+            let (want, got) = (reference.logits(row).unwrap(), device.logits(row).unwrap());
             let diff = max_abs_diff(got, want);
             assert!(
                 diff <= tolerance,
-                "{kv:?} step {step}: logits differ by {diff:e}"
+                "{label}, {kv:?} step {step}: logits differ by {diff:e}"
             );
             worst = worst.max(diff);
             let (lo, hi) = want
@@ -72,11 +95,11 @@ fn metal_matches_the_cpu_reference_on_a_real_model() {
             if step < STEPS {
                 // Both continue with the reference's token.
                 driver_c.decode(&mut reference, &mut seq_c, token_c);
-                driver_m.decode(&mut metal, &mut seq_m, token_c);
+                driver_m.decode(device.as_mut(), &mut seq_m, token_c);
             }
         }
         println!(
-            "{kv:?} keys and values: largest logit difference {worst:.2e} over {} steps \
+            "{label}, {kv:?} keys and values: largest logit difference {worst:.2e} over {} steps \
              (logits span {span:.1}); same token chosen at {same_tokens} of {} steps",
             STEPS + 1,
             STEPS + 1

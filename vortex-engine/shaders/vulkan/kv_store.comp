@@ -1,0 +1,45 @@
+#version 450
+// kv_store: writes each token's keys and values (keys already rotated) to its place in the
+// pool, converting to the pool's element type. One invocation per (pool word, token): a word
+// is one float or two half floats.
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Params {
+    uint slot_words;
+    uint key_base;
+    uint value_base;
+    uint token_words;
+    uint kv_dim;        // elements of one token's keys: kv_heads * head_dim
+    uint block_tokens;
+    uint f16;
+    uint tokens;
+} p;
+
+layout(set = 0, binding = 0) readonly buffer K { float k[]; };
+layout(set = 0, binding = 1) readonly buffer V { float v[]; };
+layout(set = 0, binding = 2) buffer Pool { uint pool[]; };
+layout(set = 0, binding = 3) readonly buffer SlotMapping { uint slot_mapping[]; };
+
+void main() {
+    uint word = gl_GlobalInvocationID.x;
+    uint token = gl_GlobalInvocationID.y;
+    if (word >= p.token_words || token >= p.tokens) {
+        return;
+    }
+    uint target = slot_mapping[token];
+    uint at = (target / p.block_tokens) * p.slot_words
+        + (target % p.block_tokens) * p.token_words + word;
+    uint src = token * p.kv_dim;
+    if (p.f16 != 0u) {
+        uint e = src + 2u * word;
+        pool[at + p.key_base] = float_to_half_bits(k[e]) | (float_to_half_bits(k[e + 1u]) << 16);
+        pool[at + p.value_base] = float_to_half_bits(v[e]) | (float_to_half_bits(v[e + 1u]) << 16);
+    } else {
+        pool[at + p.key_base] = floatBitsToUint(k[src + word]);
+        pool[at + p.value_base] = floatBitsToUint(v[src + word]);
+    }
+}

@@ -1,0 +1,27 @@
+#version 450
+// half_selftest: the half-float conversions of common.glsl on this device, for the test that
+// compares them with the host's. For each 16-bit pattern i: exact[i] = half_bits_to_float(i).
+// For each float values[i]: halves[i] = float_to_half_bits(values[i]).
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Params {
+    uint count;
+} p;
+
+layout(set = 0, binding = 0) readonly buffer In { uint values[]; };
+layout(set = 0, binding = 1) writeonly buffer Exact { uint exact[]; };
+layout(set = 0, binding = 2) writeonly buffer Halves { uint halves[]; };
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id < 65536u) {
+        exact[id] = floatBitsToUint(half_bits_to_float(id));
+    }
+    if (id < p.count) {
+        halves[id] = float_to_half_bits(uintBitsToFloat(values[id]));
+    }
+}

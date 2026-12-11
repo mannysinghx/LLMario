@@ -1,0 +1,214 @@
+#version 450
+// fused_dequant_gemv: `y[t][r] = (row r of W) . x[t] (+ bias[r])`, decoding W from its stored
+// format on the fly. Compiled once per format (-DFORMAT=<dot function>); one invocation per
+// output element.
+//
+// The block layouts are ggml's; crates/engine-backend/src/dequant.rs is the reference decoder.
+// Where a block has a common scale, the kernel sums `quant * x` and scales once, which is the
+// same number up to rounding.
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Params {
+    uint rows;
+    uint cols;
+    uint row_bytes;
+    uint tokens;
+    uint has_bias;
+    uint bias_offset;  // in floats, into the vectors buffer
+} p;
+
+layout(set = 0, binding = 0) readonly buffer Weights { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
+layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
+layout(set = 0, binding = 3) readonly buffer Vectors { float vectors[]; };
+
+// Little-endian loads at any byte offset of the matrix, which starts at the buffer's first byte.
+uint ld_u8(uint i) {
+    return (w[i >> 2] >> ((i & 3u) << 3)) & 0xFFu;
+}
+
+int ld_i8(uint i) {
+    int v = int(ld_u8(i));
+    return v >= 128 ? v - 256 : v;
+}
+
+uint ld_u16(uint i) {
+    return ld_u8(i) | (ld_u8(i + 1u) << 8);
+}
+
+uint ld_u32(uint i) {
+    return ld_u16(i) | (ld_u16(i + 2u) << 16);
+}
+
+float ld_f16(uint i) {
+    return half_bits_to_float(ld_u16(i));
+}
+
+float dot_f32(uint wb, uint xo, uint n) {
+    float s = 0.0;
+    for (uint i = 0u; i < n; i++) {
+        s += uintBitsToFloat(ld_u32(wb + 4u * i)) * x[xo + i];
+    }
+    return s;
+}
+
+float dot_f16(uint wb, uint xo, uint n) {
+    float s = 0.0;
+    for (uint i = 0u; i < n; i++) {
+        s += ld_f16(wb + 2u * i) * x[xo + i];
+    }
+    return s;
+}
+
+float dot_bf16(uint wb, uint xo, uint n) {
+    float s = 0.0;
+    for (uint i = 0u; i < n; i++) {
+        s += uintBitsToFloat(ld_u16(wb + 2u * i) << 16) * x[xo + i];
+    }
+    return s;
+}
+
+// Q4_0: d (half), 16 bytes of nibbles. Element j is the low nibble of byte j, element j + 16
+// the high nibble; value = (nibble - 8) * d.
+float dot_q4_0(uint wb, uint xo, uint n) {
+    float s = 0.0;
+    for (uint b = 0u; b < n / 32u; b++) {
+        float part = 0.0;
+        for (uint j = 0u; j < 16u; j++) {
+            uint q = ld_u8(wb + 2u + j);
+            part += float(int(q & 0xFu) - 8) * x[xo + j];
+            part += float(int(q >> 4) - 8) * x[xo + j + 16u];
+        }
+        s += part * ld_f16(wb);
+        wb += 18u;
+        xo += 32u;
+    }
+    return s;
+}
+
+// Q5_0: d (half), 32 fifth bits (u32), 16 bytes of nibbles; value = (5-bit - 16) * d.
+float dot_q5_0(uint wb, uint xo, uint n) {
+    float s = 0.0;
+    for (uint b = 0u; b < n / 32u; b++) {
+        uint qh = ld_u32(wb + 2u);
+        float part = 0.0;
+        for (uint j = 0u; j < 16u; j++) {
+            uint q = ld_u8(wb + 6u + j);
+            uint x0 = (q & 0xFu) | (((qh >> j) << 4) & 0x10u);
+            uint x1 = (q >> 4) | ((qh >> (j + 12u)) & 0x10u);
+            part += float(int(x0) - 16) * x[xo + j];
+            part += float(int(x1) - 16) * x[xo + j + 16u];
+        }
+        s += part * ld_f16(wb);
+        wb += 22u;
+        xo += 32u;
+    }
+    return s;
+}
+
+// Q8_0: d (half), 32 signed bytes; value = byte * d.
+float dot_q8_0(uint wb, uint xo, uint n) {
+    float s = 0.0;
+    for (uint b = 0u; b < n / 32u; b++) {
+        float part = 0.0;
+        for (uint j = 0u; j < 32u; j++) {
+            part += float(ld_i8(wb + 2u + j)) * x[xo + j];
+        }
+        s += part * ld_f16(wb);
+        wb += 34u;
+        xo += 32u;
+    }
+    return s;
+}
+
+// Q4_K: d, dmin (halves), 12 bytes holding eight 6-bit (scale, min) pairs, 128 bytes of
+// nibbles. Sub-block s (32 elements) = d * scale_s * nibble - dmin * min_s.
+float dot_q4_k(uint wb, uint xo, uint n) {
+    float s = 0.0;
+    for (uint b = 0u; b < n / 256u; b++) {
+        float d = ld_f16(wb);
+        float dmin = ld_f16(wb + 2u);
+        uint sc = wb + 4u;
+        uint qs = wb + 16u;
+        for (uint sub = 0u; sub < 8u; sub++) {
+            uint scale;
+            uint minimum;
+            if (sub < 4u) {
+                scale = ld_u8(sc + sub) & 63u;
+                minimum = ld_u8(sc + sub + 4u) & 63u;
+            } else {
+                scale = (ld_u8(sc + sub + 4u) & 0xFu) | ((ld_u8(sc + sub - 4u) >> 6) << 4);
+                minimum = (ld_u8(sc + sub + 4u) >> 4) | ((ld_u8(sc + sub) >> 6) << 4);
+            }
+            uint q = qs + (sub / 2u) * 32u;
+            uint shift = 4u * (sub % 2u);
+            uint xs = xo + sub * 32u;
+            float dot = 0.0;
+            float sum = 0.0;
+            for (uint l = 0u; l < 32u; l++) {
+                dot += float((ld_u8(q + l) >> shift) & 0xFu) * x[xs + l];
+                sum += x[xs + l];
+            }
+            s += d * float(scale) * dot - dmin * float(minimum) * sum;
+        }
+        wb += 144u;
+        xo += 256u;
+    }
+    return s;
+}
+
+// Q6_K: 128 bytes of low nibbles, 64 bytes of high bit pairs, 16 signed scales, d (half).
+// Sixteen elements share a scale; value = d * scale * (6-bit - 32).
+float dot_q6_k(uint wb, uint xo, uint n) {
+    float s = 0.0;
+    for (uint b = 0u; b < n / 256u; b++) {
+        uint sc = wb + 192u;
+        float d = ld_f16(wb + 208u);
+        float part = 0.0;
+        for (uint h = 0u; h < 2u; h++) {
+            uint ql = wb + h * 64u;
+            uint qh = wb + 128u + h * 32u;
+            uint xs = xo + h * 128u;
+            for (uint is = 0u; is < 2u; is++) {
+                float a1 = 0.0;
+                float a2 = 0.0;
+                float a3 = 0.0;
+                float a4 = 0.0;
+                for (uint l = is * 16u; l < is * 16u + 16u; l++) {
+                    uint lo0 = ld_u8(ql + l);
+                    uint lo1 = ld_u8(ql + l + 32u);
+                    uint hi = ld_u8(qh + l);
+                    a1 += float(int((lo0 & 0xFu) | ((hi & 3u) << 4)) - 32) * x[xs + l];
+                    a2 += float(int((lo1 & 0xFu) | (((hi >> 2) & 3u) << 4)) - 32) * x[xs + l + 32u];
+                    a3 += float(int((lo0 >> 4) | (((hi >> 4) & 3u) << 4)) - 32) * x[xs + l + 64u];
+                    a4 += float(int((lo1 >> 4) | (((hi >> 6) & 3u) << 4)) - 32) * x[xs + l + 96u];
+                }
+                uint scales = sc + h * 8u + is;
+                part += float(ld_i8(scales)) * a1;
+                part += float(ld_i8(scales + 2u)) * a2;
+                part += float(ld_i8(scales + 4u)) * a3;
+                part += float(ld_i8(scales + 6u)) * a4;
+            }
+        }
+        s += d * part;
+        wb += 210u;
+        xo += 256u;
+    }
+    return s;
+}
+
+void main() {
+    uvec3 id = gl_GlobalInvocationID;
+    if (id.x >= p.rows || id.y >= p.tokens) {
+        return;
+    }
+    float acc = FORMAT(id.x * p.row_bytes, id.y * p.cols, p.cols);
+    if (p.has_bias != 0u) {
+        acc += vectors[p.bias_offset + id.x];
+    }
+    y[id.y * p.rows + id.x] = acc;
+}

@@ -1,0 +1,38 @@
+#version 450
+// fused_rmsnorm_residual: `x += delta` (when there is one), then
+// `n = x / sqrt(mean(x^2) + eps) * weight`. One invocation per token.
+
+layout(local_size_x = 1) in;
+
+layout(push_constant) uniform Params {
+    uint hidden;
+    uint src_first;      // first token row of x (and delta) to read
+    uint dst_first;      // first token row of n to write
+    uint has_delta;
+    uint weight_offset;  // in floats, into the vectors buffer
+    float eps;
+} p;
+
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer Delta { float delta[]; };
+layout(set = 0, binding = 2) writeonly buffer N { float n[]; };
+layout(set = 0, binding = 3) readonly buffer Vectors { float vectors[]; };
+
+void main() {
+    uint token = gl_GlobalInvocationID.x;
+    uint src = (p.src_first + token) * p.hidden;
+    float sum = 0.0;
+    for (uint i = 0u; i < p.hidden; i++) {
+        float v = x[src + i];
+        if (p.has_delta != 0u) {
+            v += delta[src + i];
+            x[src + i] = v;
+        }
+        sum += v * v;
+    }
+    float scale = 1.0 / sqrt(sum / float(p.hidden) + p.eps);
+    uint dst = (p.dst_first + token) * p.hidden;
+    for (uint i = 0u; i < p.hidden; i++) {
+        n[dst + i] = x[src + i] * scale * vectors[p.weight_offset + i];
+    }
+}
