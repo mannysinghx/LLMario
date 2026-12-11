@@ -117,9 +117,23 @@ pub struct Twin<D: Device> {
 
 impl<D: Device> Twin<D> {
     pub fn new(model: &TinyModel, opts: BackendOptions, sequences: usize) -> Twin<D> {
+        Twin::with(model, opts, sequences, |weights, opts| {
+            D::build(weights, opts).unwrap()
+        })
+    }
+
+    /// As [`Twin::new`], with the backend under test built by `build`.
+    pub fn with(
+        model: &TinyModel,
+        opts: BackendOptions,
+        sequences: usize,
+        build: impl FnOnce(&Arc<ModelWeights>, BackendOptions) -> D,
+    ) -> Twin<D> {
         let weights = Arc::new(model.open());
         let cpu = cpu(&weights, opts, POOL_SLOTS);
-        let dev: D = device(&weights, opts, POOL_SLOTS);
+        let mut dev = build(&weights, opts);
+        let block_bytes = dev.layout().block_bytes();
+        dev.alloc_kv_pool(POOL_SLOTS as usize, block_bytes).unwrap();
         Twin {
             cpu_store: cpu.kv_store().unwrap(),
             dev_store: dev.store().unwrap(),
@@ -448,6 +462,35 @@ pub fn long_contexts_and_wide_rows<D: Device>() {
     }
 }
 
+/// Rows that are not whole chunks of columns, which only the plain formats can have: rows of
+/// 80 and 112 (a chunk of 64 and sixteen columns more) and of 48 and 72 (a chunk that ends
+/// inside its second half, and eight columns of a second chunk). The prompt of 41 tokens is a
+/// large batch for the matrix kernels and the decode steps are small ones, and with `f32`
+/// keys and values the two must agree with the reference to the tight bound.
+pub fn rows_that_end_inside_a_chunk<D: Device>() {
+    for dtype in [Dtype::F32, Dtype::F16, Dtype::BF16] {
+        for (hidden, inter) in [(80, 112), (48, 72)] {
+            let spec = TinySpec {
+                hidden,
+                inter,
+                vocab: 50,
+                ..TinySpec::small(ModelArch::Qwen25, dtype)
+            };
+            let model = write_gguf(&spec);
+            let mut twin = Twin::<D>::new(&model, options(16, KvDtype::F32), 1);
+            let prompt = Rng::new(33).tokens(41, spec.vocab);
+            twin.prompt_and_decode(0, &prompt, 6);
+            assert!(
+                twin.worst_logit <= 1e-4,
+                "{}: {:e}",
+                twin.label,
+                twin.worst_logit
+            );
+            twin.report();
+        }
+    }
+}
+
 /// Batches of several rows: prefill rows of different lengths with decode rows behind them, a
 /// prompt fed in chunks while other sequences decode, and four decode rows at once.
 pub fn mixed_batches_of_prefill_and_decode_rows<D: Device>() {
@@ -506,8 +549,15 @@ pub fn mixed_batches_of_prefill_and_decode_rows<D: Device>() {
 /// batch stored, so its logits must be those of feeding the same tokens one batch at a time:
 /// bit for bit on the reference, and on the device too.
 pub fn several_decode_rows_of_one_sequence<D: Device>() {
-    for (block_tokens, kv) in [(16, KvDtype::F16), (32, KvDtype::F32)] {
-        let model = write_gguf(&TinySpec::small(ModelArch::Qwen25, Dtype::Q8_0));
+    // Every weight format, since a backend may decode a format in one way for a small batch
+    // and in another for a large one. The batches below are of 1, 19 and 37 tokens with blocks
+    // of 16, and of 1, 35 and 37 with blocks of 32: both sides of the 24 tokens from which the
+    // Metal backend changes its matrix kernel, and more than one token on the small side.
+    let cases = SUPPORTED_WEIGHT_DTYPES
+        .into_iter()
+        .flat_map(|dtype| [(dtype, 16, KvDtype::F16), (dtype, 32, KvDtype::F32)]);
+    for (dtype, block_tokens, kv) in cases {
+        let model = write_gguf(&TinySpec::for_dtype(ModelArch::Qwen25, dtype));
         let vocab = model.spec.vocab;
         let mut twin = Twin::<D>::new(&model, options(block_tokens, kv), 4);
         let mut rng = Rng::new(71);
@@ -518,7 +568,7 @@ pub fn several_decode_rows_of_one_sequence<D: Device>() {
             .into_iter()
             .chain(rng.tokens(6, vocab))
             .collect();
-        let other = rng.tokens(20, vocab);
+        let other = rng.tokens(30, vocab);
 
         // Sequence 0: one token per batch.
         twin.step(&[(0, body, false)]);
@@ -856,6 +906,7 @@ macro_rules! parity_tests {
             kv_element_types_and_block_sizes,
             safetensors_models_and_tied_output,
             long_contexts_and_wide_rows,
+            rows_that_end_inside_a_chunk,
             mixed_batches_of_prefill_and_decode_rows,
             several_decode_rows_of_one_sequence,
             through_the_paged_cache_and_the_nvme_tier,

@@ -6,7 +6,7 @@
 //! | step | kernel |
 //! | :--- | :--- |
 //! | residual add and RMS norm | `fused_rmsnorm_residual` |
-//! | every matrix product, from the stored weight format | `fused_dequant_gemv_<format>` for up to 8 tokens, `fused_dequant_gemm_<format>` for more |
+//! | every matrix product, from the stored weight format | `fused_dequant_gemv_<format>` for up to 24 tokens, `fused_dequant_gemm_<format>` for more |
 //! | rotary embedding of queries and keys | `rope_inplace` |
 //! | keys and values into the paged pool | `kv_store` |
 //! | attention over the pool, through the block tables | `paged_attention_v2`, `paged_attention_combine` |
@@ -39,13 +39,15 @@
 //!   adds the segments up in order. The partial results live in a buffer made once, and a
 //!   batch whose segments do not all fit it is computed some tokens at a time.
 //! - The two families of matrix kernels (one for a few tokens, one for many) sum a row in the
-//!   same order, a span of 32 columns at a time with fused multiply-adds, so it does not
+//!   same order, a chunk of 64 columns at a time with fused multiply-adds, so it does not
 //!   matter which of them a batch's size picks.
 //!
-//! # Not yet done
+//! # Weights at any alignment
 //!
-//! The weight decoders read a byte at a time, so that an unaligned tensor is not a special
-//! case; that is correct and not fast.
+//! The weight decoders read four bytes at a time through a type with no alignment, so that an
+//! unaligned tensor is not a special case. A block's scale is a half float, which they convert
+//! with the GPU's own instruction; the kernels are not used on a GPU whose conversion differs
+//! from the exact one for any of the 65,536 halves (checked when they are compiled).
 
 mod gpu;
 
@@ -69,27 +71,50 @@ const NAME: &str = "metal";
 const GEMM_ROWS: usize = 64;
 const GEMM_TOKENS: usize = 32;
 
-/// Tokens one threadgroup of `fused_dequant_gemv` computes (`GEMV_TOKENS` in the shader); a
-/// larger batch goes to `fused_dequant_gemm`.
-const GEMV_TOKENS: usize = 8;
+/// The most tokens the small-batch kernels are used for; a larger batch goes to
+/// `fused_dequant_gemm`. Measured on an M4 Max with Qwen2.5-0.5B: a batch's matrix products
+/// take 2.3 ms for one token and 0.7 ms more for each further one with the small-batch
+/// kernels, and 22 ms for anything up to a tile's 32 tokens with the tile kernels.
+const GEMV_TOKENS: usize = 24;
 
-/// Span sums a threadgroup of `fused_dequant_gemv` has room for (`GEMV_PARTS` in the shader),
-/// and the columns of a span (`SPAN`).
+/// Chunk sums a threadgroup of the small-batch kernels has room for (`GEMV_PARTS` in the
+/// shader), and the columns of a chunk (`CHUNK`).
 const GEMV_PARTS: usize = 4096;
-const SPAN: usize = 32;
+const CHUNK: usize = 64;
 
-/// Spans a thread of `fused_dequant_gemv` is given, about, where the kernel runs 32 threads
-/// abreast. Measured on an M4 Max with Qwen2.5-0.5B: 4 was the fastest of 1, 4, 8 and 16 for
-/// eight decode rows a batch and the second fastest for one.
-const GEMV_SPANS_PER_THREAD: usize = 4;
+/// The most threads in a threadgroup of the small-batch kernels.
+const GEMV_THREADS: usize = 1024;
 
-/// Rows one threadgroup of `fused_dequant_gemv` computes for a matrix of `cols` columns: a
-/// few spans a thread, and never more than its span sums have room for. 0: a row is too
-/// long for the kernel.
-fn gemv_group_rows(cols: usize) -> usize {
-    let spans = cols.div_ceil(SPAN).max(1);
-    let most = GEMV_PARTS / (spans * GEMV_TOKENS);
-    (32 * GEMV_SPANS_PER_THREAD / spans).max(1).min(most)
+/// The threadgroup of a small-batch kernel for a matrix of `cols` columns, where a SIMD group
+/// is `width` threads and a threadgroup at most `most_threads`: its rows and its threads.
+/// `(0, 0)`: a row is too long for the kernel.
+///
+/// A unit of the kernel's work is one row by one chunk of columns. A thread takes the units
+/// `thread, thread + threads, ...`, and the threads of a SIMD group run in step, so the rows
+/// are chosen for one unit a thread with the fewest threads left without one, and never more
+/// chunk sums than the kernel has room for.
+fn gemv_shape(cols: usize, width: usize, most_threads: usize) -> (usize, usize) {
+    let chunks = cols.div_ceil(CHUNK).max(1);
+    let most_threads = (most_threads.min(GEMV_THREADS) / width).max(1) * width;
+    // (units, threads, rows) of the best so far: the largest share of threads with a unit,
+    // then the fewest rows.
+    let mut best: Option<(usize, usize, usize)> = None;
+    for rows in 1..=GEMV_PARTS / chunks {
+        let units = rows * chunks;
+        let threads = units.div_ceil(width) * width;
+        if threads > most_threads {
+            break;
+        }
+        if best.is_none_or(|(u, t, _)| units * t > u * threads) {
+            best = Some((units, threads, rows));
+        }
+    }
+    match best {
+        Some((_, threads, rows)) => (rows, threads),
+        // More chunks than a threadgroup has threads: the threads take turns at one row.
+        None if chunks <= GEMV_PARTS => (1, most_threads),
+        None => (0, 0),
+    }
 }
 
 /// Positions in one segment of a token's context (`SEGMENT` in the shader).
@@ -150,7 +175,7 @@ struct GemvParams {
     has_bias: u32,
     bias_offset: u32,
     group_rows: u32,
-    width: u32,
+    threads: u32,
 }
 
 #[repr(C)]
@@ -211,7 +236,7 @@ fn gemv_kernel(dtype: Dtype) -> Result<Kernel> {
     })
 }
 
-/// The tile kernel of the format whose one-element kernel is `gemv`.
+/// The tile kernel of the format `dtype`.
 fn gemm_kernel(dtype: Dtype) -> Result<Kernel> {
     Ok(match gemv_kernel(dtype)? {
         Kernel::GemvF32 => Kernel::GemmF32,
@@ -282,6 +307,8 @@ pub struct MetalBackend {
     table_capacity: usize,
     /// (token, segment) pairs `bufs.partial` has room for.
     partial_slots: usize,
+    /// The most threads a threadgroup of the small-batch matrix kernels is given.
+    gemv_threads: usize,
     /// Rows of the last batch, and how many of the last were decode rows.
     last_rows: usize,
     last_decode: usize,
@@ -290,17 +317,30 @@ pub struct MetalBackend {
 impl MetalBackend {
     /// A backend for `weights` on the system's GPU.
     pub fn new(weights: Arc<ModelWeights>, opts: BackendOptions) -> Result<MetalBackend> {
+        MetalBackend::with_small_threadgroups(weights, opts, GEMV_THREADS)
+    }
+
+    /// As [`MetalBackend::new`], with the threadgroups of the small-batch matrix kernels held
+    /// to `most_threads` threads (in whole SIMD groups, and at least one). For tests: a row
+    /// with more chunks of columns than a threadgroup has threads is computed by the threads
+    /// in turns, and at 1,024 threads no real model has such a row.
+    #[doc(hidden)]
+    pub fn with_small_threadgroups(
+        weights: Arc<ModelWeights>,
+        opts: BackendOptions,
+        most_threads: usize,
+    ) -> Result<MetalBackend> {
         let cfg = weights.config();
         opts.validate(cfg.max_position_embeddings)?;
         let layout = KvLayout::for_model(cfg, opts.block_tokens, opts.kv_dtype)?;
         for m in weights.matrices() {
             gemm_kernel(m.dtype)?;
-            if gemv_group_rows(m.cols) == 0 {
+            if gemv_shape(m.cols, 32, GEMV_THREADS).0 == 0 {
                 return Err(EngineError::Unsupported(format!(
                     "a weight matrix of {} columns; the Metal matrix kernels are built for up \
                      to {}",
                     m.cols,
-                    GEMV_PARTS / GEMV_TOKENS * SPAN
+                    GEMV_PARTS * CHUNK
                 )));
             }
         }
@@ -399,6 +439,7 @@ impl MetalBackend {
             final_norm,
             table_capacity,
             partial_slots,
+            gemv_threads: most_threads,
             last_rows: 0,
             last_decode: 0,
         })
@@ -456,7 +497,15 @@ impl MetalBackend {
         } else {
             gemm_kernel(m.dtype)?
         };
-        let group_rows = gemv_group_rows(m.cols);
+        let (group_rows, threads) = if few {
+            gemv_shape(
+                m.cols,
+                self.gpu.width(kernel),
+                self.gpu.max_group(kernel).min(self.gemv_threads),
+            )
+        } else {
+            (GEMM_ROWS, TILE_THREADS)
+        };
         let params = GemvParams {
             weight_offset: m.offset as u64,
             rows: m.rows as u32,
@@ -466,12 +515,17 @@ impl MetalBackend {
             has_bias: u32::from(bias.is_some()),
             bias_offset: bias.unwrap_or(0),
             group_rows: group_rows as u32,
-            width: self.gpu.width(kernel) as u32,
+            threads: threads as u32,
         };
         let grid = if few {
-            Grid::Groups(m.rows.div_ceil(group_rows), tokens.div_ceil(GEMV_TOKENS), 1)
+            Grid::Sized(threads, m.rows.div_ceil(group_rows), tokens, 1)
         } else {
-            Grid::Tiles(m.rows.div_ceil(GEMM_ROWS), tokens.div_ceil(GEMM_TOKENS), 1)
+            Grid::Sized(
+                TILE_THREADS,
+                m.rows.div_ceil(GEMM_ROWS),
+                tokens.div_ceil(GEMM_TOKENS),
+                1,
+            )
         };
         pass.run(
             kernel,
@@ -832,24 +886,37 @@ mod tests {
     }
 
     #[test]
-    fn a_group_of_the_small_batch_kernel_fits_its_span_sums() {
-        // 896 columns are 28 spans: 4 rows make 112 spans for 32 threads.
-        assert_eq!(gemv_group_rows(896), 4);
-        // 4,864 columns are 152 spans: one row is already more than 4 a thread.
-        assert_eq!(gemv_group_rows(4864), 1);
-        // A short row: 2 spans, 64 rows.
-        assert_eq!(gemv_group_rows(64), 64);
-        assert_eq!(gemv_group_rows(33), 64);
-        // The longest row the span sums have room for, and the first that is too long.
-        assert_eq!(gemv_group_rows(16384), 1);
-        assert_eq!(gemv_group_rows(16385), 0);
-        for cols in 1..=16384usize {
-            let rows = gemv_group_rows(cols);
-            assert!(rows >= 1, "{cols} columns");
-            assert!(
-                rows * cols.div_ceil(SPAN) * GEMV_TOKENS <= GEMV_PARTS,
-                "{cols} columns: {rows} rows"
-            );
+    fn a_group_of_the_small_batch_kernels_is_a_unit_a_thread() {
+        // 896 columns are 14 chunks: 16 rows make 224 units, seven SIMD groups with a unit a
+        // thread.
+        assert_eq!(gemv_shape(896, 32, 1024), (16, 224));
+        // 4,864 columns are 76 chunks: 8 rows make 608 units, nineteen SIMD groups.
+        assert_eq!(gemv_shape(4864, 32, 1024), (8, 608));
+        // On a GPU with smaller threadgroups: 2 rows fill 152 of 160 threads, 5 rows 380 of
+        // 384.
+        assert_eq!(gemv_shape(4864, 32, 256), (2, 160));
+        assert_eq!(gemv_shape(4864, 32, 512), (5, 384));
+        // A short row: one chunk, and 32 rows are a SIMD group.
+        assert_eq!(gemv_shape(64, 32, 1024), (32, 32));
+        assert_eq!(gemv_shape(33, 32, 1024), (32, 32));
+        // More chunks than threads: one row, whose chunks the threads take in turns; and the
+        // longest row the chunk sums have room for, and the first that is too long.
+        assert_eq!(gemv_shape(1025 * CHUNK, 32, 1024), (1, 1024));
+        assert_eq!(gemv_shape(GEMV_PARTS * CHUNK, 32, 1024), (1, 1024));
+        assert_eq!(gemv_shape(GEMV_PARTS * CHUNK + 1, 32, 1024), (0, 0));
+        for cols in (1..=GEMV_PARTS * CHUNK).step_by(7) {
+            for most in [32usize, 256, 1024] {
+                let (rows, threads) = gemv_shape(cols, 32, most);
+                assert!(rows >= 1, "{cols} columns");
+                assert!(
+                    rows * cols.div_ceil(CHUNK) <= GEMV_PARTS,
+                    "{cols} columns: {rows} rows"
+                );
+                assert!(
+                    (32..=most).contains(&threads) && threads % 32 == 0,
+                    "{cols} columns: {threads} threads"
+                );
+            }
         }
     }
 

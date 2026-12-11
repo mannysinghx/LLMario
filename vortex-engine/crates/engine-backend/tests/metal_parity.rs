@@ -36,6 +36,53 @@ impl Device for MetalBackend {
 
 parity_tests!(MetalBackend);
 
+/// A row with more chunks of columns than a threadgroup of the small-batch matrix kernels has
+/// threads: the threads take the row's chunks in turns. With threadgroups of 1,024 threads
+/// that takes a row of more than 65,536 columns, so the threadgroups are held to one SIMD
+/// group here and the rows are of 2,112 columns, 33 chunks. The prompt of 41 tokens goes
+/// through the tile kernels, which must give the same as before.
+#[test]
+fn a_row_of_more_chunks_than_a_threadgroup_has_threads() {
+    use common::parity::{Twin, options};
+    use common::*;
+    use engine_backend::KvDtype;
+    use engine_core::ModelArch;
+    use engine_weights::Dtype;
+    for dtype in [Dtype::F32, Dtype::Q8_0] {
+        let spec = TinySpec {
+            inter: 2112,
+            ..TinySpec::small(ModelArch::Qwen25, dtype)
+        };
+        let model = write_gguf(&spec);
+        let opts = options(16, KvDtype::F32);
+        let mut logits: Vec<Vec<u32>> = Vec::new();
+        for most_threads in [32, usize::MAX] {
+            let mut twin = Twin::<MetalBackend>::with(&model, opts, 1, |weights, opts| {
+                MetalBackend::with_small_threadgroups(weights.clone(), opts, most_threads).unwrap()
+            });
+            let prompt = Rng::new(45).tokens(41, spec.vocab);
+            twin.prompt_and_decode(0, &prompt, 5);
+            assert!(
+                twin.worst_logit <= 1e-4,
+                "{}: {:e}",
+                twin.label,
+                twin.worst_logit
+            );
+            logits.push(
+                twin.dev
+                    .logits(0)
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect(),
+            );
+            twin.report();
+        }
+        // The size of a threadgroup is not part of the result.
+        assert!(logits[0] == logits[1], "{dtype}");
+    }
+}
+
 /// Unified memory: the pool the kernels compute into is host memory the cache can address.
 #[test]
 fn the_pool_is_host_memory() {

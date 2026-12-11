@@ -2,6 +2,7 @@
 //! command buffer per batch.
 
 use super::NAME;
+use crate::f16::f16_to_f32;
 use engine_core::{EngineError, Result};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -24,8 +25,8 @@ pub(super) enum Kernel {
     Attention,
     AttentionCombine,
     Swiglu,
-    /// Run only by this module's test of the GPU's half-float conversions.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// What the GPU does with half floats: run once when the kernels are compiled, and by
+    /// this module's test.
     HalfSelftest,
     GemvF32,
     GemvF16,
@@ -71,7 +72,7 @@ const KERNEL_NAMES: [&str; 23] = [
     "fused_dequant_gemm_q6_k",
 ];
 
-/// Threads in a threadgroup of a [`Grid::Tiles`] call (`GEMM_THREADS` in the shaders).
+/// Threads in a threadgroup of the tile kernels (`GEMM_THREADS` in the shaders).
 pub(super) const TILE_THREADS: usize = 128;
 
 /// The kernels' source: the files of `shaders/metal`, joined.
@@ -120,6 +121,17 @@ pub(super) struct Gpu {
 unsafe impl Send for Gpu {}
 // SAFETY: as above.
 unsafe impl Sync for Gpu {}
+
+/// The first half float whose conversion in `floats` (the bits of a float for each of the
+/// 65,536 halves, in order) is not the exact one: the half, what it was converted to, and what
+/// it is. Any NaN stands for any other.
+fn first_wrong_half(floats: &[u32]) -> Option<(u16, f32, f32)> {
+    (0..=u16::MAX).zip(floats).find_map(|(h, &bits)| {
+        let (got, want) = (f32::from_bits(bits), f16_to_f32(h));
+        let same = got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan());
+        (!same).then_some((h, got, want))
+    })
+}
 
 impl Gpu {
     /// The system's default GPU with the engine's kernels compiled.
@@ -180,13 +192,46 @@ impl Gpu {
         }
         // SAFETY: `sysconf` with a valid name has no preconditions.
         let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as usize;
-        Ok(Gpu {
+        let gpu = Gpu {
             device,
             queue,
             pipelines,
             name,
             page_size,
-        })
+        };
+        gpu.check_half_conversion()?;
+        Ok(gpu)
+    }
+
+    /// The weight decoders read a block's scale with the GPU's own conversion from half to
+    /// float, which is one instruction where the exact integer decoder is a dozen. This is
+    /// what makes that safe: every one of the 65,536 halves, converted on this GPU, must be
+    /// the float the host's exact conversion gives (the scale of a K-quant super-block is very
+    /// often a subnormal half).
+    fn check_half_conversion(&self) -> Result<()> {
+        const HALVES: usize = 1 << 16;
+        let input = self.alloc(HALVES * 4)?;
+        let exact = self.alloc(HALVES * 4)?;
+        let native = self.alloc(HALVES * 4)?;
+        let halves = self.alloc(HALVES * 2)?;
+        let pass = self.pass()?;
+        pass.run(
+            Kernel::HalfSelftest,
+            &(HALVES as u32),
+            &[(&input, 0), (&exact, 0), (&native, 0), (&halves, 0)],
+            Grid::Threads(HALVES, 1, 1),
+        );
+        pass.finish()?;
+        // SAFETY: the pass has finished, and nothing else has the buffer.
+        let native = unsafe { native.view::<u32>(HALVES) };
+        match first_wrong_half(native) {
+            None => Ok(()),
+            Some((h, got, want)) => Err(EngineError::Unsupported(format!(
+                "`{}` converts the half float {h:#06x} to {got:e}, not {want:e}; the Metal \
+                 weight decoders need the exact conversion",
+                self.name
+            ))),
+        }
     }
 
     pub(super) fn name(&self) -> &str {
@@ -330,8 +375,8 @@ pub(super) enum Grid {
     Threads(usize, usize, usize),
     /// One whole SIMD group per point of a `(x, y, z)` grid.
     Groups(usize, usize, usize),
-    /// One threadgroup of [`TILE_THREADS`] threads per point of a `(x, y, z)` grid.
-    Tiles(usize, usize, usize),
+    /// One threadgroup of the given number of threads per point of a `(x, y, z)` grid.
+    Sized(usize, usize, usize, usize),
 }
 
 /// One command buffer being filled.
@@ -397,7 +442,7 @@ impl Pass<'_> {
                     group,
                 );
             }
-            Grid::Tiles(width, height, depth) => {
+            Grid::Sized(threads, width, height, depth) => {
                 self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
                     MTLSize {
                         width,
@@ -405,7 +450,7 @@ impl Pass<'_> {
                         depth,
                     },
                     MTLSize {
-                        width: TILE_THREADS,
+                        width: threads,
                         height: 1,
                         depth: 1,
                     },
@@ -482,6 +527,36 @@ mod tests {
     /// What the kernels rely on, measured on this GPU: the integer half decoder is exact for
     /// all 65,536 patterns, the GPU's own half-to-float conversion agrees with it, and its
     /// float-to-half conversion rounds to nearest, ties to even, like the host's.
+    #[test]
+    fn a_wrong_half_conversion_is_found() {
+        let exact: Vec<u32> = (0..=u16::MAX).map(|h| f16_to_f32(h).to_bits()).collect();
+        assert_eq!(first_wrong_half(&exact), None);
+        // A GPU that flushes subnormal halves to zero: 0x0001 is the first it gets wrong.
+        let flushed: Vec<u32> = (0..=u16::MAX)
+            .map(|h| {
+                if h & 0x7C00 == 0 {
+                    0
+                } else {
+                    f16_to_f32(h).to_bits()
+                }
+            })
+            .collect();
+        let (h, got, want) = first_wrong_half(&flushed).unwrap();
+        assert_eq!((h, got), (0x0001, 0.0));
+        assert_eq!(want, f16_to_f32(1));
+        // Negative zero is not zero, and one NaN is as good as another.
+        let mut signless = exact.clone();
+        signless[0x8000] = 0;
+        assert_eq!(first_wrong_half(&signless).map(|w| w.0), Some(0x8000));
+        let mut other_nan = exact.clone();
+        other_nan[0x7C01] = f32::NAN.to_bits() | 5;
+        assert_eq!(first_wrong_half(&other_nan), None);
+        // One wrong in the last place, at the very end.
+        let mut last = exact;
+        last[0xFBFF] ^= 1;
+        assert_eq!(first_wrong_half(&last).map(|w| w.0), Some(0xFBFF));
+    }
+
     #[test]
     fn half_floats_convert_on_the_gpu_as_they_do_on_the_host() {
         let gpu = Gpu::new().unwrap();
