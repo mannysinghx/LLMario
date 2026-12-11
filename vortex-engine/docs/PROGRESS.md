@@ -42,9 +42,10 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   9af1007 (**code**: the Metal attention kernel in segments, speed step 1), baed842 (its
   record), 3e901a8 (**code**: the Metal matrix kernels, speed steps 2 and 3), 848f2ea (its
   record), 2ace16f (**code**: the default KV pool size, speed step 4), f9b6328 (its record),
-  9e15322 (**code**: the Metal matrix kernels again, for decode) and the record commit after
-  it. They go out with the next approved push, after both CI scripts on the head; neither CI
-  script has run on 9af1007, 3e901a8, 2ace16f or 9e15322.
+  9e15322 (**code**: the Metal matrix kernels again, for decode), cc50a7c (its record),
+  e2a9a82 (**code**: the Metal norm and attention kernels, for decode) and the record commit
+  after it. They go out with the next approved push, after both CI scripts on the head;
+  neither CI script has run on 9af1007, 3e901a8, 2ace16f, 9e15322 or e2a9a82.
 - **Gate 4** ("End-to-end integration test serves 8 concurrent streaming requests sharing a
   4k-token system prompt, verifying prefix-cache hits and clean shutdown"): **the test passes**
   on the CPU and Metal backends (macOS; CPU also on Linux) and on Vulkan through MoltenVK. It
@@ -1266,7 +1267,10 @@ Checked on 9e15322's code (macOS, working tree, before the commit):
   them) showed that no test reached the path where threads take a row's chunks in turns,
   which is what the constructor and the test above were added for.
 - `vortex bench`, one request with a 4,003-token system prompt: the same output digest as
-  before (`8c6a66770947a7cb`); eight requests likewise (`2701da0ff0ae9f9a`).
+  before (`8c6a66770947a7cb`); eight requests likewise (`2701da0ff0ae9f9a`). The digest is
+  of the generated tokens, and that is what 9e15322's commit message means by "output
+  unchanged, bit for bit": the logits moved in their last bits with the new order of
+  summation, as the real-model figures above show.
 - **Not run:** either CI script (they run before a push), the Linux leg.
 
 Benchmark again (14:54 PST, same command, GPU only, medians of 3 alternating runs; compute
@@ -1335,17 +1339,125 @@ threadgroup memory, each thread then adding in the same order, gives the same bi
 `paged_attention_v2` has loops with variable bounds over a head's dimensions and a block's
 tokens. After those, the number of calls itself (362 x 2 us).
 
+### Decode on Metal: the norm and attention kernels (2026-12-11, commit e2a9a82, local)
+
+The rest of "What is left for decode on Metal" above, in its order.
+
+- `rmsnorm.metal`: **one threadgroup as wide as the hidden size** (28 SIMD groups of 32 for
+  896 elements, so a thread has one element; `norm_groups`, `metal/mod.rs`) in place of one
+  SIMD group whose threads took 28 elements each. Each SIMD group's sum of squares goes to
+  threadgroup memory and one more `simd_sum` adds those. **The sum of squares is therefore
+  taken in a new order**, which the hidden size and the device decide and nothing else in
+  the batch does. 18.9 us a call became 3.8 us; a prefill pass is unchanged.
+- `paged_attention_combine` (in `paged_attention.metal`): one threadgroup a (head, token),
+  a thread a dimension. Every SIMD group finds the largest maximum; then, **eight segments
+  at a time**, the first eight threads compute a segment's worth `exp(m_i - M)` each into
+  threadgroup memory and every thread adds the eight to its dimension's sums, in the
+  segments' order. Before, each of a head's 64 threads computed all the worths itself. The
+  sums are taken in the same order as before, so **the bits are the same**. 28.9 us a call
+  became 7.2 us (6.5 us with sixteen segments at a time; eight is kept because the
+  602-token test then runs two strips, the second a short one).
+- `paged_attention_v2`: the loop over a key's dimensions runs 32 at a time and the loop over
+  a block's tokens 16 at a time, each with a remainder loop, in the same order: **the same
+  bits**. The compiler unrolls a loop whose bound is a constant and not one whose bound is a
+  parameter. 45.5 us a call became 15.8 us, and the attention of a prefill pass at 4,000
+  tokens 74 ms where it was 117 ms.
+
+Checked on e2a9a82's code (macOS, working tree, before the commit):
+
+- `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets -- -D warnings`
+  clean; `RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p engine-backend` clean.
+- `cargo test --workspace`: **296 passed, 0 failed, 25 ignored** (41 suites); among them
+  `metal_parity`, 14 passed. New: a unit test of `norm_groups`.
+- Real model (same command): `f32` keys and values 3.81e-5, half floats 8.48e-3 (finding 10),
+  same token at 13 of 13 steps. The same two figures after the norm change alone and after
+  all three.
+- **Bit for bit**, by a hash of every logit of every decode row (added to the experiment
+  build for this; it is in the session's scratchpad patch, not in the repository): one
+  request with a 4,003-token system prompt gives the same hash before and after the new
+  combine kernel (`dce83b8d5935fdd5`, rows hashed in order), and the same before and after
+  the new attention kernel and the final combine kernel (`d8fff18b9f5626cb`, rows hashed in
+  any order); eight requests at once likewise (`39d7f335427e48d6`, three runs before, one
+  after) and sixteen (`7d2e24e58bdca6f6`). The eight- and sixteen-request hashes repeat from
+  run to run although the batches are made up differently each time, which is the
+  bit-for-bit guarantee seen on a real model.
+- `cargo test --release -p engine-scheduler --locked --test zero_alloc`: 1 passed; `cargo
+  test --release -p engine-backend --test zero_alloc`: 1 passed (Metal), 1 ignored (Vulkan).
+- Mutations (`scripts/mutation-check.py 92 93 94 95 96 97 122 123 124 125 126 127 128 129`):
+  **14 caught, 0 not caught**; sources restored (129 in all). 94 and 95 were rewritten for
+  the new code, 122 to 129 are new.
+- **Not run:** either CI script (they run before a push), the Linux leg, the Vulkan tests
+  (no Vulkan or shared code changed since they passed on 9e15322's code).
+
+Benchmark again (15:14 PST, same command, GPU only, medians of 3 alternating runs; compute
+scaled 11.0x over 12 processes just before; memory pressure level 2, 45 % free, swap 4.6 of
+6.1 GB, as at 14:54; all six servers exited 0):
+
+| Workload | Measure | vortex this morning | after the matrix kernels | now | llama.cpp now |
+| :--- | :--- | ---: | ---: | ---: | ---: |
+| single | prompt tokens/s | 863 | 3,373 | 4,105 | 9,476 |
+| | decode tokens/s at that context | 19.4 | 186.4 | **285.6** | 329.7 |
+| shared | wall time | 12.21 s | 3.09 s | **2.46 s** | 4.23 s |
+| | first token, median / last | 5.20 / 5.20 s | 1.31 / 1.31 s | 1.06 / 1.06 s | 1.77 / 3.17 s |
+| shared-again | wall time | 7.55 s | 1.83 s | 1.40 s | 1.14 s |
+| | generated tokens/s, all 8 | 120.7 | 499.6 | 653.5 | 850.9 |
+| short | generated tokens/s, all 8 | 197 | 364 | **484** | 412 |
+| memory | | 871 MiB | 783 MiB | 785 MiB | 1,488 MiB |
+
+So on this model and machine vortex is now ahead of llama.cpp where eight requests share a
+new prompt (1.7x) and where eight short ones decode together, and behind it on a single
+request (prompt 2.3x, decode 1.15x) and where eight decode over a cached prompt (1.3x).
+
+Profile (same temporary patch; never committed):
+
+| | this morning | after the matrix kernels | now |
+| :--- | ---: | ---: | ---: |
+| prefill pass of 512 tokens: matrices | 294 ms | 69 ms | 68 ms |
+| prefill pass: attention, first to last pass | 32 to 479 ms | 10 to 118 ms | 7 to 74 ms |
+| decode pass at 4,040 context: matrices | 8.1 ms | 2.4 ms | 2.4 ms |
+| decode pass: attention | 41.6 ms | 1.8 ms | 0.55 ms |
+| decode pass: everything else | 1.2 ms | 1.2 ms | 0.46 ms |
+| eight decode rows a pass: matrices / attention / else | | 7.6 / 4.0 / 1.2 ms | 7.7 / 1.7 / 0.5 ms |
+| sixteen decode rows a pass | | 14.1 / 6.1 / 1.3 ms | 14.1 / 3.1 / 0.6 ms |
+
+A one-token pass by kernel now (3.43 ms of GPU time in 362 calls; llama.cpp's whole token is
+3.0 ms):
+
+| Kernel | Calls | Each | Together |
+| :--- | ---: | ---: | ---: |
+| gate, up (4,864 x 896, Q5_0) | 48 | 17.3 us | 0.83 ms |
+| q, o (896 x 896) | 48 | 7.5 us | 0.36 ms |
+| down (896 x 4,864, Q4_K and Q6_K) | 24 | 23 to 27 us | 0.60 ms |
+| k, v (128 x 896) | 48 | 6.8 us | 0.33 ms |
+| logits (151,936 x 896, Q8_0) | 1 | 304 us | 0.30 ms |
+| `paged_attention_v2` | 24 | 15.8 us | 0.38 ms |
+| `fused_rmsnorm_residual` | 49 | 3.8 us | 0.18 ms |
+| `paged_attention_combine` | 24 | 7.2 us | 0.17 ms |
+| `kv_store`, `rope_inplace` (twice), `swiglu` | 96 | 2.5 to 3.2 us | 0.27 ms |
+
+**What is left on Metal**, by these tables:
+
+- Decode: the matrices are 70 % of a pass, gate and up most of all (the logits kernel does
+  its weights in 2.2 ns a thousand, gate and up in 3.8 ns: Q5_0's decoding, or the larger
+  threadgroup). Then the calls themselves: an empty kernel costs about 2 us and a pass has
+  362, so 0.7 ms; q, k and v (and gate and up, and the two rotations) do not depend on each
+  other and could run as concurrent dispatches, or be merged.
+- Many rows decoding together: the matrices grow by 0.75 ms a row (7.7 ms at eight rows,
+  where llama.cpp's whole pass is about 9.4 ms for eight tokens). A kernel that decodes the
+  weights once for several tokens was slower when tried (see the matrix kernels' section);
+  the tile kernel's way of sharing decoded weights through threadgroup memory, at a smaller
+  tile, has not been tried.
+- Prefill: the tile kernel (68 ms a pass of 512 tokens, where llama.cpp's whole pass is 54
+  ms) and finding 23; attention is 74 ms at the last pass of a 4,000-token prompt.
+
 ## In flight / interrupted
 
-**In flight: decode speed on Metal** (owner, 2026-12-11: "Metal decode first"). Its first
-part, the matrix kernels, is done and committed locally (9e15322; see "Decode on Metal").
-Nothing is half-written: the working tree is clean at the record commit after it. Next, in
-the order the profile gives ("What is left for decode on Metal"): the norm kernel, the
-attention combine kernel, the attention kernel. Drafts of the first two were written in the
-session's scratchpad and are **not** in the repository; that section describes them fully.
-After each: Metal parity, the output digest of `vortex bench` (the combine and attention
-changes must leave it at `8c6a66770947a7cb`; the norm change adds in a new order and will
-move it), the Metal mutations, the benchmark.
+**Nothing is half-written.** Decode speed on Metal (owner, 2026-12-11: "Metal decode
+first") has two parts done and committed locally: the matrix kernels (9e15322) and the norm
+and attention kernels (e2a9a82); see the two "Decode on Metal" sections. The working tree is
+clean at the record commit after e2a9a82. Decode went from 103 to 286 tokens a second
+against llama.cpp's 330; "What is left on Metal" lists what would close the rest, none of it
+started.
 
 Then the plan's order again: step 5 (the Metal kernels' counterparts in Vulkan's GLSL) and
 step 6 (the CPU backend on several threads), then Qwen4 support (finding 22). Step 5 is
@@ -1357,7 +1469,9 @@ keys; the new kernels need workgroup shared memory and barriers (no subgroup ope
 which are an optional feature), `precise` sums so that two kernels add alike on any driver,
 more SPIR-V modules from `scripts/build-shaders.sh`, the loop limit of finding 21 worked out
 again (a group walks 64 positions, not a whole context), and Vulkan mutations 46 to 53
-rewritten. The Metal kernels to mirror are 9e15322's (chunks of 64 columns), not 3e901a8's.
+rewritten. The Metal kernels to mirror are e2a9a82's (matrix sums by chunks of 64 columns,
+the norm a threadgroup wide, the combine kernel a threadgroup a head, fixed loop bounds),
+not 3e901a8's.
 
 **Phase 4's plan, kept for the record.** (Owner, 2026-12-11:
 "Yes, start Phase 4", on the plan below; the
@@ -1454,8 +1568,8 @@ metadata, TLS, tool calling.
     the owner decides what Gate 3 asks). On the two-layer test models Metal and Vulkan are
     within 5.4e-4 of the CPU reference, inside the gate's 1e-3. On real models with the default
     half-float storage the largest logit difference is 3.2e-3 (Metal, SmolLM2-1.7B, 24 layers),
-    5.5e-3 (Metal, Qwen2.5-0.5B; 8.3e-3 since 9e15322, which changed the order the matrix
-    kernels add in) and 7.0e-3 (Vulkan, both), with the same token chosen at every
+    5.5e-3 (Metal, Qwen2.5-0.5B; 8.3e-3 since 9e15322 and 8.5e-3 since e2a9a82, which
+    changed the order the matrix kernels and the norm add in) and 7.0e-3 (Vulkan, both), with the same token chosen at every
     step; with `f32` storage it is at most 1.8e-4. Cause: rounding to a half float is a step
     function, so a value that two backends compute one `f32` bit apart is now and then stored
     one half-float step apart, and 24 layers accumulate those. It is a property of half-float
@@ -1636,8 +1750,9 @@ metadata, TLS, tool calling.
    called passed with Vulkan proven on MoltenVK only.
 5. **Next in the speed plan** ("After Phase 4: speed"): steps 1 to 3 are done on Metal
    (3e901a8), step 4 (2ace16f), and the matrix kernels for decode (9e15322; owner: "Metal
-   decode first"). Next: the rest of "What is left for decode on Metal" (norm, attention
-   combine, attention), each measured. Then, in the plan's order, step 5 (the same kernels in
+   decode first"), then the norm and attention kernels (e2a9a82). Decode on Metal is at 286
+   tokens a second against llama.cpp's 330; whether to go on with "What is left on Metal" or
+   to move to step 5 is the owner's call. In the plan's order, step 5 (the same kernels in
    Vulkan's GLSL, the spelt-out ones: GLSL has no SIMD-group matrices) and step 6 (CPU on
    several threads); finding 23 is the owner's. Qwen4 support (finding 22)
    comes after the speed work, by the owner's choice. After each step: `cargo test --workspace`,
