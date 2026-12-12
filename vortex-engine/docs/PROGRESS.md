@@ -79,6 +79,10 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   dir>/ci-local/vortex-b01c5c076928b174af6490ebaca77c485d1743c5.pass`. The commit after it
   changes documents only. The repository's `scripts/ci-local.sh` has not run on these
   commits and runs before the push.
+- **Speed step 6 is done and committed locally** (owner, 2026-12-12: "Step 6 next"): 1def7c9
+  (**code**: the CPU backend on several threads) and the record commit after it. See "Step
+  6" under "After Phase 4: speed". Not pushed. `vortex-engine/scripts/ci-local.sh` on the
+  head is recorded in the commit after the record commit.
 - Nothing uncommitted at this commit. The build image is **attached** (since 2026-12-10 22:59
   PST) and was left attached; `hdiutil detach /Volumes/LLMarioBuild` detaches it.
 
@@ -290,7 +294,8 @@ fresh result, which is an allocation per call) and `logits`. The two raw-pointer
 `unsafe fn`. `BackendOptions` fixes block size, KV element type and the largest batch, row
 count and context, and every buffer is sized from it when a backend is built.
 
-**The CPU reference** (`src/cpu`). One thread, `f32` activations, keys and values stored as
+**The CPU reference** (`src/cpu`). One thread (several since 1def7c9, with the same bits:
+see "Step 6"), `f32` activations, keys and values stored as
 half floats (default) or `f32`. Kernels: plain Rust in index order (`SimdLevel::Scalar`) or
 NEON (`SimdLevel::Neon`, the default on aarch64); asking for a level the build lacks is an
 error. Weight formats: f32, f16, bf16, q4_0, q5_0, q8_0, q4_K, q6_K; any other is refused by
@@ -1620,16 +1625,119 @@ running them, and two small points, both fixed (a doc sentence of `written_bindi
 promised an error it does not give for modules in forms it does not read; no test showed
 that the record of commands is off until asked for).
 
+### Step 6: the CPU backend on several threads (2026-12-12, commit 1def7c9, local)
+
+Owner, 2026-12-12: "Step 6 next". The plan's words: "CPU reference backend on several
+threads, still the numerical reference."
+
+**What changed.**
+
+- `crates/engine-backend/src/cpu/workers.rs` (new): `Workers`, the calling thread and
+  `n - 1` threads started with the backend. `run(parts, work)` gives each part to exactly one
+  thread and returns when all are done. Handing work out is a counter of pieces of work, a
+  counter of parts and a count of threads still busy, all atomics on memory that exists
+  since start-up: no allocation, no lock. An idle thread spins for 200 us (the next matrix
+  product of a batch follows within microseconds) and then parks. A panic in a part reaches
+  the caller after every thread has finished; the threads go on. `Parted` is a slice whose
+  parts write disjoint places (bounds checked). `default_threads()`: the performance cores
+  on Apple Silicon (`hw.perflevel0.physicalcpu`), elsewhere `available_parallelism`. At most
+  `MAX_THREADS` (1,024); none or more is a `Config` error.
+- `cpu/mod.rs`: three steps are shared out, the ones that take the time. A matrix product by
+  rows (at least 16 rows a part, four parts a thread, each thread its own buffer for a
+  decoded weight row); attention by token and head of keys (each thread its own buffers
+  for a head's keys or values and for the scores); the activation by token. The rest
+  (norms, rotation, storing keys and values, residuals, embeddings) is one thread as before.
+- **Still the reference.** Every output is one dot product, or one head's attention, computed
+  by the same code in the same order whichever thread does it; nothing is a sum of what
+  several threads did. So the logits are the same bits for any number of threads.
+  `CpuBackend::with_simd` (what the parity tests use) is one thread; `CpuBackend::new` uses
+  `default_threads()`; `CpuBackend::with_threads` chooses.
+- `engine-scheduler`: `LaunchOptions::cpu_threads`; the device line reads "neon kernels, 12
+  threads". `engine-cli`: `--threads N`; 0 is refused, and so is the option with `--backend
+  metal` or `vulkan`; with `--backend auto` on a machine that gets a GPU backend it is logged
+  as a warning that the number is used only if the engine falls back to the CPU.
+- No new crate.
+
+**Checked** (2026-12-12, on the working tree that became 1def7c9):
+
+- `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets -- -D warnings`
+  clean; `cargo test --workspace`: 318 passed, 0 failed, 34 ignored (it was 307).
+- New tests. `workers.rs` (9): every part once for 1, 2, 3 and 8 threads; the started
+  threads take parts; no two parts at once with one thread number; work after the threads
+  have parked; a panic on the caller's part, on a started thread's, and on every part, each
+  followed by sound work; work from another thread than the one that built the pool; bounds
+  of `Parted`; none and too many threads refused, and dropping ends the threads. Run 150
+  times in debug and release builds without a failure.
+  `tests/cpu_reference.rs`: `the_results_do_not_depend_on_the_number_of_threads` (three
+  models: f32 with a vocabulary of 83 rows so that a part is ragged, q8_0, q4_K; scalar and
+  NEON; both KV types; 2, 3, 7 and 16 threads, each twice, against one thread: the logits of
+  13 decode rows and every byte of the pool **equal**, not close) and
+  `a_backend_needs_a_thread_and_the_default_has_them_all`.
+- No allocation: `engine-backend/tests/zero_alloc.rs` runs the loop on four threads too (its
+  counter sees the thread that shares the work out); `engine-scheduler/tests/zero_alloc.rs`,
+  whose counter is the whole process's, now runs a four-thread backend on any machine: 0.
+  Both also in release builds.
+- MoltenVK and Metal (`--include-ignored --test-threads=1`): library 57 passed,
+  `vulkan_parity` 19, `metal_parity` 15, `zero_alloc` (release) 2. Their reference is the
+  one-thread backend, unchanged by construction.
+- Linux (aarch64, 8 processors, `vortex-ci-vulkan:1.100.1`, tree mounted read-only): clippy
+  clean; `engine-backend`, `engine-scheduler`, `engine-cli` tests and the two `zero_alloc`
+  and `cpu_reference` in release: 148 passed, 0 failed.
+- `scripts/mutation-check.py`: 235 mutations now. Run: the ten older CPU ones (18 to 27; 23's
+  pattern had to follow the code), 214, and the 21 new ones (215 to 235): **all 32 caught**,
+  tree unchanged. Three of the new ones (threads sharing a buffer) are caught only by the
+  thread test and by timing; they were caught in this run.
+- An independent read of the change (one agent, read-only): no interleaving found that runs
+  a part twice, skips one, lets `run` return early, uses the closure after `run` returned or
+  loses a wake-up; no change of arithmetic; no allocation or lock on the path. It found a
+  flag left set when parts panic on the caller's thread and on another in one piece of work
+  (the next sound piece of work would have panicked), no upper bound on the number of
+  threads, the silent `--threads` with `--backend auto`, the engine's allocation test having
+  no started thread on a one-processor machine, the order of unpark and join when the pool
+  is dropped, and a comment that promised more than the code does. All fixed, each with a
+  test where one is possible. Nothing was run by the reviewer: no Miri, loom or thread
+  sanitizer has seen this code (they would need a nightly toolchain or a new crate).
+
+**Speed** (M4 Max, the short benchmark of "Step 5": 453 prompt tokens, 22 generated, output
+digest `5b117a7dd26ead2b` in every run at every number of threads):
+
+| Threads | First token | Request | A decoded token |
+| ---: | ---: | ---: | ---: |
+| 1, before this step | 9.15, 9.25 s | 11.35, 11.45 s | about 100 ms |
+| 1 | 9.48 s | 11.70 s | about 101 ms |
+| 12 (the default here) | 0.85, 0.87 s | 1.10, 1.11 s | about 11 ms |
+
+Those are from a free machine (scaling check 11.3). About 10.7 times faster to the first
+token and 9.2 times a decoded token on 12 threads. A second series an hour later, with the
+machine in use (scaling check 8.7 to 9.4), alternating 12 threads with the others: 12
+threads 0.98 to 1.08 s to the first token (six runs); 1: 9.60 s; 2: 5.07 s; 4: 2.54 s; 8:
+1.32 s; 16: 1.05 s (the four efficiency cores add nothing). Against llama.cpp on its 12
+threads (the comparison of "After Phase 4: speed", not run again): it decoded 123 to 193
+tokens a second where this backend now does about 90, and prefilled 445 to 486 tokens a
+second where this does about 530 on this shorter prompt, so the numbers are not like for
+like and the comparison script should be run again before any claim.
+
+**What is left on the CPU** (not started):
+
+- A decoded token is 362 pieces of work; `run` waits for every started thread to have looked
+  at each, so a thread that parked or was descheduled holds the call up. On a busy machine
+  that is the first thing to cost.
+- A weight row is still decoded to floats and then multiplied (llama.cpp multiplies the
+  packed integers), and a prefill product still walks all tokens for every row.
+- The threads have no quality-of-service class or core affinity: on Apple Silicon the
+  scheduler placed them on the performance cores in these runs, which is observed, not
+  arranged.
+
 ## In flight / interrupted
 
-**Nothing is half-written.** The speed plan's steps 1 to 5 are done and committed locally
-(Metal: 9af1007, 3e901a8, 2ace16f, 9e15322, e2a9a82; Vulkan: ef35195). The working tree is
-clean at the record commit after ef35195. No server, container or background run of this
-work is left running, and the temporary build directory `target/profile-tmp` was removed.
+**Nothing is half-written.** The speed plan's six steps are done and committed locally
+(Metal: 9af1007, 3e901a8, 2ace16f, 9e15322, e2a9a82; Vulkan: ef35195; CPU threads: 1def7c9).
+The working tree is clean at the record commit after 1def7c9. No server, container or
+background run of this work is left running.
 
-Next in the plan's order, **not started and not to be started without the owner's word**:
-step 6 (the CPU backend on several threads), then Qwen4 support (finding 22). Also the
-owner's: "What is left on Metal", and findings 24 and 25 below.
+Next by the owner's earlier choice, **not started and not to be started without the owner's
+word**: Qwen4 support (finding 22). Also the owner's: "What is left on Metal", "What is left
+on the CPU", and findings 24 and 25 below.
 
 **Phase 4's plan, kept for the record.** (Owner, 2026-12-11:
 "Yes, start Phase 4", on the plan below; the
@@ -1931,11 +2039,12 @@ metadata, TLS, tool calling.
    `vortex-engine/` needs both CI scripts on the new head before it is pushed.
 4. Owner: the Phase 4 decisions listed in findings 18, 20 and 21, and whether Gate 4 is
    called passed with Vulkan proven on MoltenVK only.
-5. **Next in the speed plan** ("After Phase 4: speed"): steps 1 to 5 are done (Metal:
-   3e901a8, 2ace16f, 9e15322, e2a9a82; Vulkan: ef35195). Decode on Metal is at 286 tokens a
-   second against llama.cpp's 330; on Vulkan through MoltenVK about 135 to 150 on the short
-   benchmark of "Step 5". Left, each the owner's call and none started: step 6 (CPU on
-   several threads); "What is left on Metal"; finding 23; findings 24 and 25; then Qwen4
+5. **The speed plan** ("After Phase 4: speed") is done: steps 1 to 6 (Metal: 3e901a8,
+   2ace16f, 9e15322, e2a9a82; Vulkan: ef35195; CPU threads: 1def7c9). Decode on Metal is at
+   286 tokens a second against llama.cpp's 330; on Vulkan through MoltenVK about 135 to 150
+   and on the CPU about 90 on the short benchmark of "Step 5" and "Step 6". Left, each the
+   owner's call and none started: "What is left on Metal"; "What is left on the CPU";
+   finding 23; findings 24 and 25; `scripts/bench-llamacpp.py` again for the CPU; then Qwen4
    support (finding 22), by the owner's choice after the speed work. After each step:
    `cargo test --workspace`, the Metal and Vulkan parity tests on MoltenVK and on Mesa, the
    mutation check for the changed code, and the benchmarks again on a free machine (check
@@ -1997,8 +2106,10 @@ cargo test -p engine-scheduler -p engine-server -p engine-cli
 cargo test -p engine-scheduler --test launch --test devices -- --ignored   # Vulkan; needs the loader variable above
 cargo test -p engine-server --test gate4                    # Gate 4 on the CPU and on Metal
 cargo test -p engine-server --test gate4 -- --ignored       # Gate 4 on Vulkan (MoltenVK; not Mesa 22's llvmpipe)
-scripts/mutation-check.py [numbers]                         # 213 in all; those tagged "glsl" (Vulkan kernels) need Docker
-scripts/mutation-check.py $(seq 166 213)                    # the Vulkan barrier ones; about 20 minutes; edit no source meanwhile
+scripts/mutation-check.py [numbers]                         # 235 in all; those tagged "glsl" (Vulkan kernels) need Docker
+scripts/mutation-check.py $(seq 166 214)                    # the Vulkan barrier ones; about 20 minutes; edit no source meanwhile
+scripts/mutation-check.py $(seq 18 27) $(seq 215 235)       # the CPU backend and its threads; about 15 minutes
+target/release/vortex bench --backend cpu [--threads N] ...  # the CPU backend; without --threads, the performance cores
 cargo build --release -p engine-cli            # the binary is target/release/vortex
 M=/Volumes/ARGUS5/AIPROJECTS/vortex-models
 target/release/vortex bench --model $M/qwen2.5-0.5b-instruct-q4_k_m.gguf \
