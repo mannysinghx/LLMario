@@ -71,9 +71,14 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   "Do the barrier tracking too"): ef35195 (**code**: the Vulkan kernels for decode, and
   memory barriers only between commands that need an order) and the record commit after
   it. See "Step 5" under "After Phase 4: speed". Not pushed; no push has been proposed for
-  any commit after f3fd0d0. `vortex-engine/scripts/ci-local.sh` on the head is recorded in
-  the commit after the record commit; the repository's `scripts/ci-local.sh` has not run
-  on these commits and runs before the push.
+  any commit after f3fd0d0. **`vortex-engine/scripts/ci-local.sh` passed on b01c5c0**
+  (2026-12-11 18:00 to 18:03 PST, clean checkout, Rust 1.100.1), the record commit right
+  after ef35195: macOS 341 passed, 0 failed, 35 ignored (49 suites), Vulkan tests run on
+  MoltenVK; Linux 316 passed, 0 failed, 38 ignored (48 suites), Vulkan tests run on Mesa's
+  software driver; 0 warning lines on both. Record: `<git common
+  dir>/ci-local/vortex-b01c5c076928b174af6490ebaca77c485d1743c5.pass`. The commit after it
+  changes documents only. The repository's `scripts/ci-local.sh` has not run on these
+  commits and runs before the push.
 - Nothing uncommitted at this commit. The build image is **attached** (since 2026-12-10 22:59
   PST) and was left attached; `hdiutil detach /Volumes/LLMarioBuild` detaches it.
 
