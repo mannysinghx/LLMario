@@ -67,6 +67,13 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 - **After Phase 4** (owner, 2026-12-11: "start item 1 and then item 2, starting with the
   llama.cpp benchmark"): item 1 was the two verdicts above; item 2 is making the engine fast,
   beginning with a like-for-like benchmark against llama.cpp. See "After Phase 4: speed".
+- **Speed step 5 is done and committed locally** (owner, 2026-12-11: "Vulkan next", then
+  "Do the barrier tracking too"): ef35195 (**code**: the Vulkan kernels for decode, and
+  memory barriers only between commands that need an order) and the record commit after
+  it. See "Step 5" under "After Phase 4: speed". Not pushed; no push has been proposed for
+  any commit after f3fd0d0. `vortex-engine/scripts/ci-local.sh` on the head is recorded in
+  the commit after the record commit; the repository's `scripts/ci-local.sh` has not run
+  on these commits and runs before the push.
 - Nothing uncommitted at this commit. The build image is **attached** (since 2026-12-10 22:59
   PST) and was left attached; `hdiutil detach /Volumes/LLMarioBuild` detaches it.
 
@@ -1457,28 +1464,167 @@ A one-token pass by kernel now (3.43 ms of GPU time in 362 calls; llama.cpp's wh
 - Prefill: the tile kernel (68 ms a pass of 512 tokens, where llama.cpp's whole pass is 54
   ms) and finding 23; attention is 74 ms at the last pass of a 4,000-token prompt.
 
+### Step 5: the Vulkan kernels for decode, and barriers only where two commands need an order (2026-12-11, commit ef35195, local)
+
+Owner, 2026-12-11: "Vulkan next" (speed-plan step 5), then, while that was being checked,
+"Do the barrier tracking too". One code commit holds both, because both rewrite
+`crates/engine-backend/src/vulkan/gpu.rs`.
+
+**The kernels.** The Vulkan backend's GLSL now mirrors the Metal kernels of e2a9a82:
+
+- `shaders/vulkan/dequant.glsl` (new): the eight weight decoders, a word at a time, shared by
+  `fused_dequant_gemv.comp` (small batches: a work group sums whole rows through `shared`
+  memory) and `fused_dequant_gemm.comp` (new; tiles of 64 rows by 32 tokens, 128
+  invocations). Both cut a row in chunks of 64 columns and add in the same order, so a
+  token's logits are the same bits whatever else is in the batch.
+- `rmsnorm.comp` a work group wide; `paged_attention.comp` in segments of 64 positions
+  (`paged_attention_v2`) with `paged_attention_combine.comp` (new); `paged_attention_v1`
+  is gone. `crates/engine-backend/src/segments.rs` (new) is the segment arithmetic both GPU
+  backends share (moved out of `metal/mod.rs`); `first_wrong_half` moved to `f16.rs`.
+- Three specialization constants: 0 the work-group size (multiples of 32, at most 1,024 or
+  what the device allows), 1 whether the device's `unpackHalf2x16` may be used, 2 whether
+  its `fma()` may be. No optional device feature, no subgroup operations.
+- **Two start-up checks, each with an explicit warning and a slower exact path**
+  (`half_selftest`, `fma_selftest`; the loop self-test of finding 21 is the third): the
+  device converts all 65,536 half floats, and runs 4,096 multiply-adds on floats and on
+  `vec4`, and the host compares. Mesa 22.3's llvmpipe fails both (half 0x0001 comes out as
+  1e-45, and its `fma()` is not fused), so there the kernels convert in integer arithmetic
+  and round every product and sum (`precise`). MoltenVK passes both. Why `fma()` at all:
+  with `precise` products and sums the MoltenVK tile kernel was three times slower (a
+  prefill pass of 247 ms against 79 ms), and Vulkan lets `fma()` be unfused, so it cannot be
+  trusted unchecked.
+- The loop limit of finding 21 is worked out again per kernel (`combine_loop_rounds`,
+  `attention_loop_rounds`, `tile_loop_rounds`, `small_batch_loop_rounds`,
+  `norm_loop_rounds`); see finding 21 for where the limit now lies.
+- `scripts/build-shaders.sh` compiles 25 SPIR-V modules (glslang 11:12.0.0).
+
+**Barriers.** A batch used to record a memory barrier after every kernel call and every
+copy. On MoltenVK a barrier costs about 10 us and a kernel call about 4 us, and a one-token
+batch of the benchmark model has 362 calls. Now (`Pass::command`, `struct Uses`):
+
+- A barrier is recorded only before a command that writes a buffer used since the last
+  barrier, or reads one written since it. Two reads need none. The list of buffers in use
+  holds 16 entries and no heap memory; a command it has no room for gets a barrier first.
+  The decision is made before anything is noted, the barrier is recorded before the
+  command, and the command's buffers are noted after it, in one function.
+- Which buffers a kernel may write is read from the SPIR-V module the device is given
+  (`written_bindings`: a binding is read only if every variable at it, or every member of
+  its block, is `NonWritable`; anything not recognised counts as written; a storage buffer
+  without a binding, or bound past what the backend binds, is a `ShaderCompile` error).
+- A batch opens with a barrier (so block copies submitted earlier on the same queue come
+  first) and closes with one to the host stage. **The closing one is new behaviour beyond
+  the tracking:** the Vulkan specification says waiting for a fence does not by itself make
+  device writes visible to host reads, and the old code had no such barrier. Nothing was
+  observed to go wrong without it.
+- A layer has 11 barriers where it had 15: the three attention projections, the two
+  rotations, and gate and up need none between them. Nine a layer, two for each attention
+  call, three for the logits: 267 for a one-token batch of the 24-layer model, where a
+  barrier after every command was 364. Eleven is also the length of a layer's chain of
+  dependencies, so reordering these kernels cannot do better.
+
+**How it is tested, given that no driver here shows a missing barrier.** MoltenVK 1.4.2
+runs a batch's dispatches one after another in one Metal encoder and llvmpipe walks the
+command list in order, so results cannot show a missing barrier on either. So:
+
+- `Uses` is tested without a device against a slow checker over 2,000 random batches
+  (every conflicting pair has a barrier between; a barrier stands only where there is a
+  conflict or no room), and by hand-written cases.
+- `written_bindings` is tested on hand-built SPIR-V and against a literal table of what
+  each of the 25 shipped kernels writes.
+- A hidden, off-by-default record of what a batch gives the device (`Recorded`,
+  `VulkanBackend::trace_commands` / `take_commands`, both `#[doc(hidden)]`): every barrier
+  with its four masks and every command with its buffers, in order. `vulkan_parity`'s
+  `commands_that_share_a_buffer_are_ordered_and_no_others` runs six batches (prefill,
+  decode, mixed, one and several attention calls a layer) and checks every pair of
+  commands, the masks, the number of buffers each kernel reads and writes, that no barrier
+  follows another, and the exact count. Three device tests in `gpu.rs` do the same for
+  copies, for the three start-up batches, and for a kernel built from a module other than
+  the shipped one.
+- **What none of this can show:** that the driver was given what the record says (the
+  record is written beside the Vulkan call, not by the driver). That takes Vulkan's
+  validation layer with synchronization validation, which is not installed here (finding
+  25).
+
+**Checked** (2026-12-11, on the working tree that became ef35195):
+
+- `cargo fmt --all -- --check` clean; `cargo clippy --workspace --all-targets -- -D warnings`
+  clean; `cargo test --workspace`: 307 passed, 0 failed, 34 ignored.
+- MoltenVK 1.4.2 on the M4 Max (`VORTEX_VULKAN_LOADER` set, `--include-ignored
+  --test-threads=1`): `engine-backend` library 48 passed; `vulkan_parity` 19
+  passed; `metal_parity` 15 passed; `zero_alloc` (release) 2 passed: the Vulkan decode loop
+  still allocates nothing. The device reports half floats converted by the device, sums
+  fused, loops not cut short.
+- Mesa 22.3 llvmpipe in `vortex-ci-vulkan:1.100.1`, working tree mounted read-only:
+  `build-shaders.sh --check` (25 modules match), library 42 passed, `vulkan_parity`
+  19 passed, `zero_alloc` 1 passed. The device reports half floats converted in integer
+  arithmetic, sums in two steps, loops ended after 65,535 rounds; a context of 1,400 tokens
+  is within 3.3e-6 of the CPU reference (it was refused beyond 1,235); rows of 22,272
+  columns are right and of 22,336 refused.
+- Real model on MoltenVK (`real_model_parity ... vulkan`, Qwen2.5-0.5B Q4_K_M, every logit,
+  13 steps): `f32` keys and values 4.32e-5, half-float 5.85e-3, the same token at 13 of 13
+  steps. Gate 4's Vulkan test (`gate4 -- --ignored`) passes.
+- `scripts/mutation-check.py`: now 213 mutations. Run on this work: 58 for the kernels and
+  the code they share (numbers 29, 38 to 54, 57, 91, 92, 98, 122, 131 to 165), all caught;
+  48 for the barriers (166 to 213): all 48 caught, and one added after the second review (212), caught. The tree was unchanged after each run. Not in
+  the list: removing the check for an instruction of no words in `written_bindings` would
+  make its test loop for ever and the script wait 15 minutes; the test covers it.
+
+**Speed** (M4 Max, `vortex bench --context 1024 --parallel 2 --requests 1 --concurrency 1
+--system-tokens 400 --max-tokens 32`: 453 prompt tokens, 22 generated; output digest
+`5b117a7dd26ead2b` in every run of every build, Vulkan and Metal):
+
+| Build | First token | Request | A decoded token |
+| :--- | ---: | ---: | ---: |
+| Vulkan before this step (old kernels) | 2,312 ms | 9,870 ms | about 336 ms |
+| New kernels, `precise` sums, barrier after every command | 247 ms | 453 ms | about 9.8 ms |
+| New kernels, checked `fma()`, barrier before every command | 80 to 86 ms | 238 to 327 ms, median 258 | median 8.47 ms |
+| New kernels, checked `fma()`, tracked barriers (ef35195) | 79 to 80 ms | 221 to 238 ms | 6.7 to 7.6 ms |
+| Metal, same runs | 76 to 78 ms | 142 to 150 ms | 3.2 to 3.4 ms |
+
+The last three rows are from one sitting (17:05 to 17:15 PST, scaling check 10.1 to 10.8,
+memory pressure level 1, 3.1 GB of swap in use, which is this machine's state all day). The
+"barrier before every command" build was a temporary one for this comparison (one line
+changed, built into `target/profile-tmp`, the source restored and its checksum compared):
+six runs of each, alternating, medians 8.47 and 7.41 ms a decoded token, so tracking saves
+about 1.06 ms a token, which is what 97 barriers at about 10 us predicts. Decode on Vulkan is
+now about 135 to 150 tokens a second where Metal is about 300; what is left is the cost of a
+call on MoltenVK (362 dispatches and 267 barriers a token), not the kernels.
+
+**Slow runs, explained as far as they can be.** One early Vulkan run took 1,259 ms instead
+of about 453, and one of the runs above 2,229 ms instead of about 235. A series of 40 runs
+of each backend, alternating, straight afterwards showed the same on **Metal** (three runs
+of 810 to 1,120 ms against a best of 142) and a stretch where both backends ran at half
+speed together; the machine was in use (another process at 143 % of a core, the window
+server at 30 to 45 %, scaling check down to 8.9). Every digest was right. So these are the
+machine, not the Vulkan backend; that series is not used for any number here.
+
+**Research and review** (four multi-agent runs, read-only, on snapshots of the sources):
+the Vulkan specification's rules for two commands of one command buffer (submission order
+gives no memory order; read-after-write and write-after-write need a memory dependency,
+write-after-read only an execution dependency, which the stage masks give; one global
+barrier orders everything before it against everything after it, so the list may be cleared
+there), MoltenVK's and llvmpipe's behaviour, an independent map of every kernel's buffers,
+and an attack on the design before it was written, which found one real hole (a full list
+could lose the uses of the command it was full for; fixed by deciding before noting). Then
+two reviews of the code, each finding checked by a second agent: no ordering defect; the
+first found test gaps (nothing saw a barrier's masks; a barrier recorded after its command
+looked the same; the start-up batches were never looked at; `written_bindings` could miss a
+second variable at a binding and loop on a cyclic array type), all fixed; the second:
+the fixes hold, all 48 barrier mutations are caught by reasoning as well as by
+running them, and two small points, both fixed (a doc sentence of `written_bindings` that
+promised an error it does not give for modules in forms it does not read; no test showed
+that the record of commands is off until asked for).
+
 ## In flight / interrupted
 
-**Nothing is half-written.** Decode speed on Metal (owner, 2026-12-11: "Metal decode
-first") has two parts done and committed locally: the matrix kernels (9e15322) and the norm
-and attention kernels (e2a9a82); see the two "Decode on Metal" sections. The working tree is
-clean at the record commit after e2a9a82. Decode went from 103 to 286 tokens a second
-against llama.cpp's 330; "What is left on Metal" lists what would close the rest, none of it
-started.
+**Nothing is half-written.** The speed plan's steps 1 to 5 are done and committed locally
+(Metal: 9af1007, 3e901a8, 2ace16f, 9e15322, e2a9a82; Vulkan: ef35195). The working tree is
+clean at the record commit after ef35195. No server, container or background run of this
+work is left running, and the temporary build directory `target/profile-tmp` was removed.
 
-Then the plan's order again: step 5 (the Metal kernels' counterparts in Vulkan's GLSL) and
-step 6 (the CPU backend on several threads), then Qwen4 support (finding 22). Step 5 is
-**not started** (its sources were read, nothing was changed). It does not wait for finding
-23: GLSL has no SIMD-group matrices, so Vulkan gets the spelt-out kernels either way. Notes
-for it, from reading its sources: `shaders/vulkan/fused_dequant_gemv.comp` is one invocation
-per output element and `paged_attention.comp` one per (head, token) with two passes over the
-keys; the new kernels need workgroup shared memory and barriers (no subgroup operations,
-which are an optional feature), `precise` sums so that two kernels add alike on any driver,
-more SPIR-V modules from `scripts/build-shaders.sh`, the loop limit of finding 21 worked out
-again (a group walks 64 positions, not a whole context), and Vulkan mutations 46 to 53
-rewritten. The Metal kernels to mirror are e2a9a82's (matrix sums by chunks of 64 columns,
-the norm a threadgroup wide, the combine kernel a threadgroup a head, fixed loop bounds),
-not 3e901a8's.
+Next in the plan's order, **not started and not to be started without the owner's word**:
+step 6 (the CPU backend on several threads), then Qwen4 support (finding 22). Also the
+owner's: "What is left on Metal", and findings 24 and 25 below.
 
 **Phase 4's plan, kept for the record.** (Owner, 2026-12-11:
 "Yes, start Phase 4", on the plan below; the
@@ -1564,6 +1710,8 @@ metadata, TLS, tool calling.
    add a leg, or raise the declared version.
 8. **Vulkan: what no machine here could run** (medium; the owner decides whether Gate 3 may
    pass without it). Proven on a software driver and on MoltenVK, as the approved plan said.
+   (Since ef35195 a batch has barriers only between commands that share a buffer, which
+   matters exactly on such drivers; see finding 25.)
    Not run anywhere: a discrete or integrated GPU with its vendor's driver; Windows; a device
    with a transfer-only queue family (the choice of queues is unit-tested on such a device's
    families, and the copies run on a second general queue on MoltenVK and on the shared queue
@@ -1734,15 +1882,38 @@ metadata, TLS, tool calling.
 
 21. **Mesa 22.3's llvmpipe ends shader loops after 65,535 rounds** (medium; found 2026-12-11
     by Gate 4 on Linux; the silent wrong result is fixed, the limit itself is the driver's).
-    On that driver the Vulkan backend computes contexts of at most 1,235 tokens with the test
-    model and about 331 with heads of 64 elements (a real model), and refuses longer ones. So
-    the software driver is good for the short-context parity tests and for nothing long, and
-    Gate 4 on Vulkan rests on MoltenVK alone (see also finding 8). Not verified: whether a
-    newer Mesa has the limit (the self-test measures it, so nothing needs changing if it does
-    not), and whether any vendor driver has one. Owner's options: leave it; put a newer Mesa
-    in the CI image (a download) and see; or split the attention kernel's loop over the
-    context across several invocations (a redesign of a Phase 3 kernel, with a buffer of
-    partial sums the present design avoids).
+    **Since ef35195 the limit is no longer on the context.** The attention kernel walks 64
+    positions an invocation, so on that driver a context is right up to about 3.3 million
+    tokens by the count of loop rounds (51,720 segments; by calculation only, the longest
+    one run there is 1,400 tokens, within 3.3e-6 of the CPU reference, where 1,235 was the
+    limit before). What the driver's limit now bounds is the width of a matrix: rows of up
+    to 22,272 columns are right (tested) and of 22,336 are refused when the backend is
+    built, with the count in the error (tested). No supported model comes near (the widest
+    row here is 4,864). Gate 4's Vulkan test still runs on MoltenVK only: it was not tried
+    on Mesa again. Not verified: whether a newer Mesa has the limit (the self-test measures
+    it, so nothing needs changing if it does not), and whether any vendor driver has one.
+24. **KV block copies on Vulkan have no barrier of their own** (low; found 2026-12-11 by the
+    reviews of ef35195; predates it; nothing was observed to go wrong; not changed because
+    it is outside what was asked). `crates/engine-backend/src/vulkan/pool.rs`: a download
+    is a command buffer with one copy, a fence wait, and then a host read of the staging
+    buffer (`finish`, about line 165) with no barrier to the host stage, which the Vulkan
+    specification asks for (ef35195 added that barrier to batches, not here). And two block
+    copies submitted to one queue without waiting for the first (the trait's
+    `copy_kv_block_async` then `read_kv_block_async` on one slot) have no barrier between
+    them; `VulkanKvStore` waits for each, so the cache is not affected, and whether any
+    other caller does this is unverified. The fix would be one barrier after the copy in
+    `submit` (source the transfer stage and its writes; destination the transfer and host
+    stages, their reads and writes and host reads), valid on a transfer-only queue. Owner
+    decides whether to make it.
+25. **Nothing here checks what the Vulkan driver was given** (low to medium; 2026-12-11).
+    MoltenVK and llvmpipe run a batch's commands one after another, so a missing or
+    misplaced barrier cannot show in results on either, and the tests check the engine's
+    own record of its commands (see "Step 5"). The independent check is the Khronos
+    validation layer with synchronization validation, which is not in the CI image or on
+    this Mac; adding it is a download (Debian's `vulkan-validationlayers`; on the Mac,
+    Homebrew's `vulkan-validationlayers`), so it waits for the owner. With finding 8 (no
+    vendor GPU driver has run this backend) it is the main unproven part of the Vulkan
+    backend: a desktop driver may really run two dispatches at once.
 
 ## Next steps, in order
 
@@ -1755,16 +1926,17 @@ metadata, TLS, tool calling.
    `vortex-engine/` needs both CI scripts on the new head before it is pushed.
 4. Owner: the Phase 4 decisions listed in findings 18, 20 and 21, and whether Gate 4 is
    called passed with Vulkan proven on MoltenVK only.
-5. **Next in the speed plan** ("After Phase 4: speed"): steps 1 to 3 are done on Metal
-   (3e901a8), step 4 (2ace16f), and the matrix kernels for decode (9e15322; owner: "Metal
-   decode first"), then the norm and attention kernels (e2a9a82). Decode on Metal is at 286
-   tokens a second against llama.cpp's 330; whether to go on with "What is left on Metal" or
-   to move to step 5 is the owner's call. In the plan's order, step 5 (the same kernels in
-   Vulkan's GLSL, the spelt-out ones: GLSL has no SIMD-group matrices) and step 6 (CPU on
-   several threads); finding 23 is the owner's. Qwen4 support (finding 22)
-   comes after the speed work, by the owner's choice. After each step: `cargo test --workspace`,
-   the Metal and Vulkan parity tests, the mutation check for the changed kernel, and
-   `scripts/bench-llamacpp.py` again on a free machine.
+5. **Next in the speed plan** ("After Phase 4: speed"): steps 1 to 5 are done (Metal:
+   3e901a8, 2ace16f, 9e15322, e2a9a82; Vulkan: ef35195). Decode on Metal is at 286 tokens a
+   second against llama.cpp's 330; on Vulkan through MoltenVK about 135 to 150 on the short
+   benchmark of "Step 5". Left, each the owner's call and none started: step 6 (CPU on
+   several threads); "What is left on Metal"; finding 23; findings 24 and 25; then Qwen4
+   support (finding 22), by the owner's choice after the speed work. After each step:
+   `cargo test --workspace`, the Metal and Vulkan parity tests on MoltenVK and on Mesa, the
+   mutation check for the changed code, and the benchmarks again on a free machine (check
+   with a scaling test first: slow runs on a busy machine look like a defect).
+   Before any push: both CI scripts on the head, then one push proposal for all the local
+   commits since f3fd0d0.
 6. If asked for: an AVX2 or AVX-512 path (finding 13); matrices split across buffers for
    small-limit Vulkan drivers (finding 14).
 
@@ -1798,6 +1970,7 @@ scripts/build-shaders.sh --check                             # needs Docker and 
 export VORTEX_VULKAN_LOADER=/opt/homebrew/lib/libvulkan.dylib    # MoltenVK on a Mac (brew install molten-vk vulkan-loader)
 cargo test -p engine-backend --lib vulkan -- --ignored --test-threads=1
 cargo test -p engine-backend --test vulkan_parity -- --ignored --test-threads=1 --nocapture
+#   (commands_that_share_a_buffer_are_ordered_and_no_others prints each batch's barrier count)
 cargo test -p engine-backend --test zero_alloc -- --ignored
 # The same three on Mesa's software driver, working tree mounted read-only:
 docker run --rm -v "$PWD:/src/vortex-engine:ro" -w /src/vortex-engine \
@@ -1819,7 +1992,8 @@ cargo test -p engine-scheduler -p engine-server -p engine-cli
 cargo test -p engine-scheduler --test launch --test devices -- --ignored   # Vulkan; needs the loader variable above
 cargo test -p engine-server --test gate4                    # Gate 4 on the CPU and on Metal
 cargo test -p engine-server --test gate4 -- --ignored       # Gate 4 on Vulkan (MoltenVK; not Mesa 22's llvmpipe)
-scripts/mutation-check.py [numbers]                         # the Vulkan kernel ones (46 to 53) need Docker
+scripts/mutation-check.py [numbers]                         # 213 in all; those tagged "glsl" (Vulkan kernels) need Docker
+scripts/mutation-check.py $(seq 166 213)                    # the Vulkan barrier ones; about 20 minutes; edit no source meanwhile
 cargo build --release -p engine-cli            # the binary is target/release/vortex
 M=/Volumes/ARGUS5/AIPROJECTS/vortex-models
 target/release/vortex bench --model $M/qwen2.5-0.5b-instruct-q4_k_m.gguf \
