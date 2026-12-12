@@ -464,6 +464,119 @@ fn neon_matches_scalar_and_the_oracle() {
     }
 }
 
+/// Two sequences through prefill batches of one and two rows, a batch of a prefill row and a
+/// decode row, and decode batches of two rows. Returns the logits of every decode row and the
+/// bytes of every pool slot used.
+fn two_sequences(be: &mut CpuBackend, model: &TinyModel) -> (Vec<Vec<f32>>, Vec<u8>) {
+    let vocab = model.spec.vocab;
+    let mut rng = Rng::new(model.spec.seed + 40);
+    let (first, second) = (rng.tokens(33, vocab), rng.tokens(18, vocab));
+    let more = rng.tokens(9, vocab);
+    let stream = rng.tokens(12, vocab);
+    let mut driver = Driver::new(16, POOL_SLOTS);
+    let (mut a, mut b) = (Seq::default(), Seq::default());
+    let mut logits = Vec::new();
+    let mut work = |be: &mut CpuBackend, a_tokens: &[u32], a_decode, b_tokens: &[u32], b_decode| {
+        let mut rows = [
+            Work {
+                seq: &mut a,
+                tokens: a_tokens,
+                decode: a_decode,
+            },
+            Work {
+                seq: &mut b,
+                tokens: b_tokens,
+                decode: b_decode,
+            },
+        ];
+        driver.run(be, &mut rows);
+        for row in 0..2 {
+            if let Some(row_logits) = be.logits(row) {
+                logits.push(row_logits.to_vec());
+            }
+        }
+    };
+    work(be, &first, false, &second[..17], false);
+    work(be, &more, false, &second[17..], true);
+    for pair in stream.chunks_exact(2) {
+        work(be, &pair[..1], true, &pair[1..], true);
+    }
+    assert_eq!(logits.len(), 1 + 2 * 6);
+    let pool = be.kv_pool().unwrap();
+    let mut bytes = vec![0u8; pool.slot_bytes() * driver.slots_used() as usize];
+    for (slot, chunk) in bytes.chunks_exact_mut(pool.slot_bytes()).enumerate() {
+        pool.read(slot as u32, 0, chunk);
+    }
+    (logits, bytes)
+}
+
+#[test]
+fn the_results_do_not_depend_on_the_number_of_threads() {
+    // A vocabulary of 83 rows ends in a part of three rows; `wide` has rows of 512 columns.
+    let odd = TinySpec {
+        vocab: 83,
+        ..TinySpec::small(ModelArch::Llama3, Dtype::F32)
+    };
+    let specs = [
+        odd,
+        TinySpec::small(ModelArch::Qwen25, Dtype::Q8_0),
+        TinySpec::wide(ModelArch::Qwen25, Dtype::Q4_K),
+    ];
+    for spec in &specs {
+        let model = write_gguf(spec);
+        let weights = Arc::new(model.open());
+        for level in [SimdLevel::Scalar, SimdLevel::best()] {
+            for kv in [KvDtype::F16, KvDtype::F32] {
+                let mut one = backend(&weights, options(16, kv), level);
+                assert_eq!(one.threads(), 1);
+                let want = two_sequences(&mut one, &model);
+                for threads in [2, 3, 7, 16] {
+                    let mut be =
+                        CpuBackend::with_threads(weights.clone(), options(16, kv), level, threads)
+                            .unwrap();
+                    assert_eq!(be.threads(), threads);
+                    let block_bytes = be.kv_layout().block_bytes();
+                    be.alloc_kv_pool(POOL_SLOTS as usize, block_bytes).unwrap();
+                    // Twice on the same threads: nothing of one run is left for the next.
+                    for run in 0..2 {
+                        let got = two_sequences(&mut be, &model);
+                        assert!(
+                            got == want,
+                            "{} {level:?} {kv:?}: {threads} threads differ from one (run {run})",
+                            spec.dtype
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_backend_needs_a_thread_and_the_default_has_them_all() {
+    let model = write_gguf(&TinySpec::small(ModelArch::Llama3, Dtype::F32));
+    let weights = Arc::new(model.open());
+    let none = CpuBackend::with_threads(
+        weights.clone(),
+        options(16, KvDtype::F16),
+        SimdLevel::Scalar,
+        0,
+    );
+    let err = none.err().expect("no thread is refused");
+    assert!(err.to_string().contains("at least one thread"), "{err}");
+    let many = CpuBackend::with_threads(
+        weights.clone(),
+        options(16, KvDtype::F16),
+        SimdLevel::Scalar,
+        engine_backend::cpu::MAX_THREADS + 1,
+    );
+    let err = many.err().expect("too many threads are refused");
+    assert!(err.to_string().contains("at most"), "{err}");
+    let be = CpuBackend::new(weights, options(16, KvDtype::F16)).unwrap();
+    assert_eq!(be.threads(), engine_backend::cpu::default_threads());
+    assert!(be.threads() >= 1);
+}
+
 #[test]
 fn the_default_backend_uses_the_best_kernels() {
     let model = write_gguf(&TinySpec::small(ModelArch::Llama3, Dtype::F32));

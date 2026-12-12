@@ -1,9 +1,19 @@
 //! The CPU backend: the numerical reference for every other backend.
 //!
-//! It is written to be obviously right before it is fast: one thread, `f32` activations, each
-//! step of the forward pass a separate loop over the batch's tokens. With
-//! [`SimdLevel::Scalar`] every addition happens in index order; with [`SimdLevel::Neon`] the
-//! three inner kernels are vectorised and everything else is the same code.
+//! It is written to be obviously right before it is fast: `f32` activations, each step of the
+//! forward pass a separate loop over the batch's tokens. With [`SimdLevel::Scalar`] every
+//! addition happens in index order; with [`SimdLevel::Neon`] the three inner kernels are
+//! vectorised and everything else is the same code.
+//!
+//! # Threads
+//!
+//! The three steps that take the time are shared out between the backend's threads
+//! ([`CpuBackend::with_threads`]): the rows of a matrix product, the attention of one head of
+//! keys of one token, and the activation of one token. Each of those outputs is computed by
+//! the same code, in the same order, whichever thread does it, and no output is a sum over
+//! what several threads did. So the logits are the same bits for every number of threads,
+//! and one thread ([`CpuBackend::with_simd`]) is this backend exactly as it was before it had
+//! any. Nothing is allocated and no lock is taken to share the work out (`workers.rs`).
 //!
 //! # The forward pass
 //!
@@ -24,8 +34,10 @@
 //! ones in the pool.
 
 mod ops;
+mod workers;
 
 pub use ops::SimdLevel;
+pub use workers::{MAX_THREADS, default_threads};
 
 use crate::batch::{check_batch, check_slot};
 use crate::dequant::dequantize_row;
@@ -38,8 +50,9 @@ use engine_core::{EngineError, Result};
 use engine_proto::{ExecutionBatch, ExecutionResult};
 use engine_weights::Dtype;
 use ops::Ops;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Instant;
+use workers::{Parted, Workers};
 
 const NAME: &str = "cpu";
 
@@ -65,14 +78,20 @@ struct Scratch {
     proj: Vec<f32>,
     gate: Vec<f32>,
     up: Vec<f32>,
-    /// One decoded weight row.
+    /// One decoded weight row for every thread: `row_len` floats each.
     row: Vec<f32>,
-    /// One head's keys or values of one token, decoded.
+    row_len: usize,
+    /// One head's keys or values of one token, decoded, for every thread.
     kv_head: Vec<f32>,
+    /// One head's keys or values of one token as stored, for every thread.
+    kv_head_bytes: Vec<u8>,
     /// One token's keys or values as stored.
     kv_bytes: Vec<u8>,
-    /// Attention weights: one row of `max_context` per query head of a key/value head.
+    /// Attention weights for every thread: one row of `max_context` per query head of a
+    /// key/value head.
     scores: Vec<f32>,
+    /// Where each token's row has its block table in the batch: first and one past the last.
+    tables: Vec<(u32, u32)>,
     /// Logits of the last batch's decode rows: one row of `vocab` each.
     logits: Vec<f32>,
 }
@@ -83,6 +102,7 @@ pub struct CpuBackend {
     layout: KvLayout,
     level: SimdLevel,
     ops: Ops,
+    workers: Workers,
     rope: Vec<f32>,
     pool: Option<SharedPool>,
     scratch: Scratch,
@@ -92,17 +112,31 @@ pub struct CpuBackend {
 }
 
 impl CpuBackend {
-    /// A backend for `weights` using the fastest kernels this build has.
+    /// A backend for `weights` using the fastest kernels this build has, on
+    /// [`default_threads`] threads.
     pub fn new(weights: Arc<ModelWeights>, opts: BackendOptions) -> Result<CpuBackend> {
-        Self::with_simd(weights, opts, SimdLevel::best())
+        Self::with_threads(weights, opts, SimdLevel::best(), default_threads())
     }
 
-    /// A backend using the kernels of `level`. Asking for a level this build cannot run is an
-    /// error, never a quiet step down.
+    /// A backend using the kernels of `level` on one thread. Asking for a level this build
+    /// cannot run is an error, never a quiet step down.
     pub fn with_simd(
         weights: Arc<ModelWeights>,
         opts: BackendOptions,
         level: SimdLevel,
+    ) -> Result<CpuBackend> {
+        Self::with_threads(weights, opts, level, 1)
+    }
+
+    /// A backend using the kernels of `level` on `threads` threads: the calling thread of
+    /// each batch and `threads - 1` more, which exist until the backend is dropped. The
+    /// results do not depend on `threads`. No thread, or more than [`MAX_THREADS`], is an
+    /// error.
+    pub fn with_threads(
+        weights: Arc<ModelWeights>,
+        opts: BackendOptions,
+        level: SimdLevel,
+        threads: usize,
     ) -> Result<CpuBackend> {
         let ops = Ops::for_level(level).ok_or_else(|| {
             EngineError::Unsupported(format!(
@@ -119,6 +153,8 @@ impl CpuBackend {
         let kv_dim = layout.token_elems();
         let group = (cfg.num_attention_heads / cfg.num_kv_heads) as usize;
         let t = opts.max_batch_tokens;
+        let workers = Workers::new(threads)?;
+        let row_len = hidden.max(inter);
         let scratch = Scratch {
             x: vec![0.0; t * hidden],
             n: vec![0.0; t * hidden],
@@ -129,10 +165,13 @@ impl CpuBackend {
             proj: vec![0.0; t * hidden],
             gate: vec![0.0; t * inter],
             up: vec![0.0; t * inter],
-            row: vec![0.0; hidden.max(inter)],
-            kv_head: vec![0.0; head_dim],
+            row: vec![0.0; threads * row_len],
+            row_len,
+            kv_head: vec![0.0; threads * head_dim],
+            kv_head_bytes: vec![0; threads * head_dim * layout.dtype.bytes()],
             kv_bytes: vec![0; layout.token_bytes()],
-            scores: vec![0.0; group * opts.max_context],
+            scores: vec![0.0; threads * group * opts.max_context],
+            tables: vec![(0, 0); t],
             logits: vec![0.0; opts.max_batch_rows * cfg.vocab_size as usize],
         };
         let rope = rope_table(cfg.rope_theta, head_dim, opts.max_context);
@@ -142,6 +181,7 @@ impl CpuBackend {
             layout,
             level,
             ops,
+            workers,
             rope,
             pool: None,
             scratch,
@@ -152,6 +192,11 @@ impl CpuBackend {
 
     pub fn simd_level(&self) -> SimdLevel {
         self.level
+    }
+
+    /// The number of threads a batch is computed on.
+    pub fn threads(&self) -> usize {
+        self.workers.threads()
     }
 
     pub fn kv_layout(&self) -> &KvLayout {
@@ -185,45 +230,78 @@ impl CpuBackend {
     }
 }
 
+/// The fewest rows of a matrix product worth handing to a thread as one part.
+const PART_ROWS: usize = 16;
+/// Parts for every thread, so that a thread that starts late or runs slowly leaves most of
+/// its share of the rows to the others. (The call still waits for that thread to have
+/// looked: see [`Workers::run`].)
+const PARTS_PER_THREAD: usize = 4;
+
 /// `ys[t][r] = row r of m . xs[t]` for every token `t`: `xs` is `tokens` rows of `m.cols`,
 /// `ys` is `tokens` rows of `m.rows`. A weight row is decoded once and used for every token.
+/// The rows are shared out between the threads; `row_bufs` is `row_len` floats for each.
+#[allow(clippy::too_many_arguments)]
 fn matmul(
+    workers: &mut Workers,
     ops: &Ops,
     weights: &ModelWeights,
     m: &Matrix,
     xs: &[f32],
     ys: &mut [f32],
-    row_buf: &mut [f32],
+    row_bufs: &mut [f32],
+    row_len: usize,
 ) -> Result<()> {
     let tokens = xs.len() / m.cols;
     debug_assert_eq!(xs.len(), tokens * m.cols);
     debug_assert_eq!(ys.len(), tokens * m.rows);
     let bytes = weights.matrix_bytes(m);
-    let row_buf = &mut row_buf[..m.cols];
-    for (r, row_bytes) in bytes.chunks_exact(m.row_bytes).enumerate() {
-        // An f32 row that happens to be aligned in the file is used in place.
-        let row: &[f32] = match m.dtype {
-            Dtype::F32 => {
-                // SAFETY: every bit pattern is a valid `f32`, and `align_to` returns only the
-                // correctly aligned middle part of the bytes.
-                let (head, mid, _) = unsafe { row_bytes.align_to::<f32>() };
-                if head.is_empty() && mid.len() == m.cols {
-                    mid
-                } else {
-                    dequantize_row(m.dtype, row_bytes, row_buf)?;
+    let rows = bytes.len() / m.row_bytes;
+    assert!(rows <= m.rows && m.cols <= row_len);
+    let per_part = rows
+        .div_ceil(workers.threads() * PARTS_PER_THREAD)
+        .max(PART_ROWS);
+    let ys = Parted::new(ys);
+    let row_bufs = Parted::new(row_bufs);
+    let failed = OnceLock::new();
+    workers.run(rows.div_ceil(per_part), &|thread, part| {
+        // SAFETY: no two parts running at once have the same thread number, and each thread's
+        // buffer is its own `row_len` floats.
+        let row_buf = unsafe { row_bufs.slice(thread * row_len, m.cols) };
+        for r in part * per_part..rows.min((part + 1) * per_part) {
+            let row_bytes = &bytes[r * m.row_bytes..(r + 1) * m.row_bytes];
+            // An f32 row that happens to be aligned in the file is used in place.
+            let aligned: Option<&[f32]> = match m.dtype {
+                Dtype::F32 => {
+                    // SAFETY: every bit pattern is a valid `f32`, and `align_to` returns only
+                    // the correctly aligned middle part of the bytes.
+                    let (head, mid, _) = unsafe { row_bytes.align_to::<f32>() };
+                    (head.is_empty() && mid.len() == m.cols).then_some(mid)
+                }
+                _ => None,
+            };
+            let row: &[f32] = match aligned {
+                Some(row) => row,
+                None => {
+                    if let Err(e) = dequantize_row(m.dtype, row_bytes, row_buf) {
+                        // The first error is the one reported.
+                        let _ = failed.set(e);
+                        return;
+                    }
                     row_buf
                 }
+            };
+            for t in 0..tokens {
+                let y = (ops.dot)(row, &xs[t * m.cols..(t + 1) * m.cols]);
+                // SAFETY: row `r` belongs to this part alone, so does element `r` of every
+                // token's output.
+                unsafe { ys.set(t * m.rows + r, y) };
             }
-            _ => {
-                dequantize_row(m.dtype, row_bytes, row_buf)?;
-                row_buf
-            }
-        };
-        for t in 0..tokens {
-            ys[t * m.rows + r] = (ops.dot)(row, &xs[t * m.cols..(t + 1) * m.cols]);
         }
+    });
+    match failed.into_inner() {
+        Some(e) => Err(e),
+        None => Ok(()),
     }
-    Ok(())
 }
 
 fn add_bias(ys: &mut [f32], bias: Option<&Vec<f32>>) {
@@ -340,7 +418,9 @@ impl ComputeBackend for CpuBackend {
         let cfg = weights.config();
         let ops = &self.ops;
         let layout = &self.layout;
+        let workers = &mut self.workers;
         let s = &mut self.scratch;
+        let row_len = s.row_len;
         let hidden = cfg.hidden_size as usize;
         let inter = cfg.intermediate_size as usize;
         let heads = cfg.num_attention_heads as usize;
@@ -354,6 +434,13 @@ impl ComputeBackend for CpuBackend {
         let scale = 1.0 / (head_dim as f32).sqrt();
         let t = batch.num_tokens();
         let max_ctx = self.opts.max_context;
+        for (r, row) in batch.rows().enumerate() {
+            let table = (
+                batch.block_table_offsets[r],
+                batch.block_table_offsets[r + 1],
+            );
+            s.tables[row.tokens].fill(table);
+        }
 
         // Embeddings.
         let embed = weights.embed();
@@ -378,9 +465,36 @@ impl ComputeBackend for CpuBackend {
                 );
             }
             let n = &s.n[..t * hidden];
-            matmul(ops, weights, &lw.q, n, &mut s.q[..t * hidden], &mut s.row)?;
-            matmul(ops, weights, &lw.k, n, &mut s.k[..t * kv_dim], &mut s.row)?;
-            matmul(ops, weights, &lw.v, n, &mut s.v[..t * kv_dim], &mut s.row)?;
+            matmul(
+                workers,
+                ops,
+                weights,
+                &lw.q,
+                n,
+                &mut s.q[..t * hidden],
+                &mut s.row,
+                row_len,
+            )?;
+            matmul(
+                workers,
+                ops,
+                weights,
+                &lw.k,
+                n,
+                &mut s.k[..t * kv_dim],
+                &mut s.row,
+                row_len,
+            )?;
+            matmul(
+                workers,
+                ops,
+                weights,
+                &lw.v,
+                n,
+                &mut s.v[..t * kv_dim],
+                &mut s.row,
+                row_len,
+            )?;
             add_bias(&mut s.q[..t * hidden], lw.q_bias.as_ref());
             add_bias(&mut s.k[..t * kv_dim], lw.k_bias.as_ref());
             add_bias(&mut s.v[..t * kv_dim], lw.v_bias.as_ref());
@@ -411,49 +525,76 @@ impl ComputeBackend for CpuBackend {
                 pool.write(slot, layout.value_offset(l, tok), &s.kv_bytes);
             }
 
-            // 4. Attention over the pool.
+            // 4. Attention over the pool: one part for each head of keys of each token.
             let head_bytes = head_dim * elem;
-            for row in batch.rows() {
-                for i in row.tokens.clone() {
+            let group_dim = group * head_dim;
+            {
+                let q = &s.q[..t * hidden];
+                let tables = &s.tables[..t];
+                let attn = Parted::new(&mut s.attn[..t * hidden]);
+                let kv_heads_buf = Parted::new(&mut s.kv_head[..]);
+                let kv_bytes_buf = Parted::new(&mut s.kv_head_bytes[..]);
+                let scores_buf = Parted::new(&mut s.scores[..]);
+                let pool = &pool;
+                workers.run(t * kv_heads, &|thread, part| {
+                    let (i, g) = (part / kv_heads, part % kv_heads);
                     let ctx = batch.positions[i] as usize + 1;
-                    let out_row = &mut s.attn[i * hidden..(i + 1) * hidden];
-                    out_row.fill(0.0);
-                    for g in 0..kv_heads {
-                        for j in 0..ctx {
-                            let slot = row.block_table[j / b];
-                            let off = layout.key_offset(l, j % b) + g * head_bytes;
-                            pool.read(slot, off, &mut s.kv_bytes[..head_bytes]);
-                            decode_kv(layout.dtype, &s.kv_bytes[..head_bytes], &mut s.kv_head);
-                            for hh in 0..group {
-                                let h = g * group + hh;
-                                let q = &s.q[i * hidden + h * head_dim..][..head_dim];
-                                s.scores[hh * max_ctx + j] = (ops.dot)(q, &s.kv_head) * scale;
-                            }
-                        }
+                    let block_table =
+                        &batch.block_tables[tables[i].0 as usize..tables[i].1 as usize];
+                    // SAFETY: the four buffers of thread number `thread` are used by this part
+                    // alone while it runs, and heads `g * group..(g + 1) * group` of token `i`
+                    // are written by this part alone.
+                    let (out, kv_head, kv_bytes, scores) = unsafe {
+                        (
+                            attn.slice(i * hidden + g * group_dim, group_dim),
+                            kv_heads_buf.slice(thread * head_dim, head_dim),
+                            kv_bytes_buf.slice(thread * head_bytes, head_bytes),
+                            scores_buf.slice(thread * group * max_ctx, group * max_ctx),
+                        )
+                    };
+                    out.fill(0.0);
+                    for j in 0..ctx {
+                        let slot = block_table[j / b];
+                        let off = layout.key_offset(l, j % b) + g * head_bytes;
+                        pool.read(slot, off, kv_bytes);
+                        decode_kv(layout.dtype, kv_bytes, kv_head);
                         for hh in 0..group {
-                            ops::softmax(&mut s.scores[hh * max_ctx..hh * max_ctx + ctx]);
-                        }
-                        for j in 0..ctx {
-                            let slot = row.block_table[j / b];
-                            let off = layout.value_offset(l, j % b) + g * head_bytes;
-                            pool.read(slot, off, &mut s.kv_bytes[..head_bytes]);
-                            decode_kv(layout.dtype, &s.kv_bytes[..head_bytes], &mut s.kv_head);
-                            for hh in 0..group {
-                                let h = g * group + hh;
-                                (ops.axpy)(
-                                    s.scores[hh * max_ctx + j],
-                                    &s.kv_head,
-                                    &mut out_row[h * head_dim..(h + 1) * head_dim],
-                                );
-                            }
+                            let h = g * group + hh;
+                            let q = &q[i * hidden + h * head_dim..][..head_dim];
+                            scores[hh * max_ctx + j] = (ops.dot)(q, kv_head) * scale;
                         }
                     }
-                }
+                    for hh in 0..group {
+                        ops::softmax(&mut scores[hh * max_ctx..hh * max_ctx + ctx]);
+                    }
+                    for j in 0..ctx {
+                        let slot = block_table[j / b];
+                        let off = layout.value_offset(l, j % b) + g * head_bytes;
+                        pool.read(slot, off, kv_bytes);
+                        decode_kv(layout.dtype, kv_bytes, kv_head);
+                        for hh in 0..group {
+                            (ops.axpy)(
+                                scores[hh * max_ctx + j],
+                                kv_head,
+                                &mut out[hh * head_dim..(hh + 1) * head_dim],
+                            );
+                        }
+                    }
+                });
             }
 
             // 5. Output projection and residual; feed-forward and residual.
             let proj = &mut s.proj[..t * hidden];
-            matmul(ops, weights, &lw.o, &s.attn[..t * hidden], proj, &mut s.row)?;
+            matmul(
+                workers,
+                ops,
+                weights,
+                &lw.o,
+                &s.attn[..t * hidden],
+                proj,
+                &mut s.row,
+                row_len,
+            )?;
             add_bias(proj, lw.o_bias.as_ref());
             for (x, p) in s.x[..t * hidden].iter_mut().zip(proj.iter()) {
                 *x += p;
@@ -470,23 +611,44 @@ impl ComputeBackend for CpuBackend {
             }
             let n = &s.n[..t * hidden];
             matmul(
+                workers,
                 ops,
                 weights,
                 &lw.gate,
                 n,
                 &mut s.gate[..t * inter],
                 &mut s.row,
+                row_len,
             )?;
-            matmul(ops, weights, &lw.up, n, &mut s.up[..t * inter], &mut s.row)?;
-            ops::swiglu(&mut s.gate[..t * inter], &s.up[..t * inter]);
+            matmul(
+                workers,
+                ops,
+                weights,
+                &lw.up,
+                n,
+                &mut s.up[..t * inter],
+                &mut s.row,
+                row_len,
+            )?;
+            {
+                let up = &s.up[..t * inter];
+                let gate = Parted::new(&mut s.gate[..t * inter]);
+                workers.run(t, &|_, i| {
+                    // SAFETY: token `i`'s row belongs to this part alone.
+                    let gate = unsafe { gate.slice(i * inter, inter) };
+                    ops::swiglu(gate, &up[i * inter..(i + 1) * inter]);
+                });
+            }
             let proj = &mut s.proj[..t * hidden];
             matmul(
+                workers,
                 ops,
                 weights,
                 &lw.down,
                 &s.gate[..t * inter],
                 proj,
                 &mut s.row,
+                row_len,
             )?;
             for (x, p) in s.x[..t * hidden].iter_mut().zip(proj.iter()) {
                 *x += p;
@@ -510,12 +672,14 @@ impl ComputeBackend for CpuBackend {
             );
         }
         matmul(
+            workers,
             ops,
             weights,
             weights.output(),
             &s.n[..decode * hidden],
             &mut s.logits[..decode * vocab],
             &mut s.row,
+            row_len,
         )?;
         self.last_rows = rows;
         self.last_decode = decode;

@@ -11,7 +11,7 @@
 #[path = "../../../engine-backend/tests/common/mod.rs"]
 pub mod kit;
 
-use engine_backend::cpu::CpuBackend;
+use engine_backend::cpu::{CpuBackend, SimdLevel};
 use engine_backend::vulkan::VulkanBackend;
 use engine_backend::{
     BackendOptions, ComputeBackend, HostKvStore, KvDtype, KvLayout, ModelWeights,
@@ -136,7 +136,10 @@ fn host_backend(
     let bytes = block_bytes(weights, opts);
     match opts.backend {
         Which::Cpu => {
-            let mut be = CpuBackend::new(weights.clone(), backend).unwrap();
+            // Four threads whatever the machine has, so that the tests of the engine (the
+            // one that counts allocations on every thread among them) run the started ones.
+            let mut be =
+                CpuBackend::with_threads(weights.clone(), backend, SimdLevel::best(), 4).unwrap();
             be.alloc_kv_pool(slots as usize, bytes).unwrap();
             let store = be.kv_store();
             (Box::new(be), store)

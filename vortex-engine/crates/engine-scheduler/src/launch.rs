@@ -2,7 +2,7 @@
 
 use crate::engine::{Engine, EngineHandle};
 use crate::scheduler::Scheduler;
-use engine_backend::cpu::CpuBackend;
+use engine_backend::cpu::{CpuBackend, SimdLevel};
 use engine_backend::vulkan::VulkanBackend;
 use engine_backend::{BackendOptions, ComputeBackend, KvDtype, KvLayout, ModelWeights};
 use engine_core::{EngineConfig, EngineError, ModelConfig, Result};
@@ -68,6 +68,9 @@ pub struct LaunchOptions {
     pub io_engine: IoEngineKind,
     /// Tokens that end a sequence, besides the model's own.
     pub extra_eos: Vec<u32>,
+    /// CPU backend only: the threads a batch is computed on. `None`:
+    /// [`engine_backend::cpu::default_threads`].
+    pub cpu_threads: Option<usize>,
 }
 
 impl Default for LaunchOptions {
@@ -82,6 +85,7 @@ impl Default for LaunchOptions {
             direct_io: true,
             io_engine: IoEngineKind::Platform,
             extra_eos: Vec::new(),
+            cpu_threads: None,
         }
     }
 }
@@ -202,6 +206,13 @@ pub fn launch(model: &Path, cfg: &EngineConfig, opts: &LaunchOptions) -> Result<
         BackendChoice::Auto => BackendChoice::Vulkan,
         other => other,
     };
+    if opts.cpu_threads.is_some() && wanted != BackendChoice::Cpu {
+        // Invariant 5: an option that does nothing says so.
+        tracing::warn!(
+            "a number of CPU threads was given, and the {wanted:?} backend has none: it is \
+             used only if the engine falls back to the CPU backend"
+        );
+    }
     let first = match wanted {
         BackendChoice::Metal => plan.on_metal(),
         BackendChoice::Vulkan => plan.on_vulkan(),
@@ -233,12 +244,24 @@ struct Plan<'a> {
 
 impl Plan<'_> {
     fn on_cpu(&self) -> Result<Launched> {
-        let mut backend = CpuBackend::new(self.weights.clone(), self.backend_opts)?;
+        let mut backend = CpuBackend::with_threads(
+            self.weights.clone(),
+            self.backend_opts,
+            SimdLevel::best(),
+            self.opts
+                .cpu_threads
+                .unwrap_or_else(engine_backend::cpu::default_threads),
+        )?;
         backend.alloc_kv_pool(self.tier0_blocks as usize, self.block_bytes)?;
         let store = backend
             .kv_store()
             .ok_or_else(|| pool_missing(backend.name()))?;
-        let device = format!("{} kernels", backend.simd_level().name());
+        let device = format!(
+            "{} kernels, {} thread{}",
+            backend.simd_level().name(),
+            backend.threads(),
+            if backend.threads() == 1 { "" } else { "s" }
+        );
         self.start(Box::new(backend), store, device, false)
     }
 

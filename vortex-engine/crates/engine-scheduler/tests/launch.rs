@@ -65,12 +65,17 @@ fn on_the_cpu_with_a_cache_file() {
         kv_dir: Some(dir.path().to_owned()),
         kv_file_bytes: 2 << 20,
         extra_eos: vec![5, 5, 1_000_000],
+        cpu_threads: Some(3),
         ..small(BackendChoice::Cpu)
     };
     let launched = launch(&model.path, &cfg(), &opts).unwrap();
     let info = &launched.info;
     assert_eq!((info.backend, info.format), ("cpu", "GGUF"));
-    assert!(info.device.ends_with("kernels"), "{}", info.device);
+    assert!(
+        info.device.ends_with("kernels, 3 threads"),
+        "{}",
+        info.device
+    );
     let slot = info.block_bytes.next_multiple_of(4096) as u64;
     assert_eq!(u64::from(info.tier0_blocks), (4 << 20) / slot);
     assert_eq!(u64::from(info.file_blocks), (2 << 20) / slot);

@@ -69,9 +69,10 @@ fn options(kv: KvDtype) -> BackendOptions {
     }
 }
 
-fn cpu(level: SimdLevel, dtype: Dtype, kv: KvDtype) -> u64 {
+fn cpu(level: SimdLevel, dtype: Dtype, kv: KvDtype, threads: usize) -> u64 {
     let model = write_gguf(&TinySpec::small(ModelArch::Qwen25, dtype));
-    let mut be = CpuBackend::with_simd(Arc::new(model.open()), options(kv), level).unwrap();
+    let mut be =
+        CpuBackend::with_threads(Arc::new(model.open()), options(kv), level, threads).unwrap();
     let block_bytes = be.kv_layout().block_bytes();
     be.alloc_kv_pool(12, block_bytes).unwrap();
     let store = be.kv_store().unwrap();
@@ -179,8 +180,12 @@ fn run<S: Tier0Store>(
 // allocator is the whole binary's.
 #[test]
 fn the_decode_loop_allocates_nothing() {
-    assert_eq!(cpu(SimdLevel::Scalar, Dtype::Q8_0, KvDtype::F16), 0);
-    assert_eq!(cpu(SimdLevel::best(), Dtype::F32, KvDtype::F32), 0);
+    assert_eq!(cpu(SimdLevel::Scalar, Dtype::Q8_0, KvDtype::F16, 1), 0);
+    assert_eq!(cpu(SimdLevel::best(), Dtype::F32, KvDtype::F32, 1), 0);
+    // On several threads the counter sees the thread that runs the batch, which is the one
+    // that shares the work out. The threads it shares it with are counted where the counter
+    // is the whole process's: `engine-scheduler/tests/zero_alloc.rs`, whose backend has four.
+    assert_eq!(cpu(SimdLevel::best(), Dtype::Q8_0, KvDtype::F16, 4), 0);
 
     // On Metal the counter sees the Rust side of the loop: filling the shared buffers and
     // encoding the kernels. (What the Metal framework itself allocates for a command buffer

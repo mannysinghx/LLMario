@@ -39,6 +39,13 @@ pub const ENGINE_OPTS: &[Opt] = &[
     ),
     opt("parallel", "N", "sequences computed at once (default: 16)"),
     opt(
+        "threads",
+        "N",
+        "CPU backend only: threads a batch is computed on (default: the performance cores on \
+         Apple Silicon, elsewhere the processors this process may use); with --backend auto \
+         it matters only if no GPU can be used",
+    ),
+    opt(
         "kv-memory-mb",
         "MB",
         "memory for cached keys and values (default: what --parallel sequences of --context \
@@ -144,6 +151,14 @@ impl EngineSetup {
                 ));
             }
         };
+        let cpu_threads = parsed.number::<usize>("threads")?;
+        if cpu_threads == Some(0) {
+            return Err("`--threads 0`: the CPU backend needs at least one thread".to_owned());
+        }
+        if cpu_threads.is_some() && matches!(backend, BackendChoice::Metal | BackendChoice::Vulkan)
+        {
+            return Err("`--threads` is for the CPU backend: a GPU backend has none".to_owned());
+        }
         let launch = LaunchOptions {
             backend,
             kv_dtype,
@@ -154,6 +169,7 @@ impl EngineSetup {
             direct_io: !parsed.has("no-direct-io"),
             io_engine,
             extra_eos: Vec::new(),
+            cpu_threads,
         };
         for name in ["kv-file-mb", "kv-io"] {
             if parsed.has(name) && launch.kv_dir.is_none() {
@@ -251,7 +267,8 @@ mod tests {
         let s = setup(
             "--model m.gguf --tokenizer t.json --chat-template llama3 --backend cpu \
              --context 2048 --parallel 4 --kv-memory-mb 64 --kv-host-mb 8 --kv-dir /x \
-             --kv-file-mb 128 --kv-dtype f32 --kv-io threads --no-direct-io --speculate",
+             --kv-file-mb 128 --kv-dtype f32 --kv-io threads --no-direct-io --speculate \
+             --threads 3",
         )
         .unwrap();
         assert_eq!(s.model.tokenizer, Some(PathBuf::from("t.json")));
@@ -270,8 +287,18 @@ mod tests {
                 direct_io: false,
                 io_engine: IoEngineKind::ThreadPool,
                 extra_eos: Vec::new(),
+                cpu_threads: Some(3),
             }
         );
+        assert_eq!(
+            setup("--model m.gguf --threads 5").map(|s| s.launch.cpu_threads),
+            Ok(Some(5))
+        );
+        assert!(setup("--model m.gguf --backend cpu --threads 0").is_err());
+        for gpu in ["metal", "vulkan"] {
+            let refused = setup(&format!("--model m.gguf --backend {gpu} --threads 2"));
+            assert!(refused.unwrap_err().contains("CPU backend"), "{gpu}");
+        }
         let io = |name: &str| {
             setup(&format!("--model m.gguf --kv-dir /x --kv-io {name}")).map(|s| s.launch.io_engine)
         };
