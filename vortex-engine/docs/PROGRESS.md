@@ -82,7 +82,13 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 - **Speed step 6 is done and committed locally** (owner, 2026-12-12: "Step 6 next"): 1def7c9
   (**code**: the CPU backend on several threads), its record commit, d73836f (**code**: idle
   threads yield and a processor is left free, after the local CI's Linux leg failed) and
-  the record commit after that. See "Step
+  the record commit after that. **`vortex-engine/scripts/ci-local.sh` passed on 2a9963e**
+  (2026-12-12 12:56 to 12:58 PST by the script's clock, clean checkout, Rust 1.100.1), that
+  record commit: macOS 352 passed, 0 failed, 35 ignored (49 suites); Linux 327 passed, 0
+  failed, 38 ignored (48 suites); Vulkan tests run on both, 0 warning lines. It had failed
+  on 8b74c87 (see "What the local CI found"). One passing run does not settle finding 26.
+  The commit after 2a9963e changes documents only. The repository's `scripts/ci-local.sh`
+  has not run on these commits and runs before the push. See "Step
   6" under "After Phase 4: speed". Not pushed. `vortex-engine/scripts/ci-local.sh` on the
   head is recorded in the commit after the record commit.
 - Nothing uncommitted at this commit. The build image is **attached** (since 2026-12-10 22:59
