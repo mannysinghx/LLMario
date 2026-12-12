@@ -80,7 +80,9 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   changes documents only. The repository's `scripts/ci-local.sh` has not run on these
   commits and runs before the push.
 - **Speed step 6 is done and committed locally** (owner, 2026-12-12: "Step 6 next"): 1def7c9
-  (**code**: the CPU backend on several threads) and the record commit after it. See "Step
+  (**code**: the CPU backend on several threads), its record commit, d73836f (**code**: idle
+  threads yield and a processor is left free, after the local CI's Linux leg failed) and
+  the record commit after that. See "Step
   6" under "After Phase 4: speed". Not pushed. `vortex-engine/scripts/ci-local.sh` on the
   head is recorded in the commit after the record commit.
 - Nothing uncommitted at this commit. The build image is **attached** (since 2026-12-10 22:59
@@ -1625,7 +1627,7 @@ running them, and two small points, both fixed (a doc sentence of `written_bindi
 promised an error it does not give for modules in forms it does not read; no test showed
 that the record of commands is off until asked for).
 
-### Step 6: the CPU backend on several threads (2026-12-12, commit 1def7c9, local)
+### Step 6: the CPU backend on several threads (2026-12-12, commits 1def7c9 and d73836f, local)
 
 Owner, 2026-12-12: "Step 6 next". The plan's words: "CPU reference backend on several
 threads, still the numerical reference."
@@ -1636,11 +1638,13 @@ threads, still the numerical reference."
   `n - 1` threads started with the backend. `run(parts, work)` gives each part to exactly one
   thread and returns when all are done. Handing work out is a counter of pieces of work, a
   counter of parts and a count of threads still busy, all atomics on memory that exists
-  since start-up: no allocation, no lock. An idle thread spins for 200 us (the next matrix
-  product of a batch follows within microseconds) and then parks. A panic in a part reaches
+  since start-up: no allocation, no lock. An idle thread looks for work for 200 us (the next
+  matrix product of a batch follows within microseconds), giving its processor to any
+  thread ready to run (`yield_now`; d73836f, see "What the local CI found"), and then parks. A panic in a part reaches
   the caller after every thread has finished; the threads go on. `Parted` is a slice whose
   parts write disjoint places (bounds checked). `default_threads()`: the performance cores
-  on Apple Silicon (`hw.perflevel0.physicalcpu`), elsewhere `available_parallelism`. At most
+  on Apple Silicon (`hw.perflevel0.physicalcpu`), elsewhere `available_parallelism` less
+  one (d73836f), at least one. At most
   `MAX_THREADS` (1,024); none or more is a `Config` error.
 - `cpu/mod.rs`: three steps are shared out, the ones that take the time. A matrix product by
   rows (at least 16 rows a part, four parts a thread, each thread its own buffer for a
@@ -1717,6 +1721,36 @@ tokens a second where this backend now does about 90, and prefilled 445 to 486 t
 second where this does about 530 on this shorter prompt, so the numbers are not like for
 like and the comparison script should be run again before any claim.
 
+**What the local CI found (d73836f).** The Linux leg failed on the record commit after
+1def7c9: `engine-server`'s `seeds_stop_strings_and_the_end_of_a_turn` (a stop string's
+cancellation reached the engine after it had computed all 48 tokens) and
+`models_health_and_metrics` (the counters read one request short). My ad hoc Linux runs had
+not included `engine-server`. Followed up in the Linux container (8 processors), `--test
+http` run repeatedly:
+
+| Build | Tests at once | Failed runs |
+| :--- | :--- | ---: |
+| 1def7c9 (a spinning thread on each of the 8 processors) | parallel | 4 of 18 |
+| 1def7c9 | one at a time | 11 of 14 |
+| idle threads yield | parallel / one at a time | 0 of 8 / 1 of 8 |
+| and 7 threads by default | parallel / one at a time | 2 of 70 / 0 of 30 |
+| and the tests' engines on 2 threads (d73836f) | parallel | 3 of 100 |
+| the tests' engines on 1 thread (no started thread at all) | parallel | 12 of 200 |
+| **8a850e5, the commit before this step** (a clean export) | parallel | **10 of 200** |
+
+My first explanation (ten engines at once, too many threads) was wrong: it failed more
+with one test at a time. The cause was a thread of the backend on every processor, each
+spinning between pieces of work, so the server's threads and the control thread waited for
+a processor (this kernel, 6.12, lets a running thread finish its slice). Two changes: an
+idle thread yields, and the default off Apple Silicon leaves a processor. The suite also
+runs five to ten times faster for it (0.3 s for the ten tests, from 1.5 to 3 s). What is
+left, about one run in twenty to thirty, is in those two tests themselves and was there
+before this step: finding 26. After d73836f: workspace 318 passed; the pool's tests 40
+times; both `zero_alloc` in release; nine of the thread mutations again, all caught; the
+Linux run above again (148 passed); the benchmark again on a free machine (scaling check
+10.7): 12 threads 0.86 to 0.91 s to the first token, 1.10 to 1.19 s a request (six runs);
+1 thread 9.29 s; 2: 6.85 s; 4: 3.60 s; 8: 1.29 s; 16: 0.90 s; the same digest in all.
+
 **What is left on the CPU** (not started):
 
 - A decoded token is 362 pieces of work; `run` waits for every started thread to have looked
@@ -1731,13 +1765,13 @@ like and the comparison script should be run again before any claim.
 ## In flight / interrupted
 
 **Nothing is half-written.** The speed plan's six steps are done and committed locally
-(Metal: 9af1007, 3e901a8, 2ace16f, 9e15322, e2a9a82; Vulkan: ef35195; CPU threads: 1def7c9).
-The working tree is clean at the record commit after 1def7c9. No server, container or
+(Metal: 9af1007, 3e901a8, 2ace16f, 9e15322, e2a9a82; Vulkan: ef35195; CPU threads: 1def7c9,
+d73836f). The working tree is clean at the record commit after d73836f. No server, container or
 background run of this work is left running.
 
 Next by the owner's earlier choice, **not started and not to be started without the owner's
 word**: Qwen4 support (finding 22). Also the owner's: "What is left on Metal", "What is left
-on the CPU", and findings 24 and 25 below.
+on the CPU", and findings 24, 25 and 26 below.
 
 **Phase 4's plan, kept for the record.** (Owner, 2026-12-11:
 "Yes, start Phase 4", on the plan below; the
@@ -2028,6 +2062,22 @@ metadata, TLS, tool calling.
     vendor GPU driver has run this backend) it is the main unproven part of the Vulkan
     backend: a desktop driver may really run two dispatches at once.
 
+26. **Two server tests fail about one run in twenty on Linux** (medium for the local CI, which
+    they make fail by chance; found 2026-12-12 while following up the CI failure of step 6;
+    **present before step 6**: 10 of 200 runs on a clean export of 8a850e5, 3 of 100 at
+    d73836f; never seen on macOS). `crates/engine-server/tests/http.rs`:
+    `models_health_and_metrics` (lines 319 and 321) reads `/metrics` right after a reply
+    ends, and the engine publishes its counters after it has delivered the reply
+    (`engine-scheduler/src/engine.rs`, `complete` then `publish`), so the page can be one
+    request short; `seeds_stop_strings_and_the_end_of_a_turn` (line 181) requires the engine
+    to have computed fewer than all 48 tokens when a stop string cancelled the request, which
+    holds only if the server's thread is quicker than the tiny model's remaining tokens. Both
+    are the tests' assumptions about timing, not wrong results. Not changed (outside what
+    was asked). A fix would be: the metrics test waits, with a limit, for the counters to
+    reach their values; the stop test compares against a longer reply so that the engine
+    cannot finish first. Until then a failing Linux leg with one of these two lines is this
+    finding; run the leg again and record both runs. Owner decides.
+
 ## Next steps, in order
 
 1. Done 2026-12-11 06:25 PST: Phase 3 pushed to the branch on origin (56f5cbe). The record
@@ -2044,7 +2094,7 @@ metadata, TLS, tool calling.
    286 tokens a second against llama.cpp's 330; on Vulkan through MoltenVK about 135 to 150
    and on the CPU about 90 on the short benchmark of "Step 5" and "Step 6". Left, each the
    owner's call and none started: "What is left on Metal"; "What is left on the CPU";
-   finding 23; findings 24 and 25; `scripts/bench-llamacpp.py` again for the CPU; then Qwen4
+   finding 23; findings 24, 25 and 26; `scripts/bench-llamacpp.py` again for the CPU; then Qwen4
    support (finding 22), by the owner's choice after the speed work. After each step:
    `cargo test --workspace`, the Metal and Vulkan parity tests on MoltenVK and on Mesa, the
    mutation check for the changed code, and the benchmarks again on a free machine (check
