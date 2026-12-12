@@ -1,0 +1,97 @@
+#version 450
+// paged_attention_combine: the attention output of each (head, token) from its segments'
+// (m, s, o), which paged_attention_v2 wrote. Segment i's sums were taken against its own
+// maximum m_i; exp(m_i - M) brings them to the largest, M (and is exactly 1 for the segment
+// that holds it).
+//
+// One work group of THREADS invocations (the head's dimensions, rounded up to 32s) per
+// (head, token):
+//
+//   1. the invocations share out the segments and find M;
+//   2. COMBINE_STRIP segments at a time, the first invocations compute a segment's worth
+//      exp(m_i - M) each, into shared memory, and then invocation d adds the strip to its
+//      sums for dimension d, in the segments' order.
+
+// Invocations of one work group: set by the backend for the model, a multiple of 32 and at
+// most COMBINE_MOST.
+layout(constant_id = 0) const uint THREADS = 64u;
+layout(local_size_x_id = 0) in;
+
+#define COMBINE_MOST 1024u
+// Positions per segment, as in paged_attention.comp.
+#define SEGMENT 64u
+// Segments whose worths shared memory holds at a time.
+#define COMBINE_STRIP 8u
+
+layout(push_constant) uniform Params {
+    uint slot_words;
+    uint key_base;
+    uint value_base;
+    uint token_words;
+    uint heads;
+    uint kv_heads;
+    uint head_dim;
+    uint block_tokens;
+    uint f16;
+    uint tokens;        // tokens of this call
+    float scale;
+    uint first_token;   // the call's first token in the batch
+    uint segs;          // segments a token has room for in `partial`
+} p;
+
+layout(set = 0, binding = 0) readonly buffer Partial { float partial[]; };
+layout(set = 0, binding = 1) writeonly buffer Out { float attn[]; };
+layout(set = 0, binding = 2) readonly buffer Positions { uint positions[]; };
+
+shared float lane_max[COMBINE_MOST];
+shared float worth[COMBINE_STRIP];
+
+void main() {
+    uint thread = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x;
+    uint token = p.first_token + gl_WorkGroupID.y;
+    uint context = positions[token] + 1u;
+    uint segs = (context + SEGMENT - 1u) / SEGMENT;
+    uint stride = p.head_dim + 2u;
+    uint base = (gl_WorkGroupID.y * p.heads + head) * p.segs * stride;
+
+    // 1. The largest maximum.
+    float m = -3.402823466e38;
+    for (uint i = thread; i < segs; i += THREADS) {
+        m = max(m, partial[base + i * stride]);
+    }
+    lane_max[thread] = m;
+    barrier();
+    float largest = -3.402823466e38;
+    if (thread < COMBINE_STRIP) {
+        for (uint k = 0u; k < THREADS; k++) {
+            largest = max(largest, lane_max[k]);
+        }
+    }
+
+    // 2. A strip of segments at a time.
+    float s = 0.0;
+    float o = 0.0;
+    for (uint strip = 0u; strip < segs; strip += COMBINE_STRIP) {
+        uint end = min(strip + COMBINE_STRIP, segs);
+        // The last strip's worths are no longer being read.
+        barrier();
+        if (thread < COMBINE_STRIP) {
+            // Past the last segment: no worth, and (below) the last segment's sums again.
+            float mi = partial[base + min(strip + thread, end - 1u) * stride];
+            float wv = mi == largest ? 1.0 : exp(mi - largest);
+            worth[thread] = strip + thread < end ? wv : 0.0;
+        }
+        barrier();
+        if (thread < p.head_dim) {
+            for (uint e = 0u; e < COMBINE_STRIP; e++) {
+                uint part = base + min(strip + e, end - 1u) * stride;
+                s += worth[e] * partial[part + 1u];
+                o += worth[e] * partial[part + 2u + thread];
+            }
+        }
+    }
+    if (thread < p.head_dim) {
+        attn[(token * p.heads + head) * p.head_dim + thread] = o / s;
+    }
+}

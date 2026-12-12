@@ -1,0 +1,45 @@
+#version 450
+// fma_selftest: whether this device's fma() is a fused multiply-add, one correctly rounded
+// operation, in the two forms the matrix kernels would use it in. For each four cases i (a, b
+// and c for each, in `cases`): scalar[4 * i + k] = fma(a, b, c) of case k on floats, and
+// vector[4 * i ..] = the four at once, as one vec4.
+//
+// Vulkan lets a device compute fma() as a product and a sum, each rounded. The backend runs
+// this when it starts and lets the matrix kernels use fma() only if every result here is the
+// correctly rounded one (dequant.glsl: `mac`).
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Params {
+    uint count;  // fours of cases
+} p;
+
+layout(set = 0, binding = 0) readonly buffer Cases { float cases[]; };
+layout(set = 0, binding = 1) writeonly buffer Scalar { uint scalar[]; };
+layout(set = 0, binding = 2) writeonly buffer Vector { uint vector[]; };
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= p.count) {
+        return;
+    }
+    uint at = 12u * id;
+    vec4 a = vec4(cases[at], cases[at + 3u], cases[at + 6u], cases[at + 9u]);
+    vec4 b = vec4(cases[at + 1u], cases[at + 4u], cases[at + 7u], cases[at + 10u]);
+    vec4 c = vec4(cases[at + 2u], cases[at + 5u], cases[at + 8u], cases[at + 11u]);
+    precise float s0 = fma(a.x, b.x, c.x);
+    precise float s1 = fma(a.y, b.y, c.y);
+    precise float s2 = fma(a.z, b.z, c.z);
+    precise float s3 = fma(a.w, b.w, c.w);
+    precise vec4 v = fma(a, b, c);
+    uint to = 4u * id;
+    scalar[to] = floatBitsToUint(s0);
+    scalar[to + 1u] = floatBitsToUint(s1);
+    scalar[to + 2u] = floatBitsToUint(s2);
+    scalar[to + 3u] = floatBitsToUint(s3);
+    uvec4 bits = floatBitsToUint(v);
+    vector[to] = bits.x;
+    vector[to + 1u] = bits.y;
+    vector[to + 2u] = bits.z;
+    vector[to + 3u] = bits.w;
+}

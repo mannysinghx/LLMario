@@ -92,6 +92,17 @@ pub fn f32_to_f16_bytes(src: &[f32], dst: &mut [u8]) {
     }
 }
 
+/// The first half float whose conversion in `floats` (the bits of a float for each of the
+/// 65,536 halves, in order) is not the exact one: the half, what it was converted to, and what
+/// it is. Any NaN stands for any other.
+pub(crate) fn first_wrong_half(floats: &[u32]) -> Option<(u16, f32, f32)> {
+    (0..=u16::MAX).zip(floats).find_map(|(h, &bits)| {
+        let (got, want) = (f32::from_bits(bits), f16_to_f32(h));
+        let same = got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan());
+        (!same).then_some((h, got, want))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,5 +233,35 @@ mod tests {
         assert_eq!(back[1], 1.0);
         assert_eq!(back[2], -2.5);
         assert!(back[5].is_infinite());
+    }
+
+    #[test]
+    fn a_wrong_half_conversion_is_found() {
+        let exact: Vec<u32> = (0..=u16::MAX).map(|h| f16_to_f32(h).to_bits()).collect();
+        assert_eq!(first_wrong_half(&exact), None);
+        // A GPU that flushes subnormal halves to zero: 0x0001 is the first it gets wrong.
+        let flushed: Vec<u32> = (0..=u16::MAX)
+            .map(|h| {
+                if h & 0x7C00 == 0 {
+                    0
+                } else {
+                    f16_to_f32(h).to_bits()
+                }
+            })
+            .collect();
+        let (h, got, want) = first_wrong_half(&flushed).unwrap();
+        assert_eq!((h, got), (0x0001, 0.0));
+        assert_eq!(want, f16_to_f32(1));
+        // Negative zero is not zero, and one NaN is as good as another.
+        let mut signless = exact.clone();
+        signless[0x8000] = 0;
+        assert_eq!(first_wrong_half(&signless).map(|w| w.0), Some(0x8000));
+        let mut other_nan = exact.clone();
+        other_nan[0x7C01] = f32::NAN.to_bits() | 5;
+        assert_eq!(first_wrong_half(&other_nan), None);
+        // One wrong in the last place, at the very end.
+        let mut last = exact;
+        last[0xFBFF] ^= 1;
+        assert_eq!(first_wrong_half(&last).map(|w| w.0), Some(0xFBFF));
     }
 }

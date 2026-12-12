@@ -462,6 +462,86 @@ pub fn long_contexts_and_wide_rows<D: Device>() {
     }
 }
 
+/// Contexts long enough for the attention kernels to cut them into several segments: a prompt
+/// fed in one batch, decode steps over it, and a batch whose rows have a long and a short
+/// context, where the short one's later segments are empty. Heads of 16 elements and of 64,
+/// half-float and float pools, blocks of 16 and 32 tokens. With room for 1,024 tokens a
+/// batch, a GPU backend's buffer of partial results holds every segment of the prompt's 602
+/// tokens; with room for 608 it does not, and the kernels are called twice a layer, the
+/// second time from a token that is not the batch's first.
+pub fn long_contexts_are_attended_in_segments<D: Device>() {
+    const MOST: usize = 1024;
+    let small = TinySpec {
+        max_positions: MOST as u32,
+        ..TinySpec::small(ModelArch::Qwen25, Dtype::Q8_0)
+    };
+    let wide_heads = TinySpec {
+        hidden: 256,
+        inter: 512,
+        heads: 4,
+        kv_heads: 2,
+        vocab: 48,
+        ..small.clone()
+    };
+    for (spec, block_tokens, kv_dtype, max_batch_tokens) in [
+        (small.clone(), 16, KvDtype::F16, MOST),
+        (small, 32, KvDtype::F32, 608),
+        (wide_heads.clone(), 32, KvDtype::F16, 608),
+        (wide_heads, 16, KvDtype::F32, MOST),
+    ] {
+        let model = write_gguf(&spec);
+        let opts = BackendOptions {
+            max_batch_tokens,
+            max_context: MOST,
+            ..options(block_tokens, kv_dtype)
+        };
+        let mut twin = Twin::<D>::new(&model, opts, 2);
+        let mut rng = Rng::new(57);
+        // 601 tokens in one batch, then decode steps one token at a time.
+        let long = rng.tokens(602, spec.vocab);
+        twin.prompt_and_decode(0, &long, 3);
+        // A second, short sequence; then both decode in one batch.
+        let short = rng.tokens(21, spec.vocab);
+        twin.step(&[(1, &short[..20], false)]);
+        let mut next = twin.step(&[(0, &long[..1], true), (1, &short[20..], true)]);
+        for _ in 0..3 {
+            next = twin.step(&[(0, &next[..1], true), (1, &next[1..], true)]);
+        }
+        // A second long stretch for the short sequence, while the long one decodes.
+        let more = rng.tokens(300, spec.vocab);
+        twin.step(&[(1, &more, false), (0, &next[..1], true)]);
+        assert_eq!(twin.cpu_seqs[0].tokens.len(), 602 + 3 + 4 + 1);
+        assert_eq!(twin.cpu_seqs[1].tokens.len(), 21 + 3 + 300);
+        twin.report();
+    }
+}
+
+/// A context of more segments than a batch of one token brings room for: a GPU backend's
+/// buffer of partial results holds eight (token, segment) pairs for every token of its
+/// largest batch, and one whole context of the longest kind at least. Here the largest batch
+/// is one token and a context grows to 580, ten segments of 64 positions.
+pub fn a_context_of_more_segments_than_a_small_batch_brings<D: Device>() {
+    const LONG: usize = 580;
+    let spec = TinySpec {
+        max_positions: 1024,
+        ..TinySpec::small(ModelArch::Qwen25, Dtype::Q8_0)
+    };
+    let model = write_gguf(&spec);
+    let opts = BackendOptions {
+        max_batch_tokens: 1,
+        max_batch_rows: 1,
+        max_context: 1024,
+        ..options(32, KvDtype::F32)
+    };
+    let mut twin = Twin::<D>::new(&model, opts, 1);
+    let prompt = Rng::new(73).tokens(LONG, spec.vocab);
+    for token in prompt.chunks(1) {
+        twin.step(&[(0, token, true)]);
+    }
+    assert_eq!(twin.cpu_seqs[0].tokens.len(), LONG);
+    twin.report();
+}
+
 /// Rows that are not whole chunks of columns, which only the plain formats can have: rows of
 /// 80 and 112 (a chunk of 64 and sixteen columns more) and of 48 and 72 (a chunk that ends
 /// inside its second half, and eight columns of a second chunk). The prompt of 41 tokens is a
@@ -906,6 +986,8 @@ macro_rules! parity_tests {
             kv_element_types_and_block_sizes,
             safetensors_models_and_tied_output,
             long_contexts_and_wide_rows,
+            long_contexts_are_attended_in_segments,
+            a_context_of_more_segments_than_a_small_batch_brings,
             rows_that_end_inside_a_chunk,
             mixed_batches_of_prefill_and_decode_rows,
             several_decode_rows_of_one_sequence,

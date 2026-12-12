@@ -2,7 +2,7 @@
 //! command buffer per batch.
 
 use super::NAME;
-use crate::f16::f16_to_f32;
+use crate::f16::first_wrong_half;
 use engine_core::{EngineError, Result};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
@@ -121,17 +121,6 @@ pub(super) struct Gpu {
 unsafe impl Send for Gpu {}
 // SAFETY: as above.
 unsafe impl Sync for Gpu {}
-
-/// The first half float whose conversion in `floats` (the bits of a float for each of the
-/// 65,536 halves, in order) is not the exact one: the half, what it was converted to, and what
-/// it is. Any NaN stands for any other.
-fn first_wrong_half(floats: &[u32]) -> Option<(u16, f32, f32)> {
-    (0..=u16::MAX).zip(floats).find_map(|(h, &bits)| {
-        let (got, want) = (f32::from_bits(bits), f16_to_f32(h));
-        let same = got.to_bits() == want.to_bits() || (got.is_nan() && want.is_nan());
-        (!same).then_some((h, got, want))
-    })
-}
 
 impl Gpu {
     /// The system's default GPU with the engine's kernels compiled.
@@ -527,36 +516,6 @@ mod tests {
     /// What the kernels rely on, measured on this GPU: the integer half decoder is exact for
     /// all 65,536 patterns, the GPU's own half-to-float conversion agrees with it, and its
     /// float-to-half conversion rounds to nearest, ties to even, like the host's.
-    #[test]
-    fn a_wrong_half_conversion_is_found() {
-        let exact: Vec<u32> = (0..=u16::MAX).map(|h| f16_to_f32(h).to_bits()).collect();
-        assert_eq!(first_wrong_half(&exact), None);
-        // A GPU that flushes subnormal halves to zero: 0x0001 is the first it gets wrong.
-        let flushed: Vec<u32> = (0..=u16::MAX)
-            .map(|h| {
-                if h & 0x7C00 == 0 {
-                    0
-                } else {
-                    f16_to_f32(h).to_bits()
-                }
-            })
-            .collect();
-        let (h, got, want) = first_wrong_half(&flushed).unwrap();
-        assert_eq!((h, got), (0x0001, 0.0));
-        assert_eq!(want, f16_to_f32(1));
-        // Negative zero is not zero, and one NaN is as good as another.
-        let mut signless = exact.clone();
-        signless[0x8000] = 0;
-        assert_eq!(first_wrong_half(&signless).map(|w| w.0), Some(0x8000));
-        let mut other_nan = exact.clone();
-        other_nan[0x7C01] = f32::NAN.to_bits() | 5;
-        assert_eq!(first_wrong_half(&other_nan), None);
-        // One wrong in the last place, at the very end.
-        let mut last = exact;
-        last[0xFBFF] ^= 1;
-        assert_eq!(first_wrong_half(&last).map(|w| w.0), Some(0xFBFF));
-    }
-
     #[test]
     fn half_floats_convert_on_the_gpu_as_they_do_on_the_host() {
         let gpu = Gpu::new().unwrap();

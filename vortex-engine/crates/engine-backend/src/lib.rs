@@ -38,6 +38,7 @@ pub mod kv;
 pub mod metal;
 pub mod model;
 pub mod rope;
+mod segments;
 pub mod vulkan;
 
 pub use kv::{HostKvStore, KvDtype, KvLayout, SharedPool};
