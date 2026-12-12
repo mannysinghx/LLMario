@@ -42,7 +42,7 @@ pub const ENGINE_OPTS: &[Opt] = &[
         "threads",
         "N",
         "CPU backend only: threads a batch is computed on (default: the performance cores on \
-         Apple Silicon, elsewhere the processors this process may use); with --backend auto \
+         Apple Silicon, elsewhere one fewer than the processors this process may use); with --backend auto \
          it matters only if no GPU can be used",
     ),
     opt(

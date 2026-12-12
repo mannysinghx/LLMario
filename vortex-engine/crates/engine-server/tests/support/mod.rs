@@ -212,6 +212,9 @@ impl TestServer {
             kv_file_bytes: u64::from(opts.file_blocks) * slot,
             // The platform's own way is `io_uring` on Linux, which the CI container forbids.
             io_engine: IoEngineKind::ThreadPool,
+            // Tests run many servers at once, each with its own engine: two threads each,
+            // not one for every processor.
+            cpu_threads: Some(2),
             ..LaunchOptions::default()
         };
         let (state, info) = engine_server::open(&setup, &opts.cfg, launch).unwrap();

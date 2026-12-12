@@ -12,8 +12,10 @@
 //! token) each computed by the same code in the same order as on one thread: the results are
 //! the same bits for every number of threads.
 //!
-//! An idle thread first spins for [`SPIN`], because the next piece of work of a batch follows
-//! within microseconds, and then parks until it is woken.
+//! An idle thread first looks for new work for [`SPIN`], because the next piece of work of a
+//! batch follows within microseconds, and then parks until it is woken. While it looks it
+//! gives its processor to any thread that is ready to run (`yield_now`), which is what keeps
+//! a waiting thread of this backend from holding up the engine's other threads.
 
 use std::cell::UnsafeCell;
 use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
@@ -90,7 +92,7 @@ impl Shared {
                     break now;
                 }
                 if Instant::now() < spin_until {
-                    std::hint::spin_loop();
+                    thread::yield_now();
                 } else {
                     thread::park();
                     // Woken for work, or spuriously: look again, and briefly.
@@ -127,7 +129,7 @@ impl Shared {
         let spin_until = Instant::now() + SPIN;
         while self.busy.load(Ordering::SeqCst) != 0 {
             if Instant::now() < spin_until {
-                std::hint::spin_loop();
+                thread::yield_now();
             } else {
                 // The thread that brings `busy` to 0 unparks this one; a wake-up that came
                 // before the park makes the park return at once.
@@ -276,7 +278,11 @@ impl Drop for Workers {
 
 /// The number of threads the CPU backend uses when none is asked for: the performance cores
 /// on Apple Silicon (the efficiency cores are several times slower, and a part given to one
-/// holds up the rest), and elsewhere what the operating system lets this process use.
+/// holds up the rest), and elsewhere one fewer than the processors the operating system lets
+/// this process use, and at least one. The one left is for the rest of the engine: the
+/// control thread, the cache's I/O and the server's threads have to run while a batch is
+/// computed, and with a thread of this backend on every processor they wait for one (seen on
+/// Linux: a request's cancellation arrived after the engine had computed all its tokens).
 pub fn default_threads() -> usize {
     #[cfg(target_os = "macos")]
     {
@@ -297,7 +303,10 @@ pub fn default_threads() -> usize {
             return cores as usize;
         }
     }
-    thread::available_parallelism().map_or(1, usize::from)
+    thread::available_parallelism()
+        .map_or(1, usize::from)
+        .saturating_sub(1)
+        .max(1)
 }
 
 /// A slice that the parts of one piece of work write disjoint places of.
@@ -543,5 +552,14 @@ mod tests {
         // Every started thread held a reference; all have ended.
         assert_eq!(Arc::strong_count(&shared), 1);
         assert!(default_threads() >= 1);
+        // Off Apple Silicon one processor is left for the engine's other threads.
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            default_threads(),
+            thread::available_parallelism()
+                .map_or(1, usize::from)
+                .max(2)
+                - 1
+        );
     }
 }
