@@ -235,3 +235,53 @@ fn nan_logits_are_an_error() {
         .unwrap_err();
     assert!(err.to_string().contains("logit 0 is NaN"), "{err}");
 }
+
+/// A split GGUF set is read by `engine-weights`, but every backend addresses a matrix as an
+/// offset into one mapped file, so the loader refuses the set by name instead of reading
+/// weights from the wrong file.
+#[test]
+fn a_split_set_is_refused_by_the_loader() {
+    let plain = write_gguf_with(&small(), &GgufExtras::default());
+    let tensors = engine_weights::GgufFile::open(&plain.path)
+        .unwrap()
+        .entries()
+        .len() as u32;
+    // Every tensor in the first part; the second part holds none.
+    let first_part = write_gguf_with(
+        &small(),
+        &GgufExtras {
+            u32_meta: vec![
+                ("split.no".into(), 0),
+                ("split.count".into(), 2),
+                ("split.tensors.count".into(), tensors),
+            ],
+            ..GgufExtras::default()
+        },
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let first = dir.path().join("Tiny-00001-of-00002.gguf");
+    std::fs::copy(&first_part.path, &first).unwrap();
+    let mut second = b"GGUF".to_vec();
+    second.extend_from_slice(&3u32.to_le_bytes());
+    second.extend_from_slice(&0u64.to_le_bytes());
+    second.extend_from_slice(&2u64.to_le_bytes());
+    for (key, value) in [("split.no", 1u32), ("split.count", 2)] {
+        second.extend_from_slice(&(key.len() as u64).to_le_bytes());
+        second.extend_from_slice(key.as_bytes());
+        second.extend_from_slice(&4u32.to_le_bytes());
+        second.extend_from_slice(&value.to_le_bytes());
+    }
+    std::fs::write(dir.path().join("Tiny-00002-of-00002.gguf"), second).unwrap();
+
+    // The reader opens the set...
+    assert_eq!(
+        engine_weights::GgufFile::open(&first).unwrap().part_count(),
+        2
+    );
+    // ...and the loader refuses it.
+    let text = ModelWeights::open(&first).unwrap_err().to_string();
+    assert!(
+        text.contains("split GGUF set of 2 files") && text.contains("do not run split sets"),
+        "{text}"
+    );
+}

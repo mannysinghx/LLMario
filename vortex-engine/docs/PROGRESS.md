@@ -10,6 +10,27 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-13, model support stage 1 done (branch `claude/vortex-model-support`, from
+  8bf82d0; committed locally, not pushed, CI not yet run).** What it adds:
+  - `engine-weights` opens split GGUF sets from their first part (`-00001-of-0000N.gguf`):
+    `TensorEntry`/`TensorView`/`ExpertSlice` record the part; a missing, mismatched or later
+    part, a duplicate tensor or a wrong `split.tensors.count` is refused by name
+    (`tests/split_set.rs`, 10 tests).
+  - The CPU decoder reads Q5_K and IQ4_NL. Checked bit-identical to llama.cpp b13132's ggml
+    on 21,504 values of real Qwen4 rows (`tests/dequant_reference.rs`, ignored by default;
+    `scripts/dequant-reference.c` writes its data and says how). A deliberate bug in the Q5_K
+    high bit made it fail (3,094 values). `SUPPORTED_WEIGHT_DTYPES` is unchanged: Metal and
+    Vulkan have no kernels for them yet.
+  - `engine-core::qwen4::Qwen4Config` reads `qwen4exp` with llama.cpp's checks (7 tests on the
+    real 35B metadata and 27 refusals). `ModelConfig::from_gguf` refuses `qwen4exp` naming
+    stage 4; `ModelWeights` refuses split sets (backends address one mapping).
+  - `vortex inspect --model FILE [--tensors]`: parts, configuration, formats, tensor table
+    with offsets, and the loader's verdict. On the real Qwen4 set: 0.47 s, 39 MB footprint,
+    912 tensors in 2 parts, 30 delta-net + 10 attention layers, "runs: no" naming stage 4.
+  - Checks on the working tree: fmt clean, clippy `-D warnings` clean, `cargo test
+    --workspace` 340 passed, 0 failed, 35 ignored.
+  - Next: the local CI scripts on the commit and one push, on the owner's OK; stage 2 only
+    when asked.
 - **2026-12-13, model support plan:** the Qwen4 plan of 2026-12-12 (ac5d364) was rewritten
   around shared building blocks with Qwen4 first ([MODEL_SUPPORT_PLAN.md](MODEL_SUPPORT_PLAN.md),
   finding 22). The same day it gained capability targets against Ollama and Unsloth

@@ -32,7 +32,9 @@ pub struct TensorEntry {
     /// Dimensions, outermost first (the safetensors and NumPy order). GGUF stores them innermost
     /// first; the GGUF reader reverses them.
     pub shape: Vec<u64>,
-    /// Absolute offset of the first byte in the file.
+    /// Which file of a split set holds the tensor: 0 for a model in one file.
+    pub part: u32,
+    /// Absolute offset of the first byte in that file.
     pub offset: u64,
     /// Length in bytes.
     pub len: u64,
@@ -53,12 +55,15 @@ pub struct TensorView<'a> {
     pub shape: &'a [u64],
     /// Little-endian tensor bytes: a slice of the memory-mapped file, not a copy.
     pub data: &'a [u8],
-    /// Absolute offset of `data` in the file.
+    /// Which file of a split set `data` is in: 0 for a model in one file.
+    pub part: u32,
+    /// Absolute offset of `data` in that file.
     pub file_offset: u64,
 }
 
-/// Builds the view for `entry` over `mapping`. Readers validate every entry against the mapping
-/// length when they open a file, so the slice is always in range.
+/// Builds the view for `entry` over `mapping`, the mapping of the file (or part) that holds it.
+/// Readers validate every entry against its mapping's length when they open a file, so the slice
+/// is always in range.
 fn view<'a>(entry: &'a TensorEntry, mapping: &'a [u8]) -> TensorView<'a> {
     let start = entry.offset as usize;
     TensorView {
@@ -66,6 +71,7 @@ fn view<'a>(entry: &'a TensorEntry, mapping: &'a [u8]) -> TensorView<'a> {
         dtype: entry.dtype,
         shape: &entry.shape,
         data: &mapping[start..start + entry.len as usize],
+        part: entry.part,
         file_offset: entry.offset,
     }
 }

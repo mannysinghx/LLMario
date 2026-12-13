@@ -13,7 +13,7 @@
 //! - Rotary-embedding variants the forward pass does not implement: a GGUF with
 //!   `rope_freqs.weight` (Llama-3.1 frequency factors), a `rope.scaling.type` other than `none`,
 //!   or a `rope.dimension_count` that is not the head dimension.
-//! - A model split over several safetensors files.
+//! - A model split over several safetensors files, or a split GGUF set.
 
 use crate::dequant::{dequantize_row, weight_dtype_supported};
 use engine_core::{EngineError, GgufMetadata, ModelArch, ModelConfig, Result};
@@ -187,6 +187,17 @@ impl ModelWeights {
     pub fn from_gguf(file: GgufFile) -> Result<ModelWeights> {
         let config = ModelConfig::from_gguf(&file)?;
         let arch = config.arch.id();
+        // Every backend addresses a matrix as an offset into one mapped file
+        // (`Matrix::offset`, `file_bytes`), so a model whose tensors are spread over several
+        // files is refused here rather than read from the wrong file.
+        if file.part_count() > 1 {
+            return Err(EngineError::Unsupported(format!(
+                "{} is a split GGUF set of {} files; the reader opens it, but the backends \
+                 address weights in one file and do not run split sets yet",
+                file.path().display(),
+                file.part_count()
+            )));
+        }
         if file.has_tensor("rope_freqs.weight") {
             return Err(EngineError::Unsupported(
                 "the model has `rope_freqs.weight` (rotary frequency factors, as Llama-3.1 \

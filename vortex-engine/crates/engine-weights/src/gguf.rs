@@ -5,16 +5,29 @@
 //! offset), padding to `general.alignment` (32 unless the metadata says otherwise), then the
 //! tensor data. A tensor info's offset is relative to the start of the data section.
 //!
-//! Ported from this repository's existing reader (`crates/engine/formats/src/gguf.rs`), with two
-//! differences: tensor shapes are reported outermost dimension first, and a split set
-//! (`split.count` > 1) is refused instead of opened, because nothing in this engine reads one
-//! yet.
+//! Ported from this repository's existing reader (`crates/engine/formats/src/gguf.rs`), with
+//! tensor shapes reported outermost dimension first.
+//!
+//! # Split sets
+//!
+//! llama.cpp's `llama-gguf-split` cuts a large model into parts named
+//! `<prefix>-00001-of-0000N.gguf` … `<prefix>-0000N-of-0000N.gguf`. Every part is a complete GGUF
+//! file with its own header and data section. The first part carries all the metadata. Each part
+//! has `split.no` (its index, from 0), `split.count` (N), and in the first,
+//! `split.tensors.count` (the tensors of all parts together). [`GgufFile::open`] on the first
+//! part opens the whole set: it finds the other parts by name, maps each one, and checks that
+//! the numbering, the counts and the tensor names agree. Every tensor records which part holds
+//! it ([`TensorEntry::part`]). Opening another part than the first is an error that names the
+//! first.
 
 use crate::{Dtype, TensorEntry, TensorView, map_file, view};
 use engine_core::{EngineError, GgufMetadata, Result};
 use memmap2::Mmap;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+
+/// Most parts a split set may have: llama.cpp numbers them with five digits.
+const MAX_SPLIT_PARTS: u64 = 99_999;
 
 const FORMAT: &str = "GGUF";
 const MAGIC: &[u8; 4] = b"GGUF";
@@ -307,37 +320,147 @@ fn parse_header(buf: &[u8]) -> Result<Header> {
     })
 }
 
-/// A memory-mapped GGUF model file.
-pub struct GgufFile {
+/// One mapped file of a model: the whole model, or one part of a split set.
+struct Part {
     path: PathBuf,
     mmap: Mmap,
-    version: u32,
     alignment: u64,
     data_offset: u64,
+}
+
+/// A memory-mapped GGUF model: one file, or every part of a split set.
+pub struct GgufFile {
+    /// Part 0 is the file that was opened and holds the metadata.
+    parts: Vec<Part>,
+    version: u32,
     metadata: BTreeMap<String, MetaValue>,
     entries: Vec<TensorEntry>,
     by_name: HashMap<String, usize>,
 }
 
+/// A split-set key of part `path`, as an integer.
+fn split_key(header: &Header, key: &str, path: &Path) -> Result<Option<u64>> {
+    match header.metadata.get(key) {
+        None => Ok(None),
+        Some(v) => v.as_u64().map(Some).ok_or_else(|| {
+            bad(format!(
+                "{}: `{key}` is not a non-negative integer",
+                path.display()
+            ))
+        }),
+    }
+}
+
+/// The paths of every part of the split set whose first part is `first`, in order. The name must
+/// follow llama.cpp's pattern, `<prefix>-00001-of-<count>.gguf` with five-digit numbers.
+fn part_paths(first: &Path, count: u64) -> Result<Vec<PathBuf>> {
+    let name = first.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let expected_tail = format!("-00001-of-{count:05}.gguf");
+    let Some(prefix) = name.strip_suffix(&expected_tail) else {
+        return Err(EngineError::Unsupported(format!(
+            "{} is the first part of a split set of {count}, but its name does not end in \
+             `{expected_tail}`, so the other parts cannot be found",
+            first.display()
+        )));
+    };
+    let dir = first.parent().unwrap_or(Path::new(""));
+    Ok((1..=count)
+        .map(|i| dir.join(format!("{prefix}-{i:05}-of-{count:05}.gguf")))
+        .collect())
+}
+
 impl GgufFile {
-    /// Maps the file and parses its header. No tensor data is read.
+    /// Maps the file and parses its header, and for the first part of a split set, every other
+    /// part too. No tensor data is read.
     pub fn open(path: &Path) -> Result<GgufFile> {
         let mmap = map_file(path, FORMAT)?;
         let header = parse_header(&mmap)?;
-        let split_count = header
-            .metadata
-            .get("split.count")
-            .and_then(MetaValue::as_u64);
-        if split_count.is_some_and(|n| n > 1) {
-            return Err(EngineError::Unsupported(format!(
-                "{} is one part of a split GGUF set; split sets are not read yet",
+        let count = split_key(&header, "split.count", path)?.unwrap_or(1);
+        if count == 0 || count > MAX_SPLIT_PARTS {
+            return Err(bad(format!("{}: `split.count` = {count}", path.display())));
+        }
+        let number = split_key(&header, "split.no", path)?.unwrap_or(0);
+        if number >= count {
+            return Err(bad(format!(
+                "{}: `split.no` = {number}, but `split.count` = {count}",
                 path.display()
             )));
         }
+        if number != 0 {
+            let first = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .and_then(|n| {
+                    let tail = format!("-{:05}-of-{count:05}.gguf", number + 1);
+                    n.strip_suffix(&tail)
+                        .map(|prefix| format!("{prefix}-00001-of-{count:05}.gguf"))
+                })
+                .unwrap_or_else(|| "the part with `split.no` = 0".to_owned());
+            return Err(EngineError::Unsupported(format!(
+                "{} is part {} of a split set of {count}; open the first part, {first}",
+                path.display(),
+                number + 1
+            )));
+        }
 
+        let mut set = GgufFile {
+            parts: Vec::with_capacity(count as usize),
+            version: header.version,
+            metadata: BTreeMap::new(),
+            entries: Vec::with_capacity(header.tensors.len()),
+            by_name: HashMap::with_capacity(header.tensors.len()),
+        };
+        if count == 1 {
+            set.add_part(path.to_path_buf(), mmap, header)?;
+            return Ok(set);
+        }
+
+        let declared = split_key(&header, "split.tensors.count", path)?.ok_or_else(|| {
+            bad(format!(
+                "{} is the first part of a split set of {count} but has no \
+                 `split.tensors.count`",
+                path.display()
+            ))
+        })?;
+        let paths = part_paths(path, count)?;
+        set.add_part(path.to_path_buf(), mmap, header)?;
+        for (i, part_path) in paths.into_iter().enumerate().skip(1) {
+            if !part_path.exists() {
+                return Err(EngineError::Unsupported(format!(
+                    "part {} of {count} of the split set is missing: {}",
+                    i + 1,
+                    part_path.display()
+                )));
+            }
+            let part_map = map_file(&part_path, FORMAT)?;
+            let part_header = parse_header(&part_map)?;
+            let part_count = split_key(&part_header, "split.count", &part_path)?;
+            let part_number = split_key(&part_header, "split.no", &part_path)?;
+            if part_count != Some(count) || part_number != Some(i as u64) {
+                return Err(bad(format!(
+                    "{} should be part {} of {count} (`split.no` = {i}, `split.count` = \
+                     {count}), but says `split.no` = {part_number:?}, `split.count` = \
+                     {part_count:?}",
+                    part_path.display(),
+                    i + 1
+                )));
+            }
+            set.add_part(part_path, part_map, part_header)?;
+        }
+        if set.entries.len() as u64 != declared {
+            return Err(bad(format!(
+                "{}: `split.tensors.count` = {declared}, but the {count} parts hold {} tensors",
+                path.display(),
+                set.entries.len()
+            )));
+        }
+        Ok(set)
+    }
+
+    /// Adds one mapped file and its tensors. The first part's metadata becomes the model's.
+    fn add_part(&mut self, path: PathBuf, mmap: Mmap, header: Header) -> Result<()> {
+        let part = self.parts.len() as u32;
         let file_len = mmap.len() as u64;
-        let mut entries = Vec::with_capacity(header.tensors.len());
-        let mut by_name = HashMap::with_capacity(header.tensors.len());
         for t in header.tensors {
             let offset = header.data_offset.checked_add(t.rel_offset);
             let end = offset.and_then(|o| o.checked_add(t.len));
@@ -346,58 +469,88 @@ impl GgufFile {
             };
             if end > file_len {
                 return Err(bad(format!(
-                    "tensor `{}` ends at byte {end}, past the end of the file ({file_len} bytes)",
-                    t.name
+                    "tensor `{}` ends at byte {end}, past the end of the file {} ({file_len} bytes)",
+                    t.name,
+                    path.display()
                 )));
             }
-            if by_name.insert(t.name.clone(), entries.len()).is_some() {
+            if self
+                .by_name
+                .insert(t.name.clone(), self.entries.len())
+                .is_some()
+            {
                 return Err(bad(format!("duplicate tensor `{}`", t.name)));
             }
-            entries.push(TensorEntry {
+            self.entries.push(TensorEntry {
                 name: t.name,
                 dtype: t.dtype,
                 shape: t.shape,
+                part,
                 offset,
                 len: t.len,
             });
         }
-        Ok(GgufFile {
-            path: path.to_path_buf(),
+        if part == 0 {
+            self.metadata = header.metadata;
+        }
+        self.parts.push(Part {
+            path,
             mmap,
-            version: header.version,
             alignment: header.alignment,
             data_offset: header.data_offset,
-            metadata: header.metadata,
-            entries,
-            by_name,
-        })
+        });
+        Ok(())
     }
 
+    /// The file that was opened (the first part of a split set).
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.parts[0].path
     }
 
     pub fn version(&self) -> u32 {
         self.version
     }
 
-    /// Alignment of tensor data within the data section, in bytes.
+    /// Alignment of tensor data within the first part's data section, in bytes.
     pub fn alignment(&self) -> u64 {
-        self.alignment
+        self.parts[0].alignment
     }
 
-    /// Absolute offset of the data section.
+    /// Absolute offset of the first part's data section.
     pub fn data_offset(&self) -> u64 {
-        self.data_offset
+        self.parts[0].data_offset
     }
 
+    /// Length of the first part.
     pub fn file_len(&self) -> u64 {
-        self.mmap.len() as u64
+        self.parts[0].mmap.len() as u64
     }
 
-    /// The whole mapped file.
+    /// The whole mapped first part. For a model in one file, that is the whole model, and
+    /// [`TensorEntry::offset`] indexes it. For a split set, a tensor's bytes are in the part
+    /// [`TensorEntry::part`] names: use [`GgufFile::part_bytes`] or [`TensorView::data`].
     pub fn as_bytes(&self) -> &[u8] {
-        &self.mmap
+        &self.parts[0].mmap
+    }
+
+    /// Number of files: 1, or the parts of a split set.
+    pub fn part_count(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// The path of part `part`. `None` if out of range.
+    pub fn part_path(&self, part: usize) -> Option<&Path> {
+        self.parts.get(part).map(|p| p.path.as_path())
+    }
+
+    /// The whole mapped part `part`. `None` if out of range.
+    pub fn part_bytes(&self, part: usize) -> Option<&[u8]> {
+        self.parts.get(part).map(|p| &p.mmap[..])
+    }
+
+    /// Total bytes of every part.
+    pub fn total_len(&self) -> u64 {
+        self.parts.iter().map(|p| p.mmap.len() as u64).sum()
     }
 
     pub fn metadata(&self) -> &BTreeMap<String, MetaValue> {
@@ -415,11 +568,15 @@ impl GgufFile {
 
     pub fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
         let &i = self.by_name.get(name)?;
-        Some(view(&self.entries[i], &self.mmap))
+        Some(self.view(&self.entries[i]))
     }
 
     pub fn tensors(&self) -> impl Iterator<Item = TensorView<'_>> {
-        self.entries.iter().map(|e| view(e, &self.mmap))
+        self.entries.iter().map(|e| self.view(e))
+    }
+
+    fn view<'a>(&'a self, entry: &'a TensorEntry) -> TensorView<'a> {
+        view(entry, &self.parts[entry.part as usize].mmap)
     }
 }
 
@@ -442,6 +599,22 @@ impl GgufMetadata for GgufFile {
 
     fn has_tensor(&self, name: &str) -> bool {
         self.by_name.contains_key(name)
+    }
+
+    fn meta_u64_array(&self, key: &str) -> Option<Vec<u64>> {
+        self.get(key)?
+            .as_array()?
+            .iter()
+            .map(MetaValue::as_u64)
+            .collect()
+    }
+
+    fn meta_bool_array(&self, key: &str) -> Option<Vec<bool>> {
+        self.get(key)?
+            .as_array()?
+            .iter()
+            .map(MetaValue::as_bool)
+            .collect()
     }
 }
 

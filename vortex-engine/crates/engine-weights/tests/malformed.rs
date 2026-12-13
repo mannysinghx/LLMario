@@ -218,9 +218,16 @@ fn bad_tensor_infos() {
 }
 
 #[test]
-fn split_sets_are_refused_by_name() {
+fn a_split_part_that_cannot_find_its_set_is_refused() {
+    // The first part of a set of 3, but under a name that does not say where parts 2 and 3 are.
+    // (Sets that open, and every other way a set can be wrong, are in `split_set.rs`.)
+    let bytes = one_tensor()
+        .u32("split.count", 3)
+        .u32("split.tensors.count", 3)
+        .build();
+    expect_unsupported(open_gguf(&bytes), "does not end in `-00001-of-00003.gguf`");
     let bytes = one_tensor().u32("split.count", 3).build();
-    expect_unsupported(open_gguf(&bytes), "split GGUF set");
+    expect_format(open_gguf(&bytes), "split.tensors.count");
     assert!(open_gguf(&one_tensor().u32("split.count", 1).build()).is_ok());
 }
 

@@ -81,6 +81,17 @@ pub trait GgufMetadata {
     fn meta_f64(&self, key: &str) -> Option<f64>;
     fn meta_array_len(&self, key: &str) -> Option<usize>;
     fn has_tensor(&self, name: &str) -> bool;
+    /// An array of integers, each of any width and not negative. `None` if the key is absent or
+    /// is not such an array.
+    fn meta_u64_array(&self, key: &str) -> Option<Vec<u64>> {
+        let _ = key;
+        None
+    }
+    /// An array of booleans. `None` if the key is absent or is not such an array.
+    fn meta_bool_array(&self, key: &str) -> Option<Vec<bool>> {
+        let _ = key;
+        None
+    }
 }
 
 #[derive(Deserialize)]
@@ -207,6 +218,13 @@ impl ModelConfig {
             GGUF,
             "general.architecture",
         )?;
+        if arch_id == crate::qwen4::QWEN4_ARCH {
+            return Err(EngineError::Unsupported(format!(
+                "general.architecture `{arch_id}` (Qwen4): its configuration is read (`vortex \
+                 inspect` shows it), but the engine has no forward pass for it yet \
+                 (docs/MODEL_SUPPORT_PLAN.md, stage 4)"
+            )));
+        }
         let arch = ModelArch::from_id(arch_id).ok_or_else(|| {
             EngineError::Unsupported(format!(
                 "general.architecture `{arch_id}` (supported: llama, qwen2)"

@@ -37,7 +37,9 @@ impl ExpertProj {
 /// The byte range of one projection matrix of one expert.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExpertSlice {
-    /// Absolute file offset of the first weight byte.
+    /// Which file of a split set holds the expert ([`TensorEntry::part`]): 0 for one file.
+    pub part: u32,
+    /// Absolute offset of the first weight byte in that file.
     pub offset: u64,
     /// Length of the weights in bytes.
     pub len: u64,
@@ -57,11 +59,16 @@ impl ExpertSlice {
             .and_then(|end| align_up(end, DIRECT_IO_ALIGN))
             .ok_or_else(|| EngineError::Config("expert slice range overflows".into()))?;
         Ok(ExpertSlice {
+            part: 0,
             offset,
             len,
             aligned_offset,
             aligned_len: aligned_end - aligned_offset,
         })
+    }
+
+    fn in_part(self, part: u32) -> ExpertSlice {
+        ExpertSlice { part, ..self }
     }
 
     /// Where the weights start inside a buffer read from `aligned_offset`.
@@ -153,7 +160,7 @@ impl MoeSliceIndex {
                     expert,
                     proj,
                 }) => {
-                    let slice = ExpertSlice::new(entry.offset, entry.len)?;
+                    let slice = ExpertSlice::new(entry.offset, entry.len)?.in_part(entry.part);
                     insert(layer, expert, proj, slice, &entry.name)?;
                 }
                 Some(Parsed::Stacked { layer, proj }) => {
@@ -179,7 +186,7 @@ impl MoeSliceIndex {
                     let per_expert = entry.len / n;
                     for expert in 0..n32 {
                         let offset = entry.offset + u64::from(expert) * per_expert;
-                        let slice = ExpertSlice::new(offset, per_expert)?;
+                        let slice = ExpertSlice::new(offset, per_expert)?.in_part(entry.part);
                         insert(layer, expert, proj, slice, &entry.name)?;
                     }
                 }
@@ -264,6 +271,7 @@ mod tests {
             name: name.into(),
             dtype: Dtype::F32,
             shape: shape.to_vec(),
+            part: 0,
             offset,
             len,
         }

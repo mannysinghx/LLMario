@@ -1,7 +1,8 @@
-//! The `vortex` command line: `vortex serve` and `vortex bench`.
+//! The `vortex` command line: `vortex serve`, `vortex bench` and `vortex inspect`.
 
 mod args;
 mod bench;
+mod inspect;
 mod log;
 mod serve;
 mod setup;
@@ -12,13 +13,17 @@ use std::process::ExitCode;
 const USAGE: &str = "\
 usage: vortex serve --model <FILE> [options]    serve an OpenAI-compatible chat API over HTTP
        vortex bench --model <FILE> [options]    time concurrent requests in this process
-       vortex help [serve|bench]
+       vortex inspect --model <FILE> [--tensors]
+                                                what a .gguf file holds, and whether it runs
+       vortex help [serve|bench|inspect]
        vortex --version";
 
 fn options(command: &str) -> Option<Vec<Opt>> {
     let own = match command {
         "serve" => serve::SERVE_OPTS,
         "bench" => bench::BENCH_OPTS,
+        // Reads a header and starts no engine, so it takes none of the engine options.
+        "inspect" => return Some(inspect::INSPECT_OPTS.to_vec()),
         _ => return None,
     };
     Some([own, setup::ENGINE_OPTS].concat())
@@ -30,7 +35,10 @@ fn help(command: Option<&str>) -> String {
             "usage: vortex {command} --model <FILE> [options]\n\n{}",
             args::describe(&opts)
         ),
-        None => format!("{USAGE}\n\nvortex help serve and vortex help bench list the options."),
+        None => format!(
+            "{USAGE}\n\nvortex help serve, vortex help bench and vortex help inspect list the \
+             options."
+        ),
     }
 }
 
@@ -62,6 +70,7 @@ fn run(mut argv: impl Iterator<Item = String>) -> Result<ExitCode, String> {
     log::install(setup::log_level(&parsed)?);
     match command.as_str() {
         "serve" => serve::run(&parsed),
+        "inspect" => inspect::run(&parsed),
         _ => bench::run(&parsed),
     }
 }
@@ -89,9 +98,12 @@ mod tests {
         assert!(!serve.contains("--requests"));
         let bench = help(Some("bench"));
         assert!(bench.contains("--requests <N>") && bench.contains("--kv-dir <DIR>"));
+        let inspect = help(Some("inspect"));
+        assert!(inspect.contains("--tensors") && !inspect.contains("--backend"));
+        assert!(help(None).contains("vortex inspect"));
         assert_eq!(help(Some("dance")), help(None));
         // No option is declared twice.
-        for command in ["serve", "bench"] {
+        for command in ["serve", "bench", "inspect"] {
             let mut names: Vec<_> = options(command).unwrap().iter().map(|o| o.name).collect();
             let all = names.len();
             names.sort_unstable();
@@ -111,6 +123,21 @@ mod tests {
                 .contains("unknown option `--prot`")
         );
         assert!(line("bench").unwrap_err().contains("`--model` is required"));
+        assert!(
+            line("inspect")
+                .unwrap_err()
+                .contains("`--model` is required")
+        );
+        assert!(
+            line("inspect --model m --backend cpu")
+                .unwrap_err()
+                .contains("unknown option `--backend`")
+        );
+        assert!(
+            line("inspect --model m.bin")
+                .unwrap_err()
+                .contains("reads .gguf files")
+        );
         assert!(
             line("serve --model m --log-level loud")
                 .unwrap_err()

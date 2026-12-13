@@ -82,6 +82,7 @@ impl SafetensorsFile {
                 name,
                 dtype,
                 shape,
+                part: 0,
                 offset,
                 len,
             });

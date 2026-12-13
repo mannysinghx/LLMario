@@ -14,7 +14,9 @@ use crate::f16::f16_to_f32;
 use engine_core::{EngineError, Result};
 use engine_weights::Dtype;
 
-/// The weight formats a matrix may have. Anything else is refused when a model is opened.
+/// The weight formats a matrix may have: every backend has kernels for these. Anything else is
+/// refused when a model is opened. [`dequantize_row`] decodes more formats than this (Q5_K and
+/// IQ4_NL too); a format joins this list once the Metal and Vulkan kernels run it.
 pub const SUPPORTED_WEIGHT_DTYPES: [Dtype; 8] = [
     Dtype::F32,
     Dtype::F16,
@@ -47,6 +49,11 @@ pub fn get_scale_min_k4(j: usize, q: &[u8]) -> (u8, u8) {
         )
     }
 }
+
+/// The 16 values an IQ4_NL code stands for (`kvalues_iq4nl`, llama.cpp `ggml-common.h`).
+const IQ4_NL_VALUES: [i8; 16] = [
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+];
 
 /// Decodes `dst.len()` elements (a whole number of blocks) of `dtype` from `src`.
 pub fn dequantize_row(dtype: Dtype, src: &[u8], dst: &mut [f32]) -> Result<()> {
@@ -137,6 +144,42 @@ pub fn dequantize_row(dtype: Dtype, src: &[u8], dst: &mut [f32]) -> Result<()> {
                 }
             }
         }
+        Dtype::Q5_K => {
+            // d, dmin, scales[12], qh[32], qs[128]: Q4_K's layout with a fifth bit per element.
+            // Sub-block s takes the low nibbles (s even) or high nibbles (s odd) of
+            // qs[32 * (s / 2)..], and bit s of qh[l] for its element l.
+            for (y, blk) in dst.chunks_exact_mut(256).zip(src.chunks_exact(bb)) {
+                let d = f16_at(blk, 0);
+                let dmin = f16_at(blk, 2);
+                let sc = &blk[4..16];
+                let qh = &blk[16..48];
+                let qs = &blk[48..176];
+                for s in 0..8 {
+                    let (scale, min) = get_scale_min_k4(s, sc);
+                    let dl = d * f32::from(scale);
+                    let ml = dmin * f32::from(min);
+                    let chunk = s / 2;
+                    let shift = 4 * (s % 2);
+                    for l in 0..32 {
+                        let low = (qs[chunk * 32 + l] >> shift) & 0xF;
+                        let high = ((qh[l] >> s) & 1) << 4;
+                        y[s * 32 + l] = dl * f32::from(low | high) - ml;
+                    }
+                }
+            }
+        }
+        Dtype::IQ4_NL => {
+            // d, qs[16]: element j < 16 is the low nibble of qs[j], element j + 16 the high one;
+            // a nibble indexes the non-linear table.
+            for (y, blk) in dst.chunks_exact_mut(32).zip(src.chunks_exact(bb)) {
+                let d = f16_at(blk, 0);
+                let qs = &blk[2..18];
+                for j in 0..16 {
+                    y[j] = d * f32::from(IQ4_NL_VALUES[usize::from(qs[j] & 0xF)]);
+                    y[j + 16] = d * f32::from(IQ4_NL_VALUES[usize::from(qs[j] >> 4)]);
+                }
+            }
+        }
         Dtype::Q6_K => {
             // ql[128], qh[64], scales[16] (i8), d
             for (y, blk) in dst.chunks_exact_mut(256).zip(src.chunks_exact(bb)) {
@@ -165,7 +208,8 @@ pub fn dequantize_row(dtype: Dtype, src: &[u8], dst: &mut [f32]) -> Result<()> {
         }
         other => {
             return Err(EngineError::Unsupported(format!(
-                "weight format {other} (supported: f32, f16, bf16, q4_0, q5_0, q8_0, q4_K, q6_K)"
+                "weight format {other} (decoded: f32, f16, bf16, q4_0, q5_0, q8_0, q4_K, q5_K, \
+                 q6_K, iq4_nl)"
             )));
         }
     }
@@ -292,6 +336,76 @@ mod tests {
     }
 
     #[test]
+    fn q5_k_block() {
+        // Q4_K's eight sub-blocks of 32 with 6-bit scales and minimums, and 5-bit codes: the
+        // fifth bit of element l of sub-block s is bit s of qh[l].
+        let (d, dmin) = (0.25f32, 0.03125f32);
+        let scales: [u8; 8] = [3, 63, 18, 1, 44, 27, 9, 50];
+        let mins: [u8; 8] = [7, 0, 61, 33, 12, 63, 2, 40];
+        let code = |s: usize, l: usize| ((s * 9 + l * 7 + 1) % 32) as u8;
+        let mut sc = [0u8; 12];
+        for j in 0..4 {
+            sc[j] = scales[j] | ((scales[j + 4] >> 4) << 6);
+            sc[j + 4] = mins[j] | ((mins[j + 4] >> 4) << 6);
+            sc[j + 8] = (scales[j + 4] & 0xF) | ((mins[j + 4] & 0xF) << 4);
+        }
+        let mut qh = [0u8; 32];
+        let mut qs = [0u8; 128];
+        for s in 0..8 {
+            for l in 0..32 {
+                let c = code(s, l);
+                qs[(s / 2) * 32 + l] |= (c & 0xF) << (4 * (s % 2));
+                qh[l] |= (c >> 4) << s;
+            }
+        }
+        let mut blk = Vec::new();
+        blk.extend_from_slice(&half(d));
+        blk.extend_from_slice(&half(dmin));
+        blk.extend_from_slice(&sc);
+        blk.extend_from_slice(&qh);
+        blk.extend_from_slice(&qs);
+        assert_eq!(blk.len(), 176);
+        let got = decode(Dtype::Q5_K, &blk);
+        for s in 0..8 {
+            for l in 0..32 {
+                let want =
+                    d * f32::from(scales[s]) * f32::from(code(s, l)) - dmin * f32::from(mins[s]);
+                assert_eq!(got[s * 32 + l], want, "sub-block {s}, element {l}");
+            }
+        }
+    }
+
+    #[test]
+    fn iq4_nl_block() {
+        // Every code 0..16 appears in both halves; the table is llama.cpp's `kvalues_iq4nl`.
+        let table = [
+            -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
+        ];
+        let d = 0.0625f32;
+        let code = |i: usize| ((i * 5 + 3) % 16) as u8;
+        let mut blk = half(d).to_vec();
+        for j in 0..16 {
+            blk.push(code(j) | (code(j + 16) << 4));
+        }
+        let got = decode(Dtype::IQ4_NL, &blk);
+        for i in 0..32 {
+            assert_eq!(
+                got[i],
+                d * table[usize::from(code(i))] as f32,
+                "element {i}"
+            );
+        }
+        // Two blocks in a row are decoded independently.
+        let mut two = blk.clone();
+        two.extend_from_slice(&half(-2.0));
+        two.extend_from_slice(&blk[2..]);
+        let got = decode(Dtype::IQ4_NL, &two);
+        for i in 0..32 {
+            assert_eq!(got[32 + i], -2.0 * table[usize::from(code(i))] as f32);
+        }
+    }
+
+    #[test]
     fn q6_k_block() {
         // 16 sub-blocks of 16 elements with a signed 8-bit scale each; 6-bit codes, offset 32.
         let d = 0.03125f32;
@@ -326,10 +440,13 @@ mod tests {
         let mut out = [0.0f32; 32];
         assert!(dequantize_row(Dtype::Q8_0, &[0; 33], &mut out).is_err());
         assert!(dequantize_row(Dtype::Q4_K, &[0; 144], &mut out).is_err());
+        assert!(dequantize_row(Dtype::Q5_K, &[0; 175], &mut [0.0f32; 256]).is_err());
         let mut out = [0.0f32; 256];
-        let err = dequantize_row(Dtype::Q5_K, &[0; 176], &mut out).unwrap_err();
-        assert!(err.to_string().contains("q5_K"), "{err}");
+        let err = dequantize_row(Dtype::IQ4_XS, &[0; 136], &mut out).unwrap_err();
+        assert!(err.to_string().contains("iq4_xs"), "{err}");
+        // Decoded, but not yet run by the GPU kernels, so not a weight format a model may use.
         assert!(!weight_dtype_supported(Dtype::Q5_K));
+        assert!(!weight_dtype_supported(Dtype::IQ4_NL));
         assert!(weight_dtype_supported(Dtype::Q6_K));
     }
 }
