@@ -10,9 +10,9 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
-- **2026-12-12, Qwen4 support started:** plan written ([QWEN4_PLAN.md](QWEN4_PLAN.md),
-  finding 22), committed locally with this record; no code changed. Next: stage 1, on the
-  owner's approval.
+- **2026-12-13, model support plan:** the Qwen4 plan of 2026-12-12 (ac5d364) was rewritten
+  around shared building blocks with Qwen4 first ([MODEL_SUPPORT_PLAN.md](MODEL_SUPPORT_PLAN.md),
+  finding 22); committed locally; no code changed. Next: stage 1, on the owner's approval.
 - Branch `claude/vortex-engine-llm-inference-d56b96`, based on `main` 9664ee1. **Origin has
   Phases 1, 2 and 3 (56f5cbe)**: Phases 1 and 2 (74bff0a) were pushed 2026-12-10 about 22:20
   PST; Phase 3's six commits (badbe74 the CPU reference; 5bc401d the llama.cpp check; 93b3eee
@@ -1979,10 +1979,11 @@ metadata, TLS, tool calling.
     here: 36 GB on a Mac with about 32 GB free would have pushed other programs into swap.
     The kernel work in "After Phase 4: speed" carries over (Qwen4 still multiplies matrices
     and attends); support for the architecture is a project of its own, larger than a phase.
-    **Started 2026-12-12** (owner: "Start Qwen4 support"): the plan, in six stages, is
-    [QWEN4_PLAN.md](QWEN4_PLAN.md), written from llama.cpp b13132's `src/models/qwen4exp.cpp`
-    and the file's header. No engine code changed yet; stage 1 (split sets, Q5_K and IQ4_NL,
-    the `qwen4exp` configuration) waits for the owner's approval.
+    **Started 2026-12-12** (owner: "Start Qwen4 support"), written from llama.cpp b13132's
+    `src/models/qwen4exp.cpp` and the file's header. **Rewritten 2026-12-13** (owner: "Yes,
+    rewrite it") around shared building blocks, Qwen4 first, in nine stages:
+    [MODEL_SUPPORT_PLAN.md](MODEL_SUPPORT_PLAN.md). No engine code changed yet; stage 1
+    (split sets, Q5_K and IQ4_NL, the `qwen4exp` configuration) waits for the owner's approval.
 
 23. **The same bits whatever else is in the batch, or a faster prefill** (medium; found
     2026-12-11 in speed step 2; the owner decides). The Metal backend guarantees that a

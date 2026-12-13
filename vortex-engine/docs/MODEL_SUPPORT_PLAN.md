@@ -1,0 +1,248 @@
+# Model support: building blocks, with Qwen4 first
+
+- **2026-12-12.** The plan was first written as Qwen4 support (owner: "Start Qwen4 support").
+- **2026-12-13.** Rewritten around shared building blocks (owner: "Yes, rewrite it"), so that
+  the work done for Qwen4 serves other model families too.
+
+No engine code has been changed for this plan yet. The owner approves each stage before it
+starts. Finding 22 of [PROGRESS.md](PROGRESS.md) is where this began.
+
+## The idea
+
+A model file holds weights, and the name of a *recipe*: `general.architecture`, such as
+`llama`, `qwen2` or `qwen4exp`. The recipe itself is the order of operations that turns
+weights and words into the next word. It is not in the file. Every engine carries recipes in
+code: llama.cpp b13132 has 193 files under `src/models/`.
+
+vortex-engine has two recipes today: `llama` and `qwen2` (`engine-core/src/arch.rs`).
+
+- **Shared by every model already:** reading files, weight formats, the paged KV cache, the
+  scheduler and the server.
+- **Fixed to one model shape:**
+  - the forward pass assumes every layer is attention followed by a dense SwiGLU, with one
+    residual stream (`LayerWeights` in `engine-backend/src/model.rs`);
+  - each backend (CPU, Metal, Vulkan) hard-codes that shape.
+
+The plan changes that:
+
+- a model becomes a **list of layers built from blocks**;
+- each block is written once per backend and tested once;
+- a recipe becomes a short piece of code that reads the configuration and tensor names and
+  says which blocks each layer uses.
+
+Qwen4 is the first model built this way. It is the hardest one in sight and needs most of the
+blocks, so once it runs, several other families are mostly a matter of writing their recipe.
+
+## The building blocks
+
+The "Used by" column is taken from llama.cpp b13132's recipe files (`src/models/*.cpp`).
+
+| Block | Have it? | Used by (llama.cpp recipe files) |
+|---|---|---|
+| RMS norm, rotary embedding (adjacent or half-split pairs), grouped-query attention, dense SwiGLU, optional biases | Yes | `llama`, `qwen2`, and most others |
+| Partial rotation (only some dimensions of a head rotated); IMRoPE | No | `qwen4exp` (64 of 256 dimensions) and the Qwen3.5/VL family |
+| Query and key RMS norms | No | `qwen3`, `qwen3moe`, `qwen3next`, `qwen35moe`, `gemma3`, `qwen4exp` |
+| Attention with a sigmoid output gate | No | `qwen3next`, `qwen4exp` |
+| Mixture of experts: router, top-k, renormalised weights | No (the loader only indexes expert slices) | `llama` (Mixtral-style files), `qwen3moe`, `qwen3next`, `qwen35moe`, `qwen4exp` |
+| Shared expert with a sigmoid gate | No | `qwen3next`, `qwen35moe`, `qwen4exp` |
+| Gated delta net (linear attention with a per-sequence state and a short causal convolution) | No | `qwen3next`, `qwen35moe`, `qwen4exp` |
+| Hyper-connections (several residual streams, mixed and recombined) | No | `qwen4exp` (and DeepSeek-V4, per llama.cpp's comments) |
+| Hashed n-gram embeddings (PLE) | No | `qwen4exp` |
+| Sparse attention indexer (top-k cells) | No | `qwen4exp` |
+| GELU feed-forward, norms after attention and feed-forward, sliding-window attention | No | `gemma3` |
+
+Pieces that are not blocks but are shared all the same:
+
+| Shared piece | Have it? | Serves |
+|---|---|---|
+| Split GGUF sets | No (refused, `engine-weights/src/gguf.rs:333`) | Any large download; big GGUFs are usually split |
+| Formats Q5_K, IQ4_NL | Named, not decoded (`engine-backend/src/dequant.rs` decodes F32, F16, BF16, Q4_0, Q5_0, Q8_0, Q4_K, Q6_K) | Most "K-quant" and Unsloth files |
+| Tokenizer built from the GGUF vocabulary | No (reads only a Hugging Face `tokenizer.json`) | Nearly every GGUF; most come with no `tokenizer.json` |
+| Chat templates | Two built in, no template engine | Every model has its own Jinja template |
+| Per-sequence recurrent state slots | No | Every model with delta-net (or other recurrent) layers |
+| Parity harness against llama.cpp | For `llama` and `qwen2`, on real files | A tiny random model of *any* recipe, compared with llama.cpp |
+
+## Qwen4 (`qwen4exp`), the first model
+
+**The file.** `/Volumes/ARGUS5/AIPROJECTS/LLMario-models/qwen4-35b-a3b-gguf-ud-q4_k_xl/`
+holds Unsloth's UD-Q4_K_XL, in two parts:
+
+- part 1: 24.7 GB, 911 tensors and all the metadata;
+- part 2: 11.5 GB, one tensor, `per_layer_token_embd.weight`.
+
+The header was read with a reader written for this purpose. It reads no tensor data and is not
+kept in the repository.
+
+**The reference.** llama.cpp b13132's `src/models/qwen4exp.cpp` (1,518 lines, read in full).
+Its build at `/Volumes/ARGUS5/AIPROJECTS/llama.cpp-b13132/build/bin` has `llama-completion`,
+`llama-tokenize` and `llama-perplexity`. As before, llama.cpp is the check, not a dependency.
+
+| | |
+|---|---|
+| Layers | 40 in the trunk. Layer 40 is a next-token-prediction (MTP) block, used only for drafting |
+| Width | 2,048. Vocabulary 248,320. No BOS token; end of sequence is 248,046 |
+| Token mixers | 30 gated-delta-net layers. Every fourth layer (3, 7, …, 39) is full attention: 16 query heads and 2 KV heads of 256, a sigmoid output gate, query and key norms, and IMRoPE on 64 dimensions with base 1e7 |
+| Sparse attention | Each attention layer has an indexer: 4 heads of 128, keys pooled in blocks of 4. Attention is restricted to the top 2,048 cells plus the tail |
+| Delta net | 16 key heads and 32 value heads of 128. A causal convolution of width 4 over 8,192 channels; a 128×128 state per value head; an output norm gated by a sigmoid |
+| Feed-forward | MoE in every layer: 256 experts of width 512, top 8, softmax router, weights renormalised. Plus one shared expert of width 512 |
+| Residual | 4 hyper-connection streams. A final mixer acts as the output norm |
+| PLE (layer 1) | 16 hashed bigram and trigram heads into a 160,003,584-row table, then a gate and a dilated convolution |
+| Formats | F32 (335), Q8_0 (412), Q5_K (65), Q4_K (48), Q6_K (25), BF16 (24), F16 (1), IQ4_NL (2) |
+| Tokenizer | GGUF `gpt2` vocabulary, pre-tokenizer `qwen4`; llama.cpp applies its Qwen3.5 rules with `ignore_merges`. The chat template is Jinja, 11 KB |
+
+**Costs.**
+
+- **Recurrent state:** about 63 MiB per sequence, fixed whatever the context length:
+  - delta-net states: 60 MiB;
+  - convolution tails: 2.9 MiB;
+  - the PLE tail: 288 KiB.
+- **KV cache:** 20 KiB a token in half floats, because only the 10 attention layers keep one.
+- **Weights:** the experts are about 19.5 GB and the PLE table 11.5 GB. A token reads 8 of 256
+  experts per layer, and 16 small rows of the table. So the ≤16 GB goal depends on which
+  experts stay resident (stage 8), not on the file size.
+
+**One consequence for the scheduler.** Two features become unsound for any model with
+recurrent layers, not only Qwen4:
+
+- **Prefix sharing:** reusing cached KV blocks of a shared prompt. A recurrent state cannot
+  resume mid-prompt unless it was saved there.
+- **N-gram speculation:** its rollback truncates the KV, and a recurrent state cannot be
+  truncated.
+
+For such models both features are switched off, with a `tracing::warn!` and a line in
+`/metrics`, until stage 8 saves states at block boundaries.
+
+## Stages
+
+Every stage ends with:
+
+- its tests;
+- `cargo fmt`, `cargo clippy -D warnings` and `cargo test --workspace`;
+- a local commit.
+
+The engine CI script runs before any push, and the push is proposed once, for approval.
+
+### Stage 1: read more files (general)
+
+- **Split sets.** `engine-weights` opens split GGUF sets: the metadata from part 1, the
+  tensors from every part. Parts are found by the `-0000N-of-0000M` name and checked against
+  `split.count` and `split.tensors.count`. An error names any missing or mismatched part.
+- **New formats.** `dequant.rs` decodes Q5_K and IQ4_NL, tested on hand-built blocks and
+  against llama.cpp's own decoding.
+- **Qwen4 configuration.** `engine-core` reads the `qwen4exp` configuration and checks it with
+  llama.cpp's limits.
+- **Done when:**
+  - `vortex` can open the Qwen4 file and print its configuration and tensor table without
+    touching tensor data;
+  - it still refuses to run the model, with an error naming the missing recipe.
+
+### Stage 2: the forward pass as a list of blocks, with no change in output
+
+- **The new description.** `model.rs` describes a model as a list of layers, each a token
+  mixer, a feed-forward and a residual style.
+- **The two old recipes.** `llama` and `qwen2` are rewritten as recipes over the blocks the
+  engine already has.
+- **The backends.** CPU, Metal and Vulkan loop over that list instead of a fixed shape.
+- **Done when:**
+  - every existing test passes, with **bit-identical** logits before and after on the CPU
+    and on each GPU backend;
+  - the speed benchmarks of "After Phase 4: speed" show no regression.
+
+  This is the stage that makes everything after it general. It changes no model's output.
+
+### Stage 3: new blocks on the CPU, and a parity harness for any recipe
+
+- **The parity harness.** It writes a tiny GGUF with random weights for *any* recipe and
+  compares logits, at every prefill and decode step, with llama.cpp b13132 on the same file.
+  The bar is `1e-4` in `f32`.
+- **New CPU blocks, each with a unit test against plain scalar code:**
+  - query and key norms;
+  - partial rotation and IMRoPE;
+  - gated attention;
+  - mixture of experts with a shared expert;
+  - the gated delta net (token by token: exact, not yet fast);
+  - hyper-connections;
+  - PLE.
+- **First proof that the blocks are general.** Two recipes that need nothing beyond these
+  blocks:
+  - `qwen3`: dense, with query and key norms;
+  - `qwen3moe`: experts as well.
+
+  Both pass the parity harness on tiny random models. No real files are needed for them.
+
+### Stage 4: the Qwen4 recipe
+
+- **The recipe.** `qwen4exp` is put together from the stage 3 blocks. The MTP block is not run.
+- **Sparse attention up to 2,048 tokens.** Up to that length, sparse attention should select
+  every visible cell, which would make it the same as dense causal attention. That is my
+  reading of `build_qsa_sel`, **unverified**; the parity test checks it. Longer contexts are
+  refused with an explicit error until stage 6.
+- **Done when:** a tiny random `qwen4exp` with 4 layers (linear, PLE, linear, attention) passes
+  the parity harness.
+
+### Stage 5: serve it (most of this is general)
+
+- **Recurrent-state slots.** One slot per running sequence, allocated at start-up for
+  `max_running` sequences, for any recurrent model.
+- **KV cache.** The paged KV covers only the layers that attend.
+- **Switch-offs.** Prefix sharing and speculation are switched off for recurrent models, as
+  described above.
+- **Tokenizer.** It is built from the GGUF vocabulary and pre-tokenizer name, for any GGUF.
+  It is checked against `llama-tokenize` on a fixed text set: code, CJK, emoji and special
+  tokens.
+- **Chat template.** Qwen4's is added as a built-in template (see decision 3).
+- **The real Qwen4, on the CPU.** Greedy output is compared with `llama-completion` on a few
+  fixed prompts. This maps 36 GB on the 64 GB Mac, so I ask before each run and check memory
+  and swap first.
+- **Done when:** `vortex serve` answers chat requests with Qwen4.
+
+### Stage 6: sparse attention past 2,048 tokens
+
+- **Indexer cache.** Indexer keys are cached per cell, raw and pooled, alongside the KV.
+- **Selection.** Each token's top blocks plus the tail are selected, and attention is
+  restricted to them.
+- **Parity.** The harness is rerun at contexts of 2,000, 2,100 and 8,000 tokens.
+
+### Stage 7: the new blocks on Metal, then Vulkan
+
+- **One kernel set per block,** for every block above that the GPUs lack, and Q5_K and IQ4_NL
+  in the matrix kernels.
+- **Recipes come along for free.** Each recipe runs on a GPU as soon as its blocks do.
+- **Parity.** Against the CPU reference, at the Gate 3 bar.
+
+### Stage 8: memory and speed
+
+- **Memory.** Experts are kept resident by use, with the rest read from NVMe, toward the
+  ≤16 GB goal. This serves every MoE model.
+- **Prefill.** A chunked delta-net prefill.
+- **Prefix reuse.** Recurrent states are saved at block boundaries, so prefix sharing comes
+  back for recurrent models.
+- **Speculation.** Speculation with Qwen4's own MTP head.
+- **Benchmarks.** Against llama.cpp on the same machine.
+
+### Stage 9: more families
+
+Each family is a recipe over existing blocks plus whatever it adds. Each is tested on a tiny
+random model, and then on a real file, which needs a download and so the owner's approval.
+
+- **Blocks already built:**
+  - `qwen3` and `qwen3moe` (recipes from stage 3);
+  - Mixtral-style `llama` files (experts in the existing recipe);
+  - `qwen3next` and `qwen35moe` (delta net and shared expert).
+- **Needs new blocks:**
+  - `gemma3`: GELU feed-forward, post-norms, sliding-window attention.
+  - Others as the owner picks them.
+
+## Open decisions for the owner
+
+1. **Approve stage 1**, the only work proposed now.
+2. **Stage 2 touches all three backends.** It is a restructuring with no change in output, and
+   bit-identical tests prove that. The alternative is to keep the fixed shape and add Qwen4
+   beside it: less work now, and every later model costs more.
+3. **Chat templates.** Either keep writing built-in templates, one per family, or add a Jinja
+   engine, such as the `minijinja` crate (Apache-2.0), that renders any model's own template.
+   The second is not in the specification's approved crate list (§2), so it needs the owner's
+   word.
+4. **Real-model runs in stage 5.** Each one loads 36 GB, and I ask before each.
+5. **Which families come after Qwen4** (stage 9), and the downloads they need.
+6. **Stage 8 order:** memory first (≤16 GB) or speed first.
