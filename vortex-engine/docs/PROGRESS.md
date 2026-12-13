@@ -114,8 +114,10 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   That script does not build `vortex-engine/` (its own workspace); the engine's script
   passed on b97fc3b, the last code commit. The commit after 2464f7b changes documents only.
   A push of this branch triggers no workflow (`ci.yml`, `engine.yml`, `windows.yml` run on
-  `main`, `beta` or pull requests; this branch has none) and deploys nothing. **Not pushed;
-  the push waits for the owner's word.**
+  `main`, `beta` or pull requests; this branch has none) and deploys nothing. **Pushed 2026-12-12
+  17:34 PST** (owner: "Yes, push"): 28 commits, f3fd0d0..39a2121, without force;
+  `git ls-remote` shows the branch at 39a2121 and `main` unchanged at 9664ee1. The record
+  commit after 39a2121 is local and goes out with the next approved push.
 - Nothing uncommitted at this commit. The build image is **attached** (since 2026-12-10 22:59
   PST) and was left attached; `hdiutil detach /Volumes/LLMarioBuild` detaches it.
 
@@ -2176,8 +2178,8 @@ metadata, TLS, tool calling.
    `cargo test --workspace`, the Metal and Vulkan parity tests on MoltenVK and on Mesa, the
    mutation check for the changed code, and the benchmarks again on a free machine (check
    with a scaling test first: slow runs on a busy machine look like a defect).
-   Before any push: both CI scripts on the head, then one push proposal for all the local
-   commits since f3fd0d0.
+   Done 2026-12-12 17:34 PST: everything up to 39a2121 pushed to the branch on origin.
+   Before any later push: both CI scripts on the new head, then one push proposal.
 6. If asked for: an AVX2 or AVX-512 path (finding 13); matrices split across buffers for
    small-limit Vulkan drivers (finding 14).
 
