@@ -644,6 +644,23 @@ fn a_full_queue_answers_429() {
         "messages": user("Long"), "max_tokens": LONG_REPLY, "temperature": 0, "stream": true,
     })
     .to_string();
+    // A 200 means a request is in the engine's queue of one, not that the engine has taken it
+    // from there. Until it has, the next request finds that queue full; so wait for the engine
+    // to take each of the first two, which it has room for.
+    let taken = |count: usize| {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            let metrics = server.state.engine().metrics();
+            if metrics.scheduler.submitted == count as u64 {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the engine never took request {count}: {metrics:?}"
+            );
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
     let mut open = Vec::new();
     let mut refused = 0;
     for _ in 0..8 {
@@ -651,7 +668,12 @@ fn a_full_queue_answers_429() {
         let mut head = [0u8; 12];
         stream.read_exact(&mut head).unwrap();
         match &head[9..12] {
-            b"200" => open.push(stream),
+            b"200" => {
+                open.push(stream);
+                if open.len() <= 2 {
+                    taken(open.len());
+                }
+            }
             b"429" => {
                 let mut rest = Vec::new();
                 stream.read_to_end(&mut rest).unwrap();
@@ -664,12 +686,8 @@ fn a_full_queue_answers_429() {
             other => panic!("status {}", String::from_utf8_lossy(other)),
         }
     }
-    assert!(
-        open.len() >= 3 && refused >= 1,
-        "{} accepted, {refused} refused",
-        open.len()
-    );
-    assert!(open.len() <= 4, "{} accepted", open.len());
+    // The first reply runs for about a second, so no place frees up while these are sent.
+    assert_eq!((open.len(), refused), (3, 5), "accepted and refused");
     drop(open);
     assert!(server.shutdown().is_clean());
 }

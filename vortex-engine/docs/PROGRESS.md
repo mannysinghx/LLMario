@@ -99,7 +99,9 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   Record: `<git common dir>/ci-local/vortex-cc6612535bbed4fe441ceeeb5d3be58bf496e8c0.pass`.
   The commit after it changes documents only. The repository's `scripts/ci-local.sh` has
   not run on the local commits and runs before the push. A third timing-dependent failure, in `a_full_queue_answers_429`, was seen once in 500
-  Linux runs: finding 27, not changed.
+  Linux runs: finding 27, **fixed in the test** (owner, 2026-12-12: "Yes, fix it") in the
+  commit that holds this line, which changes only `tests/http.rs`. Not pushed.
+  `vortex-engine/scripts/ci-local.sh` on it is recorded in the commit after it.
 - Nothing uncommitted at this commit. The build image is **attached** (since 2026-12-10 22:59
   PST) and was left attached; `hdiutil detach /Volumes/LLMarioBuild` detaches it.
 
@@ -1781,12 +1783,12 @@ Linux run above again (148 passed); the benchmark again on a free machine (scali
 
 **Nothing is half-written.** The speed plan's six steps are done and committed locally
 (Metal: 9af1007, 3e901a8, 2ace16f, 9e15322, e2a9a82; Vulkan: ef35195; CPU threads: 1def7c9,
-d73836f). Finding 26's tests are fixed in the commit that holds this line; the working tree is clean there. No server, container or
+d73836f). Findings 26 and 27 are fixed in the tests (cc66125 and the commit that holds this line); the working tree is clean there. No server, container or
 background run of this work is left running.
 
 Next by the owner's earlier choice, **not started and not to be started without the owner's
 word**: Qwen4 support (finding 22). Also the owner's: "What is left on Metal", "What is left
-on the CPU", and findings 24, 25 and 27 below (26 is fixed in the tests).
+on the CPU", and findings 24 and 25 below (26 and 27 are fixed in the tests).
 
 **Phase 4's plan, kept for the record.** (Owner, 2026-12-11:
 "Yes, start Phase 4", on the plan below; the
@@ -2127,6 +2129,18 @@ metadata, TLS, tool calling.
     each of the first two accepted requests, until the engine has taken it. Not changed
     (outside what was asked). Owner decides.
 
+    **Fixed in the test, 2026-12-12** (owner: "Yes, fix it"). The mechanism was confirmed
+    by forcing it: with a temporary 200 ms pause in `Control::take_requests` while a
+    request runs, the old test failed at the same line with "2 accepted, 6 refused"
+    (`engine.rs` restored by `git checkout`). The test now waits (up to 30 s) after each of
+    the first two accepted requests until the engine's published `submitted` counts it, and
+    then requires exactly 3 accepted and 5 refused (it allowed 3 or 4 before); the first
+    reply runs for about a second, so no place frees while the requests are sent. Proved by:
+    the test passes, and passes with the forced pause; the `http` tests 100 times on macOS,
+    0 failed; 500 times on Linux in `vortex-ci-vulkan:1.100.1`, 0 failed (the Linux binary
+    checked to hold the new code); `cargo fmt --check`, clippy clean, `cargo test
+    --workspace` 319 passed, 0 failed, 34 ignored.
+
 ## Next steps, in order
 
 1. Done 2026-12-11 06:25 PST: Phase 3 pushed to the branch on origin (56f5cbe). The record
@@ -2143,7 +2157,7 @@ metadata, TLS, tool calling.
    286 tokens a second against llama.cpp's 330; on Vulkan through MoltenVK about 135 to 150
    and on the CPU about 90 on the short benchmark of "Step 5" and "Step 6". Left, each the
    owner's call and none started: "What is left on Metal"; "What is left on the CPU";
-   finding 23; findings 24, 25 and 27 (26 is fixed); `scripts/bench-llamacpp.py` again for the CPU; then Qwen4
+   finding 23; findings 24 and 25 (26 and 27 are fixed); `scripts/bench-llamacpp.py` again for the CPU; then Qwen4
    support (finding 22), by the owner's choice after the speed work. After each step:
    `cargo test --workspace`, the Metal and Vulkan parity tests on MoltenVK and on Mesa, the
    mutation check for the changed code, and the benchmarks again on a free machine (check
