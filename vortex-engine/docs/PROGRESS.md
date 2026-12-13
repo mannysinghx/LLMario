@@ -10,8 +10,10 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
-- **2026-12-13, model support stage 2 done (branch `claude/vortex-model-support`; committed
-  locally, not pushed, CI not yet run on it).** The forward pass is now a list of blocks:
+- **2026-12-13, model support stage 2 done (branch `claude/vortex-model-support`).** Both
+  local CI scripts passed on c426b5a (engine: macOS 376 and Linux 351 passed, 0 failed, Vulkan
+  tests run; repository: all six jobs). Pushed on the owner's word ("Yes, CI then push") with
+  this record commit. The forward pass is now a list of blocks:
   `Layer { mixer, ffn }` and the `dense` recipe (`recipe.rs`). The CPU, Metal and Vulkan
   backends loop over it. Details and proof are in MODEL_SUPPORT_PLAN.md, stage 2. In short:
   160 cases of logits are bit-identical to 56e960c, the check fails when the code is
@@ -26,7 +28,7 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   - Rerunning the logits check: `VORTEX_LOGITS_DIR=<dir> VORTEX_LOGITS_MODE=record` on the
     commit before a change, then `check` on the change, with `VORTEX_TEST_MODEL` and
     `VORTEX_VULKAN_LOADER` set (the test's header says so).
-  - Next: both local CI scripts and one push, on the owner's word; stage 3 only when asked.
+  - Next: stage 3 (new CPU blocks and a parity harness for any recipe) only when asked.
 - **2026-12-13, model support stage 1 done (branch `claude/vortex-model-support`, from
   8bf82d0).** Both local CI scripts passed on 40478ef on 2026-12-13 (engine: macOS 374 and
   Linux 349 passed, 0 failed, Vulkan tests run; repository: all six jobs). Pushed on the
