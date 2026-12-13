@@ -11,7 +11,9 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
 - **2026-12-13, model support stage 1 done (branch `claude/vortex-model-support`, from
-  8bf82d0; committed locally, not pushed, CI not yet run).** What it adds:
+  8bf82d0).** Both local CI scripts passed on 40478ef on 2026-12-13 (engine: macOS 374 and
+  Linux 349 passed, 0 failed, Vulkan tests run; repository: all six jobs). Pushed on the
+  owner's word ("Yes, CI then push"), with this record commit. What it adds:
   - `engine-weights` opens split GGUF sets from their first part (`-00001-of-0000N.gguf`):
     `TensorEntry`/`TensorView`/`ExpertSlice` record the part; a missing, mismatched or later
     part, a duplicate tensor or a wrong `split.tensors.count` is refused by name
@@ -29,8 +31,7 @@ existing engine under `crates/engine/`; two files were ported from it by copying
     912 tensors in 2 parts, 30 delta-net + 10 attention layers, "runs: no" naming stage 4.
   - Checks on the working tree: fmt clean, clippy `-D warnings` clean, `cargo test
     --workspace` 340 passed, 0 failed, 35 ignored.
-  - Next: the local CI scripts on the commit and one push, on the owner's OK; stage 2 only
-    when asked.
+  - Next: stage 2 (the list-of-blocks refactor, MODEL_SUPPORT_PLAN.md) only when asked.
 - **2026-12-13, model support plan:** the Qwen4 plan of 2026-12-12 (ac5d364) was rewritten
   around shared building blocks with Qwen4 first ([MODEL_SUPPORT_PLAN.md](MODEL_SUPPORT_PLAN.md),
   finding 22). The same day it gained capability targets against Ollama and Unsloth
