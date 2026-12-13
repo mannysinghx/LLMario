@@ -106,6 +106,16 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   0 failed, 38 ignored; Vulkan tests run on both, 0 warning lines. Record: `<git common
   dir>/ci-local/vortex-b97fc3bfcb2c239d49ae0a82b6480e282b7dd3bc.pass`. The commit after it
   changes documents only.
+- **Both CI scripts have passed on the local commits** (owner, 2026-12-12: "Yes, run it"):
+  the repository's `LLMARIO_CI_NO_PULL=1 scripts/ci-local.sh` passed on 2464f7b (2026-12-12
+  17:17 to 17:20 PST, clean `git archive`): linux-test 493 passed, macos-test 514 passed (1
+  ignored), linux-engine and macos-engine 4 passed each, macos-desktop node 32 passed,
+  licenses ok; 0 failed. Record: `<git common dir>/ci-local/2464f7b7d995e61d92fa44fd4772cb4bb27c78e7.pass`.
+  That script does not build `vortex-engine/` (its own workspace); the engine's script
+  passed on b97fc3b, the last code commit. The commit after 2464f7b changes documents only.
+  A push of this branch triggers no workflow (`ci.yml`, `engine.yml`, `windows.yml` run on
+  `main`, `beta` or pull requests; this branch has none) and deploys nothing. **Not pushed;
+  the push waits for the owner's word.**
 - Nothing uncommitted at this commit. The build image is **attached** (since 2026-12-10 22:59
   PST) and was left attached; `hdiutil detach /Volumes/LLMarioBuild` detaches it.
 
