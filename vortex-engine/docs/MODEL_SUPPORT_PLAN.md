@@ -3,6 +3,8 @@
 - **2026-12-12.** The plan was first written as Qwen4 support (owner: "Start Qwen4 support").
 - **2026-12-13.** Rewritten around shared building blocks (owner: "Yes, rewrite it"), so that
   the work done for Qwen4 serves other model families too.
+- **2026-12-13.** Capability targets against Ollama and Unsloth added, with stage 10 (owner:
+  "Yes, add it").
 
 No engine code has been changed for this plan yet. The owner approves each stage before it
 starts. Finding 22 of [PROGRESS.md](PROGRESS.md) is where this began.
@@ -111,6 +113,62 @@ recurrent layers, not only Qwen4:
 
 For such models both features are switched off, with a `tracing::warn!` and a line in
 `/metrics`, until stage 8 saves states at block boundaries.
+
+## Capability targets: more capable than Ollama and Unsloth
+
+The owner's bar (2026-12-13): "this should be more capable then unsloth or ollama".
+
+### What the comparison is with
+
+These descriptions come from the projects' own pages, read on 2026-12-13. They are not
+measured here.
+
+- **Ollama** wraps llama.cpp and, on Apple Silicon, MLX (MLX by default since v0.30, May
+  2026). It can run parallel requests on one loaded model (`OLLAMA_NUM_PARALLEL`). It is
+  installed on this Mac (`/usr/local/bin/ollama`, `Ollama.app`).
+- **Unsloth** is mainly a training library, and the source of the quantised files used here.
+  Unsloth Studio, its local app, chats with GGUF and safetensors models and, by its docs, is
+  powered by llama.cpp. It is not installed here.
+
+For speed and memory, the engine to beat is therefore llama.cpp. On every target that can be
+measured, Ollama is compared with directly as well.
+
+### What vortex-engine has today, for comparison
+
+- **API:** `POST /v1/chat/completions` (streamed or not), `GET /v1/models`, `/health`,
+  `/metrics` (`engine-server/src/lib.rs`).
+- **CLI:** `vortex serve` and `vortex bench`.
+- **Model families:** two, `llama` and `qwen2`.
+- **Not present:**
+  - tool calls, JSON-constrained output, embeddings, image input, model download;
+  - LoRA adapters: only the cache key reserves a `lora_id` (`engine-kv/src/hash.rs`).
+
+### The targets
+
+Each target is checked by a measurement, not asserted. The rules for measuring:
+
+- **Same conditions:** the same Mac, the same GGUF file, the same prompts and greedy
+  sampling. The machine is checked free first (compute scaling, swap and memory pressure).
+- **Memory:** footprints are measured with `/usr/bin/footprint`.
+- **Records:** results go into PROGRESS.md with the commands that produced them.
+- **Tools:** `scripts/bench-llamacpp.py` is extended into one comparison script covering
+  llama.cpp and Ollama.
+
+| # | Target | Bar | Comes from |
+|---|---|---|---|
+| T1 | **One user** | Time to first token and decode speed at least those of llama.cpp and of Ollama, on the same model and file | Stages 7 and 8, measured at the end of each stage from stage 5 on |
+| T2 | **Many users and agents** | Total tokens a second for 8 concurrent streams sharing a 4,000-token system prompt, above both, with the margin reported | The Phase 4 design (batching, paged KV, prefix sharing); stage 8 restores prefix sharing for recurrent models |
+| T3 | **Big models in small memory** | Qwen4-35B (a 36.2 GB file) answering within a 16 GB footprint, with its speed reported next to llama.cpp and Ollama run on the same machine | Stage 8 (experts resident by use, the rest read from NVMe) |
+| T4 | **Long conversations** | A 128,000-token conversation completes, with spill to NVMe, where llama.cpp and Ollama are given the same memory | Stage 6 and the Phase 2 NVMe tier |
+| T5 | **Breadth** | Each family on the list passes the parity harness on a tiny model and a check on one real file: `llama`, `qwen2` (today), `qwen3`, `qwen3moe`, Mixtral-style `llama`, `qwen3next`, `qwen35moe`, `qwen4exp`, `gemma3`, then families the owner adds | Stages 2 to 9 |
+| T6 | **Features for apps and agents** | OpenAI-compatible tool calls; structured output enforced while decoding, by masking tokens a JSON schema forbids rather than asking in the prompt; per-request LoRA adapters; an embeddings endpoint; `vortex pull` and `vortex run`; image input | Stage 10 |
+
+### Out of scope, on purpose
+
+- **Training and fine-tuning,** Unsloth's main work. An inference engine serves models;
+  serving the adapters Unsloth trains is in scope (T6).
+- **A desktop app or GUI.** This repository's LLMario app is the user interface; vortex-engine
+  is the engine underneath.
 
 ## Stages
 
@@ -233,6 +291,24 @@ random model, and then on a real file, which needs a download and so the owner's
   - `gemma3`: GELU feed-forward, post-norms, sliding-window attention.
   - Others as the owner picks them.
 
+### Stage 10: features for apps and agents (target T6)
+
+Proposed order: agents need the first two most, and multi-agent work is the engine's
+mission (specification §1).
+
+1. **Structured output.** A JSON schema or grammar is compiled into a token mask applied at
+   sampling time, so the output is valid by construction.
+2. **Tool calls** in the OpenAI format. They are built on 1, and each family's tool syntax is
+   read from its chat template.
+3. **`vortex pull` and `vortex run`.**
+   - Download a GGUF from Hugging Face by name, into a directory the user chooses (on this
+     Mac, the external drive), with a checksum check.
+   - Start a chat or a server in one command.
+4. **LoRA adapters:** chosen per request and kept apart in the prefix cache by the `lora_id`
+   the hash already reserves.
+5. **An embeddings endpoint.**
+6. **Image input.** A vision encoder per family is a project of its own, like a new recipe.
+
 ## Open decisions for the owner
 
 1. **Approve stage 1**, the only work proposed now.
@@ -246,3 +322,7 @@ random model, and then on a real file, which needs a download and so the owner's
 4. **Real-model runs in stage 5.** Each one loads 36 GB, and I ask before each.
 5. **Which families come after Qwen4** (stage 9), and the downloads they need.
 6. **Stage 8 order:** memory first (≤16 GB) or speed first.
+7. **Benchmarks against Ollama.** They mean starting or using the Ollama service on this Mac
+   (by default it listens on port 11434). I ask before each such run, and I do not stop or
+   reconfigure an Ollama instance that is already running.
+8. **The order of the stage 10 features,** proposed above.

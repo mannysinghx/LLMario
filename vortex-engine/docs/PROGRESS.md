@@ -12,7 +12,9 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 - **2026-12-13, model support plan:** the Qwen4 plan of 2026-12-12 (ac5d364) was rewritten
   around shared building blocks with Qwen4 first ([MODEL_SUPPORT_PLAN.md](MODEL_SUPPORT_PLAN.md),
-  finding 22); committed locally; no code changed. Next: stage 1, on the owner's approval.
+  finding 22). The same day it gained capability targets against Ollama and Unsloth
+  (T1 to T6, and stage 10 for features). Committed locally; no code changed. Next: stage 1,
+  on the owner's approval.
 - Branch `claude/vortex-engine-llm-inference-d56b96`, based on `main` 9664ee1. **Origin has
   Phases 1, 2 and 3 (56f5cbe)**: Phases 1 and 2 (74bff0a) were pushed 2026-12-10 about 22:20
   PST; Phase 3's six commits (badbe74 the CPU reference; 5bc401d the llama.cpp check; 93b3eee
