@@ -176,12 +176,10 @@ fn seeds_stop_strings_and_the_end_of_a_turn() {
     let stop = &full[start..end];
     let cut = &full[..full.find(stop).unwrap()];
     let stopped = ask(json!({"temperature": 0, "stop": [stop, "\u{1F600} never"]}));
+    // Whether the engine had computed all 48 tokens by the time the server saw the stop string
+    // is a race this short reply can lose; `a_stop_string_stops_the_engine` checks that.
     assert_eq!(content(&stopped), cut);
     assert_eq!(stopped["choices"][0]["finish_reason"], "stop");
-    assert!(
-        stopped["usage"]["completion_tokens"].as_u64().unwrap() < 48,
-        "the engine stopped computing: {stopped}"
-    );
     // The same through a stream.
     let streamed = server.chat(&json!({
         "messages": user("Count for me"), "max_tokens": 48, "temperature": 0, "stop": stop,
@@ -215,6 +213,44 @@ fn seeds_stop_strings_and_the_end_of_a_turn() {
     assert_eq!(reply["choices"][0]["finish_reason"], "stop");
     assert_eq!(content(&reply), server.decode(&tokens));
     assert_eq!(reply["usage"]["completion_tokens"], tokens.len());
+    assert!(server.shutdown().is_clean());
+}
+
+/// A stop string cancels the request: the engine stops computing the reply. The reply asked
+/// for is long, so that the engine cannot finish it before the server has seen the stop string,
+/// however the threads are scheduled.
+#[test]
+fn a_stop_string_stops_the_engine() {
+    let mut server = TestServer::start(ServerOpts::long_context());
+    // The start of the greedy reply; the long reply below begins with the same tokens.
+    let start = server
+        .chat(&json!({"messages": user("Count for me"), "max_tokens": 48, "temperature": 0}))
+        .json();
+    assert_eq!(start["choices"][0]["finish_reason"], "length", "{start}");
+    let text = start["choices"][0]["message"]["content"].as_str().unwrap();
+    let characters: Vec<(usize, char)> = text.char_indices().collect();
+    assert!(characters.len() > 12, "{text:?}");
+    let (from, _) = characters[4];
+    let (to, _) = characters[6];
+    let stop = &text[from..to];
+    let cut = &text[..text.find(stop).unwrap()];
+
+    let limit = u64::from(LONG_REPLY);
+    let stopped = server
+        .chat(&json!({
+            "messages": user("Count for me"), "max_tokens": LONG_REPLY, "temperature": 0,
+            "stop": stop,
+        }))
+        .json();
+    assert_eq!(stopped["choices"][0]["message"]["content"], cut);
+    assert_eq!(stopped["choices"][0]["finish_reason"], "stop");
+    let computed = stopped["usage"]["completion_tokens"].as_u64().unwrap();
+    assert!(computed < limit, "the engine stopped computing: {stopped}");
+    let metrics = server.state.engine().metrics();
+    assert!(
+        metrics.scheduler.generated_tokens < 48 + limit,
+        "{metrics:?}"
+    );
     assert!(server.shutdown().is_clean());
 }
 
@@ -283,18 +319,39 @@ fn models_health_and_metrics() {
         (200, Some("ok"))
     );
 
+    // Greedy, so that every reply has tokens: a sampled one can end on its first token, which
+    // then is no token of the reply and leaves no time to the first token.
     for _ in 0..2 {
-        let reply = server.chat(&json!({"messages": user("Hello"), "max_tokens": 10}));
+        let reply = server.chat(&json!({
+            "messages": user("Hello"), "max_tokens": 10, "temperature": 0,
+        }));
         assert_eq!(reply.status, 200);
+        assert_ne!(reply.json()["usage"]["completion_tokens"], 0);
     }
     assert_eq!(
         server.chat(&json!({"messages": user("x"), "n": 2})).status,
         400
     );
-    let streamed =
-        server.chat(&json!({"messages": user("Hello"), "max_tokens": 5, "stream": true}));
-    assert!(streamed.stream_text().2);
+    let streamed = server.chat(&json!({
+        "messages": user("Hello"), "max_tokens": 5, "temperature": 0, "stream": true,
+    }));
+    let (text, _, done) = streamed.stream_text();
+    assert!(done && !text.is_empty(), "{}", streamed.body);
 
+    // The engine ends a reply before it publishes the counters that count it, so the page can
+    // be a moment behind the last reply: wait until the engine has published all three.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let metrics = server.state.engine().metrics();
+        if metrics.scheduler.completed == 3 && metrics.live == 0 {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the engine never published the three replies: {metrics:?}"
+        );
+        std::thread::sleep(Duration::from_millis(2));
+    }
     let page = server.get("/metrics");
     assert_eq!(page.status, 200);
     assert!(

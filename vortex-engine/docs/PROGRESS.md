@@ -91,6 +91,11 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   has not run on these commits and runs before the push. See "Step
   6" under "After Phase 4: speed". Not pushed. `vortex-engine/scripts/ci-local.sh` on the
   head is recorded in the commit after the record commit.
+- **Finding 26 is fixed in the tests** (owner, 2026-12-12: "Yes, fix them"): one commit
+  changing only `crates/engine-server/tests/http.rs`; see finding 26. Not pushed.
+  `vortex-engine/scripts/ci-local.sh` on that commit is recorded in the commit after it.
+  A third timing-dependent failure, in `a_full_queue_answers_429`, was seen once in 500
+  Linux runs: finding 27, not changed.
 - Nothing uncommitted at this commit. The build image is **attached** (since 2026-12-10 22:59
   PST) and was left attached; `hdiutil detach /Volumes/LLMarioBuild` detaches it.
 
@@ -1772,12 +1777,12 @@ Linux run above again (148 passed); the benchmark again on a free machine (scali
 
 **Nothing is half-written.** The speed plan's six steps are done and committed locally
 (Metal: 9af1007, 3e901a8, 2ace16f, 9e15322, e2a9a82; Vulkan: ef35195; CPU threads: 1def7c9,
-d73836f). The working tree is clean at the record commit after d73836f. No server, container or
+d73836f). Finding 26's tests are fixed in the commit that holds this line; the working tree is clean there. No server, container or
 background run of this work is left running.
 
 Next by the owner's earlier choice, **not started and not to be started without the owner's
 word**: Qwen4 support (finding 22). Also the owner's: "What is left on Metal", "What is left
-on the CPU", and findings 24, 25 and 26 below.
+on the CPU", and findings 24, 25 and 27 below (26 is fixed in the tests).
 
 **Phase 4's plan, kept for the record.** (Owner, 2026-12-11:
 "Yes, start Phase 4", on the plan below; the
@@ -2084,6 +2089,40 @@ metadata, TLS, tool calling.
     cannot finish first. Until then a failing Linux leg with one of these two lines is this
     finding; run the leg again and record both runs. Owner decides.
 
+    **Fixed in the tests, 2026-12-12** (owner: "Yes, fix them"). Checked before changing:
+    the metrics test had **two** causes, not one. (a) Lines 319 and 320 (`completed`,
+    `submitted`): `Control::serve` calls `scheduler.complete`, which sends the reply's final
+    event, and only then `publish`. (b) Line 321 (`time_to_first_token_seconds_count`, 2
+    instead of 3): the three "Hello" requests were sampled (temperature 1.0, no seed), and
+    when the first sampled token is an end-of-sequence token, `Scheduler::emit` ends the
+    request without a token event, so `Pump` never records a first token. The stop test's
+    `completion_tokens` is the engine's own count (`Scheduler::finish`), and the server
+    cancels only after it has decoded the tokens up to the stop string (`Pump::next`).
+    The changes: the metrics test asks for greedy replies, requires each to have tokens, and
+    waits (up to 30 s) until the engine's published `completed` is 3 and nothing is live
+    before it reads `/metrics`. The stop test keeps its checks of the text and the finish
+    reason and drops "fewer than 48 tokens". The new test `a_stop_string_stops_the_engine`
+    makes that claim on a long-context server against a greedy reply of `LONG_REPLY` (4500)
+    tokens, which takes about a second, so the engine cannot finish first. No source file
+    changed. Proved by: `cargo test -p engine-server --test http` 11 passed; with the
+    cancel in `Pump::next` commented out, the new test fails (`completion_tokens` 4500) and
+    the old one still passes; the `http` tests 100 times on macOS, 0 failed; 500 times on
+    Linux in `vortex-ci-vulkan:1.100.1` (8 CPUs), with **0 failures of these two tests**
+    (before: 10 of 200). `cargo fmt --check`, clippy clean, `cargo test --workspace` 319
+    passed, 0 failed, 34 ignored.
+
+27. **`a_full_queue_answers_429` failed once in 500 Linux runs** (low; found 2026-12-12
+    while checking the fix for finding 26; run 29 of the first 200; not reproduced in the
+    next 300; never seen before in the saved logs). It failed at its first assertion
+    (`crates/engine-server/tests/http.rs:667`, at least 3 accepted and at least 1
+    refused); the message with the counts was not kept by my script. **Cause not
+    confirmed.** My hypothesis, from the code only: a 200 means the request entered the
+    engine's one-place channel (`EngineHandle::submit`, `try_send`), not that the control
+    thread has taken it, so if that thread does not drain the second request before the
+    other six arrive, only two are accepted. A fix would be for the test to wait, after
+    each of the first two accepted requests, until the engine has taken it. Not changed
+    (outside what was asked). Owner decides.
+
 ## Next steps, in order
 
 1. Done 2026-12-11 06:25 PST: Phase 3 pushed to the branch on origin (56f5cbe). The record
@@ -2100,7 +2139,7 @@ metadata, TLS, tool calling.
    286 tokens a second against llama.cpp's 330; on Vulkan through MoltenVK about 135 to 150
    and on the CPU about 90 on the short benchmark of "Step 5" and "Step 6". Left, each the
    owner's call and none started: "What is left on Metal"; "What is left on the CPU";
-   finding 23; findings 24, 25 and 26; `scripts/bench-llamacpp.py` again for the CPU; then Qwen4
+   finding 23; findings 24, 25 and 27 (26 is fixed); `scripts/bench-llamacpp.py` again for the CPU; then Qwen4
    support (finding 22), by the owner's choice after the speed work. After each step:
    `cargo test --workspace`, the Metal and Vulkan parity tests on MoltenVK and on Mesa, the
    mutation check for the changed code, and the benchmarks again on a free machine (check
