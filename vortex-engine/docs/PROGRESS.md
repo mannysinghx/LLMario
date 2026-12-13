@@ -93,8 +93,12 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   head is recorded in the commit after the record commit.
 - **Finding 26 is fixed in the tests** (owner, 2026-12-12: "Yes, fix them"): one commit
   changing only `crates/engine-server/tests/http.rs`; see finding 26. Not pushed.
-  `vortex-engine/scripts/ci-local.sh` on that commit is recorded in the commit after it.
-  A third timing-dependent failure, in `a_full_queue_answers_429`, was seen once in 500
+  **`vortex-engine/scripts/ci-local.sh` passed on cc66125** (2026-12-12 16:40 to 16:43 PST,
+  clean checkout, Rust 1.100.1): macOS 353 passed, 0 failed, 35 ignored (49 suites); Linux
+  328 passed, 0 failed, 38 ignored (48 suites); Vulkan tests run on both, 0 warning lines.
+  Record: `<git common dir>/ci-local/vortex-cc6612535bbed4fe441ceeeb5d3be58bf496e8c0.pass`.
+  The commit after it changes documents only. The repository's `scripts/ci-local.sh` has
+  not run on the local commits and runs before the push. A third timing-dependent failure, in `a_full_queue_answers_429`, was seen once in 500
   Linux runs: finding 27, not changed.
 - Nothing uncommitted at this commit. The build image is **attached** (since 2026-12-10 22:59
   PST) and was left attached; `hdiutil detach /Volumes/LLMarioBuild` detaches it.
