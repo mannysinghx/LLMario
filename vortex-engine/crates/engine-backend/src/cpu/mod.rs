@@ -43,7 +43,9 @@ use crate::batch::{check_batch, check_slot};
 use crate::dequant::dequantize_row;
 use crate::f16::{f16_bytes_to_f32, f32_to_f16_bytes};
 use crate::kv::{HostKvStore, KvDtype, KvLayout, SharedPool};
-use crate::model::{Matrix, ModelWeights, RopePairing};
+use crate::model::{
+    AttentionBlock, FeedForward, Matrix, Mixer, ModelWeights, Residual, RopePairing, SwiGluBlock,
+};
 use crate::rope::rope_table;
 use crate::{BackendOptions, BufferHandle, ComputeBackend, FenceId, argmax};
 use engine_core::{EngineError, Result};
@@ -337,6 +339,260 @@ fn decode_kv(dtype: KvDtype, src: &[u8], dst: &mut [f32]) {
     }
 }
 
+/// One forward pass's view of the backend: what every block reads, and the scratch it writes.
+/// The hidden state is `s.x`; a block reads it, and leaves its output in `s.proj` for the
+/// residual to add.
+struct Pass<'a> {
+    weights: &'a ModelWeights,
+    ops: &'a Ops,
+    layout: &'a KvLayout,
+    workers: &'a mut Workers,
+    s: &'a mut Scratch,
+    pool: &'a SharedPool,
+    batch: &'a ExecutionBatch,
+    rope: &'a [f32],
+    max_ctx: usize,
+}
+
+impl Pass<'_> {
+    /// Adds the last block's output to the hidden state.
+    fn residual(&mut self, residual: Residual) {
+        let t = self.batch.num_tokens();
+        let hidden = self.weights.config().hidden_size as usize;
+        match residual {
+            Residual::Single => {
+                let s = &mut *self.s;
+                for (x, p) in s.x[..t * hidden]
+                    .iter_mut()
+                    .zip(s.proj[..t * hidden].iter())
+                {
+                    *x += p;
+                }
+            }
+        }
+    }
+
+    /// Grouped-query attention over the pool; the output projection (and its bias) lands in
+    /// `s.proj`.
+    fn attention(&mut self, a: &AttentionBlock) -> Result<()> {
+        let (weights, ops, layout, pool, batch) =
+            (self.weights, self.ops, self.layout, self.pool, self.batch);
+        let workers = &mut *self.workers;
+        let s = &mut *self.s;
+        let cfg = weights.config();
+        let row_len = s.row_len;
+        let hidden = cfg.hidden_size as usize;
+        let heads = cfg.num_attention_heads as usize;
+        let kv_heads = cfg.num_kv_heads as usize;
+        let head_dim = cfg.head_dim() as usize;
+        let kv_dim = layout.token_elems();
+        let group = heads / kv_heads;
+        let b = layout.block_tokens as usize;
+        let elem = layout.dtype.bytes();
+        let half_split = weights.rope_pairing() == RopePairing::HalfSplit;
+        let scale = 1.0 / (head_dim as f32).sqrt();
+        let t = batch.num_tokens();
+        let max_ctx = self.max_ctx;
+        let l = a.kv_layer as usize;
+
+        // 1. Normalise; project to queries, keys and values.
+        for i in 0..t {
+            let r = i * hidden..(i + 1) * hidden;
+            ops::rms_norm(ops, &s.x[r.clone()], &a.norm, cfg.rms_norm_eps, &mut s.n[r]);
+        }
+        let n = &s.n[..t * hidden];
+        matmul(
+            workers,
+            ops,
+            weights,
+            &a.q,
+            n,
+            &mut s.q[..t * hidden],
+            &mut s.row,
+            row_len,
+        )?;
+        matmul(
+            workers,
+            ops,
+            weights,
+            &a.k,
+            n,
+            &mut s.k[..t * kv_dim],
+            &mut s.row,
+            row_len,
+        )?;
+        matmul(
+            workers,
+            ops,
+            weights,
+            &a.v,
+            n,
+            &mut s.v[..t * kv_dim],
+            &mut s.row,
+            row_len,
+        )?;
+        add_bias(&mut s.q[..t * hidden], a.q_bias.as_ref());
+        add_bias(&mut s.k[..t * kv_dim], a.k_bias.as_ref());
+        add_bias(&mut s.v[..t * kv_dim], a.v_bias.as_ref());
+
+        // 2. Rotary embedding, then 3. store keys and values.
+        for i in 0..t {
+            let pos = batch.positions[i] as usize;
+            let cs = &self.rope[pos * head_dim..(pos + 1) * head_dim];
+            for head in s.q[i * hidden..(i + 1) * hidden].chunks_exact_mut(head_dim) {
+                ops::rope(head, cs, half_split);
+            }
+            for head in s.k[i * kv_dim..(i + 1) * kv_dim].chunks_exact_mut(head_dim) {
+                ops::rope(head, cs, half_split);
+            }
+            let target = batch.slot_mapping[i] as usize;
+            let (slot, tok) = ((target / b) as u32, target % b);
+            encode_kv(
+                layout.dtype,
+                &s.k[i * kv_dim..(i + 1) * kv_dim],
+                &mut s.kv_bytes,
+            );
+            pool.write(slot, layout.key_offset(l, tok), &s.kv_bytes);
+            encode_kv(
+                layout.dtype,
+                &s.v[i * kv_dim..(i + 1) * kv_dim],
+                &mut s.kv_bytes,
+            );
+            pool.write(slot, layout.value_offset(l, tok), &s.kv_bytes);
+        }
+
+        // 4. Attention over the pool: one part for each head of keys of each token.
+        let head_bytes = head_dim * elem;
+        let group_dim = group * head_dim;
+        {
+            let q = &s.q[..t * hidden];
+            let tables = &s.tables[..t];
+            let attn = Parted::new(&mut s.attn[..t * hidden]);
+            let kv_heads_buf = Parted::new(&mut s.kv_head[..]);
+            let kv_bytes_buf = Parted::new(&mut s.kv_head_bytes[..]);
+            let scores_buf = Parted::new(&mut s.scores[..]);
+            let pool = &pool;
+            workers.run(t * kv_heads, &|thread, part| {
+                let (i, g) = (part / kv_heads, part % kv_heads);
+                let ctx = batch.positions[i] as usize + 1;
+                let block_table = &batch.block_tables[tables[i].0 as usize..tables[i].1 as usize];
+                // SAFETY: the four buffers of thread number `thread` are used by this part
+                // alone while it runs, and heads `g * group..(g + 1) * group` of token `i`
+                // are written by this part alone.
+                let (out, kv_head, kv_bytes, scores) = unsafe {
+                    (
+                        attn.slice(i * hidden + g * group_dim, group_dim),
+                        kv_heads_buf.slice(thread * head_dim, head_dim),
+                        kv_bytes_buf.slice(thread * head_bytes, head_bytes),
+                        scores_buf.slice(thread * group * max_ctx, group * max_ctx),
+                    )
+                };
+                out.fill(0.0);
+                for j in 0..ctx {
+                    let slot = block_table[j / b];
+                    let off = layout.key_offset(l, j % b) + g * head_bytes;
+                    pool.read(slot, off, kv_bytes);
+                    decode_kv(layout.dtype, kv_bytes, kv_head);
+                    for hh in 0..group {
+                        let h = g * group + hh;
+                        let q = &q[i * hidden + h * head_dim..][..head_dim];
+                        scores[hh * max_ctx + j] = (ops.dot)(q, kv_head) * scale;
+                    }
+                }
+                for hh in 0..group {
+                    ops::softmax(&mut scores[hh * max_ctx..hh * max_ctx + ctx]);
+                }
+                for j in 0..ctx {
+                    let slot = block_table[j / b];
+                    let off = layout.value_offset(l, j % b) + g * head_bytes;
+                    pool.read(slot, off, kv_bytes);
+                    decode_kv(layout.dtype, kv_bytes, kv_head);
+                    for hh in 0..group {
+                        (ops.axpy)(
+                            scores[hh * max_ctx + j],
+                            kv_head,
+                            &mut out[hh * head_dim..(hh + 1) * head_dim],
+                        );
+                    }
+                }
+            });
+        }
+
+        // 5. Output projection.
+        let proj = &mut s.proj[..t * hidden];
+        matmul(
+            workers,
+            ops,
+            weights,
+            &a.o,
+            &s.attn[..t * hidden],
+            proj,
+            &mut s.row,
+            row_len,
+        )?;
+        add_bias(proj, a.o_bias.as_ref());
+        Ok(())
+    }
+
+    /// RMS norm and the SwiGLU feed-forward; the output lands in `s.proj`.
+    fn swiglu(&mut self, f: &SwiGluBlock) -> Result<()> {
+        let (weights, ops) = (self.weights, self.ops);
+        let workers = &mut *self.workers;
+        let s = &mut *self.s;
+        let cfg = weights.config();
+        let row_len = s.row_len;
+        let hidden = cfg.hidden_size as usize;
+        let inter = cfg.intermediate_size as usize;
+        let t = self.batch.num_tokens();
+        for i in 0..t {
+            let r = i * hidden..(i + 1) * hidden;
+            ops::rms_norm(ops, &s.x[r.clone()], &f.norm, cfg.rms_norm_eps, &mut s.n[r]);
+        }
+        let n = &s.n[..t * hidden];
+        matmul(
+            workers,
+            ops,
+            weights,
+            &f.gate,
+            n,
+            &mut s.gate[..t * inter],
+            &mut s.row,
+            row_len,
+        )?;
+        matmul(
+            workers,
+            ops,
+            weights,
+            &f.up,
+            n,
+            &mut s.up[..t * inter],
+            &mut s.row,
+            row_len,
+        )?;
+        {
+            let up = &s.up[..t * inter];
+            let gate = Parted::new(&mut s.gate[..t * inter]);
+            workers.run(t, &|_, i| {
+                // SAFETY: token `i`'s row belongs to this part alone.
+                let gate = unsafe { gate.slice(i * inter, inter) };
+                ops::swiglu(gate, &up[i * inter..(i + 1) * inter]);
+            });
+        }
+        let proj = &mut s.proj[..t * hidden];
+        matmul(
+            workers,
+            ops,
+            weights,
+            &f.down,
+            &s.gate[..t * inter],
+            proj,
+            &mut s.row,
+            row_len,
+        )?;
+        Ok(())
+    }
+}
+
 impl ComputeBackend for CpuBackend {
     fn name(&self) -> &'static str {
         NAME
@@ -422,16 +678,6 @@ impl ComputeBackend for CpuBackend {
         let s = &mut self.scratch;
         let row_len = s.row_len;
         let hidden = cfg.hidden_size as usize;
-        let inter = cfg.intermediate_size as usize;
-        let heads = cfg.num_attention_heads as usize;
-        let kv_heads = cfg.num_kv_heads as usize;
-        let head_dim = cfg.head_dim() as usize;
-        let kv_dim = layout.token_elems();
-        let group = heads / kv_heads;
-        let b = layout.block_tokens as usize;
-        let elem = layout.dtype.bytes();
-        let half_split = weights.rope_pairing() == RopePairing::HalfSplit;
-        let scale = 1.0 / (head_dim as f32).sqrt();
         let t = batch.num_tokens();
         let max_ctx = self.opts.max_context;
         for (r, row) in batch.rows().enumerate() {
@@ -452,206 +698,27 @@ impl ComputeBackend for CpuBackend {
             )?;
         }
 
-        for (l, lw) in weights.layers().iter().enumerate() {
-            // 1. Normalise; project to queries, keys and values.
-            for i in 0..t {
-                let r = i * hidden..(i + 1) * hidden;
-                ops::rms_norm(
-                    ops,
-                    &s.x[r.clone()],
-                    &lw.attn_norm,
-                    cfg.rms_norm_eps,
-                    &mut s.n[r],
-                );
-            }
-            let n = &s.n[..t * hidden];
-            matmul(
-                workers,
-                ops,
+        {
+            let mut pass = Pass {
                 weights,
-                &lw.q,
-                n,
-                &mut s.q[..t * hidden],
-                &mut s.row,
-                row_len,
-            )?;
-            matmul(
-                workers,
                 ops,
-                weights,
-                &lw.k,
-                n,
-                &mut s.k[..t * kv_dim],
-                &mut s.row,
-                row_len,
-            )?;
-            matmul(
-                workers,
-                ops,
-                weights,
-                &lw.v,
-                n,
-                &mut s.v[..t * kv_dim],
-                &mut s.row,
-                row_len,
-            )?;
-            add_bias(&mut s.q[..t * hidden], lw.q_bias.as_ref());
-            add_bias(&mut s.k[..t * kv_dim], lw.k_bias.as_ref());
-            add_bias(&mut s.v[..t * kv_dim], lw.v_bias.as_ref());
-
-            // 2. Rotary embedding, then 3. store keys and values.
-            for i in 0..t {
-                let pos = batch.positions[i] as usize;
-                let cs = &self.rope[pos * head_dim..(pos + 1) * head_dim];
-                for head in s.q[i * hidden..(i + 1) * hidden].chunks_exact_mut(head_dim) {
-                    ops::rope(head, cs, half_split);
+                layout,
+                workers: &mut *workers,
+                s: &mut *s,
+                pool: &pool,
+                batch,
+                rope: &self.rope,
+                max_ctx,
+            };
+            for layer in weights.layers() {
+                match &layer.mixer {
+                    Mixer::Attention(a) => pass.attention(a)?,
                 }
-                for head in s.k[i * kv_dim..(i + 1) * kv_dim].chunks_exact_mut(head_dim) {
-                    ops::rope(head, cs, half_split);
+                pass.residual(weights.residual());
+                match &layer.ffn {
+                    FeedForward::SwiGlu(f) => pass.swiglu(f)?,
                 }
-                let target = batch.slot_mapping[i] as usize;
-                let (slot, tok) = ((target / b) as u32, target % b);
-                encode_kv(
-                    layout.dtype,
-                    &s.k[i * kv_dim..(i + 1) * kv_dim],
-                    &mut s.kv_bytes,
-                );
-                pool.write(slot, layout.key_offset(l, tok), &s.kv_bytes);
-                encode_kv(
-                    layout.dtype,
-                    &s.v[i * kv_dim..(i + 1) * kv_dim],
-                    &mut s.kv_bytes,
-                );
-                pool.write(slot, layout.value_offset(l, tok), &s.kv_bytes);
-            }
-
-            // 4. Attention over the pool: one part for each head of keys of each token.
-            let head_bytes = head_dim * elem;
-            let group_dim = group * head_dim;
-            {
-                let q = &s.q[..t * hidden];
-                let tables = &s.tables[..t];
-                let attn = Parted::new(&mut s.attn[..t * hidden]);
-                let kv_heads_buf = Parted::new(&mut s.kv_head[..]);
-                let kv_bytes_buf = Parted::new(&mut s.kv_head_bytes[..]);
-                let scores_buf = Parted::new(&mut s.scores[..]);
-                let pool = &pool;
-                workers.run(t * kv_heads, &|thread, part| {
-                    let (i, g) = (part / kv_heads, part % kv_heads);
-                    let ctx = batch.positions[i] as usize + 1;
-                    let block_table =
-                        &batch.block_tables[tables[i].0 as usize..tables[i].1 as usize];
-                    // SAFETY: the four buffers of thread number `thread` are used by this part
-                    // alone while it runs, and heads `g * group..(g + 1) * group` of token `i`
-                    // are written by this part alone.
-                    let (out, kv_head, kv_bytes, scores) = unsafe {
-                        (
-                            attn.slice(i * hidden + g * group_dim, group_dim),
-                            kv_heads_buf.slice(thread * head_dim, head_dim),
-                            kv_bytes_buf.slice(thread * head_bytes, head_bytes),
-                            scores_buf.slice(thread * group * max_ctx, group * max_ctx),
-                        )
-                    };
-                    out.fill(0.0);
-                    for j in 0..ctx {
-                        let slot = block_table[j / b];
-                        let off = layout.key_offset(l, j % b) + g * head_bytes;
-                        pool.read(slot, off, kv_bytes);
-                        decode_kv(layout.dtype, kv_bytes, kv_head);
-                        for hh in 0..group {
-                            let h = g * group + hh;
-                            let q = &q[i * hidden + h * head_dim..][..head_dim];
-                            scores[hh * max_ctx + j] = (ops.dot)(q, kv_head) * scale;
-                        }
-                    }
-                    for hh in 0..group {
-                        ops::softmax(&mut scores[hh * max_ctx..hh * max_ctx + ctx]);
-                    }
-                    for j in 0..ctx {
-                        let slot = block_table[j / b];
-                        let off = layout.value_offset(l, j % b) + g * head_bytes;
-                        pool.read(slot, off, kv_bytes);
-                        decode_kv(layout.dtype, kv_bytes, kv_head);
-                        for hh in 0..group {
-                            (ops.axpy)(
-                                scores[hh * max_ctx + j],
-                                kv_head,
-                                &mut out[hh * head_dim..(hh + 1) * head_dim],
-                            );
-                        }
-                    }
-                });
-            }
-
-            // 5. Output projection and residual; feed-forward and residual.
-            let proj = &mut s.proj[..t * hidden];
-            matmul(
-                workers,
-                ops,
-                weights,
-                &lw.o,
-                &s.attn[..t * hidden],
-                proj,
-                &mut s.row,
-                row_len,
-            )?;
-            add_bias(proj, lw.o_bias.as_ref());
-            for (x, p) in s.x[..t * hidden].iter_mut().zip(proj.iter()) {
-                *x += p;
-            }
-            for i in 0..t {
-                let r = i * hidden..(i + 1) * hidden;
-                ops::rms_norm(
-                    ops,
-                    &s.x[r.clone()],
-                    &lw.ffn_norm,
-                    cfg.rms_norm_eps,
-                    &mut s.n[r],
-                );
-            }
-            let n = &s.n[..t * hidden];
-            matmul(
-                workers,
-                ops,
-                weights,
-                &lw.gate,
-                n,
-                &mut s.gate[..t * inter],
-                &mut s.row,
-                row_len,
-            )?;
-            matmul(
-                workers,
-                ops,
-                weights,
-                &lw.up,
-                n,
-                &mut s.up[..t * inter],
-                &mut s.row,
-                row_len,
-            )?;
-            {
-                let up = &s.up[..t * inter];
-                let gate = Parted::new(&mut s.gate[..t * inter]);
-                workers.run(t, &|_, i| {
-                    // SAFETY: token `i`'s row belongs to this part alone.
-                    let gate = unsafe { gate.slice(i * inter, inter) };
-                    ops::swiglu(gate, &up[i * inter..(i + 1) * inter]);
-                });
-            }
-            let proj = &mut s.proj[..t * hidden];
-            matmul(
-                workers,
-                ops,
-                weights,
-                &lw.down,
-                &s.gate[..t * inter],
-                proj,
-                &mut s.row,
-                row_len,
-            )?;
-            for (x, p) in s.x[..t * hidden].iter_mut().zip(proj.iter()) {
-                *x += p;
+                pass.residual(weights.residual());
             }
         }
 

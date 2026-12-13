@@ -1,6 +1,15 @@
 //! A model's weights as the backends see them: the file, its configuration, and every tensor of
 //! the forward pass found by name and checked against the configuration.
 //!
+//! # A model is a list of layers
+//!
+//! Each [`Layer`] is a token mixer ([`Mixer`]) followed by a feed-forward ([`FeedForward`]),
+//! and the model has one residual style ([`Residual`]). The backends loop over the layers and
+//! run each block by its kind. Which blocks a model has, and where its tensors are, is the
+//! business of its recipe ([`crate::recipe`]); a new architecture is a new recipe over the
+//! blocks that exist, and a new kind of block is a new variant here that every backend must
+//! then handle or refuse by name (the compiler sees to that).
+//!
 //! Two sources are understood: a GGUF file (llama.cpp's tensor names) and a single safetensors
 //! file with its `config.json` (Hugging Face's names). Matrices stay in the memory-mapped file
 //! and are described by [`Matrix`]; the small one-dimensional tensors (norm weights and biases)
@@ -16,6 +25,7 @@
 //! - A model split over several safetensors files, or a split GGUF set.
 
 use crate::dequant::{dequantize_row, weight_dtype_supported};
+use crate::recipe;
 use engine_core::{EngineError, GgufMetadata, ModelArch, ModelConfig, Result};
 use engine_weights::{Dtype, GgufFile, SafetensorsFile, TensorView};
 use std::path::Path;
@@ -56,9 +66,39 @@ impl Matrix {
     }
 }
 
+/// How a layer's blocks add to the hidden state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Residual {
+    /// One stream: each block normalises it, and its output is added back to it.
+    Single,
+}
+
+/// One layer: a token mixer, then a feed-forward.
 #[derive(Debug, Clone)]
-pub struct LayerWeights {
-    pub attn_norm: Vec<f32>,
+pub struct Layer {
+    pub mixer: Mixer,
+    pub ffn: FeedForward,
+}
+
+/// What mixes information between tokens.
+#[derive(Debug, Clone)]
+pub enum Mixer {
+    /// Softmax attention over the paged KV cache, with rotary positions.
+    Attention(AttentionBlock),
+}
+
+/// What transforms each token on its own.
+#[derive(Debug, Clone)]
+pub enum FeedForward {
+    /// `down(silu(gate(x)) * up(x))`.
+    SwiGlu(SwiGluBlock),
+}
+
+/// Grouped-query attention: RMS norm, projections to queries, keys and values (each with an
+/// optional bias), rotary embedding, attention over the cache, and an output projection.
+#[derive(Debug, Clone)]
+pub struct AttentionBlock {
+    pub norm: Vec<f32>,
     pub q: Matrix,
     pub k: Matrix,
     pub v: Matrix,
@@ -67,19 +107,39 @@ pub struct LayerWeights {
     pub k_bias: Option<Vec<f32>>,
     pub v_bias: Option<Vec<f32>>,
     pub o_bias: Option<Vec<f32>>,
-    pub ffn_norm: Vec<f32>,
+    /// Which layer of the KV cache holds this block's keys and values.
+    pub kv_layer: u32,
+}
+
+/// RMS norm, then a SwiGLU feed-forward.
+#[derive(Debug, Clone)]
+pub struct SwiGluBlock {
+    pub norm: Vec<f32>,
     pub gate: Matrix,
     pub up: Matrix,
     pub down: Matrix,
 }
 
-enum Source {
+impl Layer {
+    /// The layer's matrices, in the order of the forward pass.
+    pub fn matrices(&self) -> impl Iterator<Item = &Matrix> {
+        let mixer = match &self.mixer {
+            Mixer::Attention(a) => [&a.q, &a.k, &a.v, &a.o],
+        };
+        let ffn = match &self.ffn {
+            FeedForward::SwiGlu(f) => [&f.gate, &f.up, &f.down],
+        };
+        mixer.into_iter().chain(ffn)
+    }
+}
+
+pub(crate) enum Source {
     Gguf(GgufFile),
     Safetensors(SafetensorsFile),
 }
 
 impl Source {
-    fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
+    pub(crate) fn tensor(&self, name: &str) -> Option<TensorView<'_>> {
         match self {
             Source::Gguf(f) => f.tensor(name),
             Source::Safetensors(f) => f.tensor(name),
@@ -93,7 +153,7 @@ impl Source {
         }
     }
 
-    fn format(&self) -> &'static str {
+    pub(crate) fn format(&self) -> &'static str {
         match self {
             Source::Gguf(_) => "GGUF",
             Source::Safetensors(_) => "safetensors",
@@ -106,8 +166,9 @@ pub struct ModelWeights {
     config: ModelConfig,
     source: Source,
     rope: RopePairing,
+    residual: Residual,
     embed: Matrix,
-    layers: Vec<LayerWeights>,
+    layers: Vec<Layer>,
     final_norm: Vec<f32>,
     output: Matrix,
 }
@@ -119,51 +180,6 @@ impl std::fmt::Debug for ModelWeights {
             .field("config", &self.config)
             .field("rope", &self.rope)
             .finish_non_exhaustive()
-    }
-}
-
-/// The tensor names of one layer in a source's naming scheme.
-struct LayerNames {
-    attn_norm: String,
-    q: String,
-    k: String,
-    v: String,
-    o: String,
-    ffn_norm: String,
-    gate: String,
-    up: String,
-    down: String,
-}
-
-impl LayerNames {
-    fn gguf(i: u32) -> LayerNames {
-        let n = |s: &str| format!("blk.{i}.{s}");
-        LayerNames {
-            attn_norm: n("attn_norm"),
-            q: n("attn_q"),
-            k: n("attn_k"),
-            v: n("attn_v"),
-            o: n("attn_output"),
-            ffn_norm: n("ffn_norm"),
-            gate: n("ffn_gate"),
-            up: n("ffn_up"),
-            down: n("ffn_down"),
-        }
-    }
-
-    fn hf(i: u32) -> LayerNames {
-        let n = |s: &str| format!("model.layers.{i}.{s}");
-        LayerNames {
-            attn_norm: n("input_layernorm"),
-            q: n("self_attn.q_proj"),
-            k: n("self_attn.k_proj"),
-            v: n("self_attn.v_proj"),
-            o: n("self_attn.o_proj"),
-            ffn_norm: n("post_attention_layernorm"),
-            gate: n("mlp.gate_proj"),
-            up: n("mlp.up_proj"),
-            down: n("mlp.down_proj"),
-        }
     }
 }
 
@@ -238,9 +254,7 @@ impl ModelWeights {
     fn resolve(source: Source, config: ModelConfig, rope: RopePairing) -> Result<ModelWeights> {
         let gguf = matches!(source, Source::Gguf(_));
         let hidden = config.hidden_size as usize;
-        let inter = config.intermediate_size as usize;
         let vocab = config.vocab_size as usize;
-        let kv_dim = (config.num_kv_heads * config.head_dim()) as usize;
 
         let embed_name = if gguf {
             "token_embd.weight"
@@ -248,36 +262,21 @@ impl ModelWeights {
             "model.embed_tokens.weight"
         };
         let embed = matrix(&source, embed_name, vocab, hidden)?;
-        let mut layers = Vec::with_capacity(config.num_layers as usize);
-        for i in 0..config.num_layers {
-            let names = if gguf {
-                LayerNames::gguf(i)
-            } else {
-                LayerNames::hf(i)
-            };
-            let w = |name: &str| format!("{name}.weight");
-            let bias = |name: &str, len: usize, wanted: bool| -> Result<Option<Vec<f32>>> {
-                if wanted {
-                    vector(&source, &format!("{name}.bias"), len).map(Some)
-                } else {
-                    Ok(None)
+        let (layers, residual) = match config.arch {
+            ModelArch::Llama3 | ModelArch::Qwen25 => recipe::dense(&source, &config)?,
+        };
+        // The KV cache has one layer for each layer of the configuration (`KvLayout`).
+        for (i, layer) in layers.iter().enumerate() {
+            match &layer.mixer {
+                Mixer::Attention(a) if a.kv_layer >= config.num_layers => {
+                    return Err(EngineError::Config(format!(
+                        "layer {i} keeps its keys and values in cache layer {}, past the {} the \
+                         cache has",
+                        a.kv_layer, config.num_layers
+                    )));
                 }
-            };
-            layers.push(LayerWeights {
-                attn_norm: vector(&source, &w(&names.attn_norm), hidden)?,
-                q: matrix(&source, &w(&names.q), hidden, hidden)?,
-                k: matrix(&source, &w(&names.k), kv_dim, hidden)?,
-                v: matrix(&source, &w(&names.v), kv_dim, hidden)?,
-                o: matrix(&source, &w(&names.o), hidden, hidden)?,
-                q_bias: bias(&names.q, hidden, config.qkv_bias)?,
-                k_bias: bias(&names.k, kv_dim, config.qkv_bias)?,
-                v_bias: bias(&names.v, kv_dim, config.qkv_bias)?,
-                o_bias: bias(&names.o, hidden, config.o_bias)?,
-                ffn_norm: vector(&source, &w(&names.ffn_norm), hidden)?,
-                gate: matrix(&source, &w(&names.gate), inter, hidden)?,
-                up: matrix(&source, &w(&names.up), inter, hidden)?,
-                down: matrix(&source, &w(&names.down), hidden, inter)?,
-            });
+                Mixer::Attention(_) => {}
+            }
         }
         let (norm_name, output_name) = if gguf {
             ("output_norm.weight", "output.weight")
@@ -298,6 +297,7 @@ impl ModelWeights {
             config,
             source,
             rope,
+            residual,
             embed,
             layers,
             final_norm,
@@ -322,8 +322,13 @@ impl ModelWeights {
         &self.embed
     }
 
-    pub fn layers(&self) -> &[LayerWeights] {
+    /// The layers, in order.
+    pub fn layers(&self) -> &[Layer] {
         &self.layers
+    }
+
+    pub fn residual(&self) -> Residual {
+        self.residual
     }
 
     pub fn final_norm(&self) -> &[f32] {
@@ -358,16 +363,12 @@ impl ModelWeights {
     pub fn matrices(&self) -> impl Iterator<Item = &Matrix> {
         let tied = self.output == self.embed;
         std::iter::once(&self.embed)
-            .chain(
-                self.layers
-                    .iter()
-                    .flat_map(|l| [&l.q, &l.k, &l.v, &l.o, &l.gate, &l.up, &l.down]),
-            )
+            .chain(self.layers.iter().flat_map(Layer::matrices))
             .chain((!tied).then_some(&self.output))
     }
 }
 
-fn missing(source: &Source, name: &str) -> EngineError {
+pub(crate) fn missing(source: &Source, name: &str) -> EngineError {
     EngineError::format(
         source.format(),
         format!("tensor `{name}` is missing from the model"),
@@ -384,7 +385,7 @@ fn wrong_shape(source: &Source, t: &TensorView<'_>, expected: &[usize]) -> Engin
     )
 }
 
-fn matrix(source: &Source, name: &str, rows: usize, cols: usize) -> Result<Matrix> {
+pub(crate) fn matrix(source: &Source, name: &str, rows: usize, cols: usize) -> Result<Matrix> {
     let t = source.tensor(name).ok_or_else(|| missing(source, name))?;
     if t.shape != [rows as u64, cols as u64] {
         return Err(wrong_shape(source, &t, &[rows, cols]));
@@ -410,7 +411,7 @@ fn matrix(source: &Source, name: &str, rows: usize, cols: usize) -> Result<Matri
 }
 
 /// A one-dimensional tensor, decoded to `f32`.
-fn vector(source: &Source, name: &str, len: usize) -> Result<Vec<f32>> {
+pub(crate) fn vector(source: &Source, name: &str, len: usize) -> Result<Vec<f32>> {
     let t = source.tensor(name).ok_or_else(|| missing(source, name))?;
     if t.shape != [len as u64] {
         return Err(wrong_shape(source, &t, &[len]));

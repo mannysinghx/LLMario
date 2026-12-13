@@ -14,7 +14,9 @@ pub mod parity;
 
 use engine_backend::dequant::dequantize_row;
 use engine_backend::f16::{f16_to_f32, f32_to_f16};
-use engine_backend::{ComputeBackend, KvDtype, Matrix, ModelWeights, RopePairing};
+use engine_backend::{
+    ComputeBackend, FeedForward, KvDtype, Matrix, Mixer, ModelWeights, Residual, RopePairing,
+};
 use engine_core::ModelArch;
 use engine_proto::{ExecutionBatch, ExecutionResult};
 use engine_weights::Dtype;
@@ -625,20 +627,25 @@ impl Oracle {
             layers: w
                 .layers()
                 .iter()
-                .map(|l| OracleLayer {
-                    attn_norm: wide(&l.attn_norm),
-                    q: rows_of(w, &l.q),
-                    k: rows_of(w, &l.k),
-                    v: rows_of(w, &l.v),
-                    o: rows_of(w, &l.o),
-                    q_bias: bias(&l.q_bias),
-                    k_bias: bias(&l.k_bias),
-                    v_bias: bias(&l.v_bias),
-                    o_bias: bias(&l.o_bias),
-                    ffn_norm: wide(&l.ffn_norm),
-                    gate: rows_of(w, &l.gate),
-                    up: rows_of(w, &l.up),
-                    down: rows_of(w, &l.down),
+                .map(|l| match (&l.mixer, &l.ffn) {
+                    (Mixer::Attention(a), FeedForward::SwiGlu(f)) => {
+                        assert_eq!(w.residual(), Residual::Single);
+                        OracleLayer {
+                            attn_norm: wide(&a.norm),
+                            q: rows_of(w, &a.q),
+                            k: rows_of(w, &a.k),
+                            v: rows_of(w, &a.v),
+                            o: rows_of(w, &a.o),
+                            q_bias: bias(&a.q_bias),
+                            k_bias: bias(&a.k_bias),
+                            v_bias: bias(&a.v_bias),
+                            o_bias: bias(&a.o_bias),
+                            ffn_norm: wide(&f.norm),
+                            gate: rows_of(w, &f.gate),
+                            up: rows_of(w, &f.up),
+                            down: rows_of(w, &f.down),
+                        }
+                    }
                 })
                 .collect(),
             final_norm: wide(w.final_norm()),

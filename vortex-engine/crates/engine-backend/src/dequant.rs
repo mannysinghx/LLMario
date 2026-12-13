@@ -377,12 +377,15 @@ mod tests {
 
     #[test]
     fn iq4_nl_block() {
-        // Every code 0..16 appears in both halves; the table is llama.cpp's `kvalues_iq4nl`.
+        // Every code 0..16 appears in both halves, and no byte holds the same code in both of
+        // its nibbles (so the order of the halves is tested); the table is llama.cpp's
+        // `kvalues_iq4nl`.
         let table = [
             -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
         ];
         let d = 0.0625f32;
-        let code = |i: usize| ((i * 5 + 3) % 16) as u8;
+        let code = |i: usize| ((i * 5 + 3 + 7 * (i / 16)) % 16) as u8;
+        assert!((0..16).all(|j| code(j) != code(j + 16)));
         let mut blk = half(d).to_vec();
         for j in 0..16 {
             blk.push(code(j) | (code(j + 16) << 4));

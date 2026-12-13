@@ -55,7 +55,7 @@ mod gpu;
 use crate::batch::{check_batch, check_slot};
 use crate::dequant::dequantize_row;
 use crate::kv::{HostKvStore, KvDtype, KvLayout, SharedPool};
-use crate::model::{Matrix, ModelWeights, RopePairing};
+use crate::model::{FeedForward, Matrix, Mixer, ModelWeights, Residual, RopePairing};
 use crate::rope::rope_table;
 use crate::segments::{PARTIAL_SLOTS_PER_TOKEN, SEGMENT, attention_call};
 use crate::{BackendOptions, BufferHandle, ComputeBackend, FenceId, argmax};
@@ -247,14 +247,24 @@ fn gemm_kernel(dtype: Dtype) -> Result<Kernel> {
     })
 }
 
-/// Where each layer's vectors are in the vectors buffer, in floats.
+/// Where each layer's vectors are in the vectors buffer, in floats, block by block.
 struct LayerVectors {
-    attn_norm: u32,
-    ffn_norm: u32,
-    q_bias: Option<u32>,
-    k_bias: Option<u32>,
-    v_bias: Option<u32>,
-    o_bias: Option<u32>,
+    mixer: MixerVectors,
+    ffn: FfnVectors,
+}
+
+enum MixerVectors {
+    Attention {
+        norm: u32,
+        q_bias: Option<u32>,
+        k_bias: Option<u32>,
+        v_bias: Option<u32>,
+        o_bias: Option<u32>,
+    },
+}
+
+enum FfnVectors {
+    SwiGlu { norm: u32 },
 }
 
 /// The buffers of the forward pass, all made when the backend is built.
@@ -394,18 +404,26 @@ impl MetalBackend {
             Ok(at)
         };
         let mut layer_vectors = Vec::with_capacity(weights.layers().len());
-        for lw in weights.layers() {
+        for layer in weights.layers() {
             let bias = |put: &mut dyn FnMut(&[f32]) -> Result<u32>, b: &Option<Vec<f32>>| {
                 b.as_deref().map(put).transpose()
             };
-            layer_vectors.push(LayerVectors {
-                attn_norm: put(&lw.attn_norm)?,
-                ffn_norm: put(&lw.ffn_norm)?,
-                q_bias: bias(&mut put, &lw.q_bias)?,
-                k_bias: bias(&mut put, &lw.k_bias)?,
-                v_bias: bias(&mut put, &lw.v_bias)?,
-                o_bias: bias(&mut put, &lw.o_bias)?,
-            });
+            // The two norms first, then the biases: the order the buffer has always had.
+            let (mixer, ffn) = match (&layer.mixer, &layer.ffn) {
+                (Mixer::Attention(a), FeedForward::SwiGlu(f)) => {
+                    let attn_norm = put(&a.norm)?;
+                    let ffn_norm = put(&f.norm)?;
+                    let mixer = MixerVectors::Attention {
+                        norm: attn_norm,
+                        q_bias: bias(&mut put, &a.q_bias)?,
+                        k_bias: bias(&mut put, &a.k_bias)?,
+                        v_bias: bias(&mut put, &a.v_bias)?,
+                        o_bias: bias(&mut put, &a.o_bias)?,
+                    };
+                    (mixer, FfnVectors::SwiGlu { norm: ffn_norm })
+                }
+            };
+            layer_vectors.push(LayerVectors { mixer, ffn });
         }
         let final_norm = put(weights.final_norm())?;
         let rope = rope_table(cfg.rope_theta, cfg.head_dim() as usize, opts.max_context);
@@ -606,106 +624,126 @@ impl MetalBackend {
             );
         };
 
-        for (l, (lw, lv)) in self
-            .weights
-            .layers()
-            .iter()
-            .zip(&self.layer_vectors)
-            .enumerate()
-        {
-            // The first layer has no projection to add; every later norm adds the previous
-            // sub-layer's output to the residual stream first.
-            norm(0, t, 0, l > 0, lv.attn_norm);
-            self.gemv(pass, &lw.q, &b.n, &b.q, lv.q_bias, t)?;
-            self.gemv(pass, &lw.k, &b.n, &b.k, lv.k_bias, t)?;
-            self.gemv(pass, &lw.v, &b.n, &b.v, lv.v_bias, t)?;
-            rope(&b.q, heads);
-            rope(&b.k, kv_heads);
+        // One residual stream: a block leaves its output in `proj`, and the next norm (the
+        // next block's first step, or the final norm) adds it to `x` before normalising. The
+        // first block has nothing to add.
+        match self.weights.residual() {
+            Residual::Single => {}
+        }
+        let mut pending = false;
+        for (layer, lv) in self.weights.layers().iter().zip(&self.layer_vectors) {
+            match (&layer.mixer, &lv.mixer) {
+                (
+                    Mixer::Attention(lw),
+                    MixerVectors::Attention {
+                        norm: attn_norm,
+                        q_bias,
+                        k_bias,
+                        v_bias,
+                        o_bias,
+                    },
+                ) => {
+                    let l = lw.kv_layer as usize;
+                    norm(0, t, 0, pending, *attn_norm);
+                    self.gemv(pass, &lw.q, &b.n, &b.q, *q_bias, t)?;
+                    self.gemv(pass, &lw.k, &b.n, &b.k, *k_bias, t)?;
+                    self.gemv(pass, &lw.v, &b.n, &b.v, *v_bias, t)?;
+                    rope(&b.q, heads);
+                    rope(&b.k, kv_heads);
 
-            let (key_base, value_base) = (
-                layout.key_offset(l, 0) as u64,
-                layout.value_offset(l, 0) as u64,
-            );
-            let store = KvStoreParams {
-                slot_bytes,
-                key_base,
-                value_base,
-                token_bytes: layout.token_bytes() as u32,
-                kv_dim: kv_dim as u32,
-                block_tokens: layout.block_tokens,
-                f16,
-                tokens: t as u32,
-                _pad: 0,
-            };
-            pass.run(
-                Kernel::KvStore,
-                &store,
-                &[(&b.k, 0), (&b.v, 0), (pool_buf, 0), (&b.slot_mapping, 0)],
-                Grid::Threads(kv_dim, t, 1),
-            );
-            // As many tokens a call as the partial buffer holds the segments of.
-            let mut first = 0;
-            while first < t {
-                let (count, segs) = attention_call(&batch.positions[first..t], self.partial_slots);
-                if count == 0 {
-                    return Err(fault(format!(
-                        "position {} has more segments than the {} the attention buffer holds",
-                        batch.positions[first], self.partial_slots
-                    )));
+                    let (key_base, value_base) = (
+                        layout.key_offset(l, 0) as u64,
+                        layout.value_offset(l, 0) as u64,
+                    );
+                    let store = KvStoreParams {
+                        slot_bytes,
+                        key_base,
+                        value_base,
+                        token_bytes: layout.token_bytes() as u32,
+                        kv_dim: kv_dim as u32,
+                        block_tokens: layout.block_tokens,
+                        f16,
+                        tokens: t as u32,
+                        _pad: 0,
+                    };
+                    pass.run(
+                        Kernel::KvStore,
+                        &store,
+                        &[(&b.k, 0), (&b.v, 0), (pool_buf, 0), (&b.slot_mapping, 0)],
+                        Grid::Threads(kv_dim, t, 1),
+                    );
+                    // As many tokens a call as the partial buffer holds the segments of.
+                    let mut first = 0;
+                    while first < t {
+                        let (count, segs) =
+                            attention_call(&batch.positions[first..t], self.partial_slots);
+                        if count == 0 {
+                            return Err(fault(format!(
+                                "position {} has more segments than the {} the attention buffer holds",
+                                batch.positions[first], self.partial_slots
+                            )));
+                        }
+                        let attention = AttnParams {
+                            slot_bytes,
+                            key_base,
+                            value_base,
+                            token_bytes: layout.token_bytes() as u32,
+                            heads,
+                            kv_heads,
+                            head_dim,
+                            block_tokens: layout.block_tokens,
+                            f16,
+                            width: self.gpu.width(Kernel::Attention) as u32,
+                            tokens: count as u32,
+                            scale: 1.0 / (head_dim as f32).sqrt(),
+                            first_token: first as u32,
+                            segs,
+                            combine_threads: self.combine_threads as u32,
+                            combine_width: self.gpu.width(Kernel::AttentionCombine) as u32,
+                            _pad: 0,
+                        };
+                        pass.run(
+                            Kernel::Attention,
+                            &attention,
+                            &[
+                                (&b.q, 0),
+                                (&b.partial, 0),
+                                (pool_buf, 0),
+                                (&b.positions, 0),
+                                (&b.table_offsets, 0),
+                                (&b.block_tables, 0),
+                            ],
+                            Grid::Groups(segs as usize, heads as usize, count),
+                        );
+                        pass.run(
+                            Kernel::AttentionCombine,
+                            &attention,
+                            &[(&b.partial, 0), (&b.attn, 0), (&b.positions, 0)],
+                            Grid::Sized(self.combine_threads, heads as usize, count, 1),
+                        );
+                        first += count;
+                    }
+
+                    self.gemv(pass, &lw.o, &b.attn, &b.proj, *o_bias, t)?;
                 }
-                let attention = AttnParams {
-                    slot_bytes,
-                    key_base,
-                    value_base,
-                    token_bytes: layout.token_bytes() as u32,
-                    heads,
-                    kv_heads,
-                    head_dim,
-                    block_tokens: layout.block_tokens,
-                    f16,
-                    width: self.gpu.width(Kernel::Attention) as u32,
-                    tokens: count as u32,
-                    scale: 1.0 / (head_dim as f32).sqrt(),
-                    first_token: first as u32,
-                    segs,
-                    combine_threads: self.combine_threads as u32,
-                    combine_width: self.gpu.width(Kernel::AttentionCombine) as u32,
-                    _pad: 0,
-                };
-                pass.run(
-                    Kernel::Attention,
-                    &attention,
-                    &[
-                        (&b.q, 0),
-                        (&b.partial, 0),
-                        (pool_buf, 0),
-                        (&b.positions, 0),
-                        (&b.table_offsets, 0),
-                        (&b.block_tables, 0),
-                    ],
-                    Grid::Groups(segs as usize, heads as usize, count),
-                );
-                pass.run(
-                    Kernel::AttentionCombine,
-                    &attention,
-                    &[(&b.partial, 0), (&b.attn, 0), (&b.positions, 0)],
-                    Grid::Sized(self.combine_threads, heads as usize, count, 1),
-                );
-                first += count;
             }
-
-            self.gemv(pass, &lw.o, &b.attn, &b.proj, lv.o_bias, t)?;
-            norm(0, t, 0, true, lv.ffn_norm);
-            self.gemv(pass, &lw.gate, &b.n, &b.gate, None, t)?;
-            self.gemv(pass, &lw.up, &b.n, &b.up, None, t)?;
-            let count = (t * cfg.intermediate_size as usize) as u32;
-            pass.run(
-                Kernel::Swiglu,
-                &count,
-                &[(&b.gate, 0), (&b.up, 0)],
-                Grid::Threads(count as usize, 1, 1),
-            );
-            self.gemv(pass, &lw.down, &b.gate, &b.proj, None, t)?;
+            pending = true;
+            match (&layer.ffn, &lv.ffn) {
+                (FeedForward::SwiGlu(lw), FfnVectors::SwiGlu { norm: ffn_norm }) => {
+                    norm(0, t, 0, pending, *ffn_norm);
+                    self.gemv(pass, &lw.gate, &b.n, &b.gate, None, t)?;
+                    self.gemv(pass, &lw.up, &b.n, &b.up, None, t)?;
+                    let count = (t * cfg.intermediate_size as usize) as u32;
+                    pass.run(
+                        Kernel::Swiglu,
+                        &count,
+                        &[(&b.gate, 0), (&b.up, 0)],
+                        Grid::Threads(count as usize, 1, 1),
+                    );
+                    self.gemv(pass, &lw.down, &b.gate, &b.proj, None, t)?;
+                }
+            }
+            pending = true;
         }
 
         // Logits, for decode rows: their tokens are the batch's last ones, one per row. The
@@ -713,7 +751,7 @@ impl MetalBackend {
         // and values are already in the pool, which is all a prefill token is for).
         let decode = batch.num_decode_seqs as usize;
         if decode > 0 {
-            norm(t - decode, decode, 0, true, self.final_norm);
+            norm(t - decode, decode, 0, pending, self.final_norm);
             self.gemv(pass, self.weights.output(), &b.n, &b.logits, None, decode)?;
         }
         Ok(())

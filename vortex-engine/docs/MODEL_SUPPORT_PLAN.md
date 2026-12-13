@@ -207,6 +207,17 @@ The engine CI script runs before any push, and the push is proposed once, for ap
   - the speed benchmarks of "After Phase 4: speed" show no regression.
 
   This is the stage that makes everything after it general. It changes no model's output.
+- **Done 2026-12-13** (owner: "Yes, start stage 2", then "Yes, go ahead" to the outline).
+  `model.rs` has `Layer { mixer: Mixer, ffn: FeedForward }`, with `Mixer::Attention` and
+  `FeedForward::SwiGlu`. Each attention block names its KV-cache layer (`kv_layer`), so layers
+  without keys and values can follow. `recipe.rs` holds the `dense` recipe of `llama` and
+  `qwen2`. One change from the wording above: the residual style is set once for the model
+  (`ModelWeights::residual`), not per layer, because Qwen4's hyper-connections cover the whole
+  model. Proof: `tests/logits_record.rs` recorded 160 cases (60.1 million logits) on 56e960c,
+  covering both CPU paths, Metal, Vulkan, every tiny model and Qwen2.5-0.5B. The restructured
+  code matches every value bit for bit; a 1e-4 change to the CPU's attention scale made all 80
+  CPU cases fail. Speed: paired runs of the old and new binaries gave Metal 0.995, Vulkan 0.987
+  and CPU 0.996. Two identical binaries spread 0.979 to 1.025, so all three are within noise.
 
 ### Stage 3: new blocks on the CPU, and a parity harness for any recipe
 
@@ -312,7 +323,7 @@ mission (specification §1).
 ## Open decisions for the owner
 
 1. **Approve stage 1**, the only work proposed now.
-2. **Stage 2 touches all three backends.** It is a restructuring with no change in output, and
+2. **Settled 2026-12-13: restructure** (the owner started stage 2). **Stage 2 touches all three backends.** It is a restructuring with no change in output, and
    bit-identical tests prove that. The alternative is to keep the fixed shape and add Qwen4
    beside it: less work now, and every later model costs more.
 3. **Chat templates.** Either keep writing built-in templates, one per family, or add a Jinja

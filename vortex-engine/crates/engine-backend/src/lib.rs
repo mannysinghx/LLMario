@@ -37,12 +37,16 @@ pub mod kv;
 #[cfg(target_os = "macos")]
 pub mod metal;
 pub mod model;
+pub mod recipe;
 pub mod rope;
 mod segments;
 pub mod vulkan;
 
 pub use kv::{HostKvStore, KvDtype, KvLayout, SharedPool};
-pub use model::{LayerWeights, Matrix, ModelWeights, RopePairing};
+pub use model::{
+    AttentionBlock, FeedForward, Layer, Matrix, Mixer, ModelWeights, Residual, RopePairing,
+    SwiGluBlock,
+};
 
 use engine_core::{EngineError, Result};
 use engine_proto::{ExecutionBatch, ExecutionResult};

@@ -10,6 +10,23 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-13, model support stage 2 done (branch `claude/vortex-model-support`; committed
+  locally, not pushed, CI not yet run on it).** The forward pass is now a list of blocks:
+  `Layer { mixer, ffn }` and the `dense` recipe (`recipe.rs`). The CPU, Metal and Vulkan
+  backends loop over it. Details and proof are in MODEL_SUPPORT_PLAN.md, stage 2. In short:
+  160 cases of logits are bit-identical to 56e960c, the check fails when the code is
+  perturbed, and speed is unchanged. Also:
+  - `scripts/mutation-check.py`: five CPU patterns followed the code; #30 (Q4_K's minimum)
+    matched twice after stage 1 added Q5_K and is now unique. Four new mutations (236 to 239)
+    cover the Q5_K fifth bit and minimum, IQ4_NL's nibble order and the split part. All 41
+    mutations of the changed files are caught. #238 at first was not: stage 1's `iq4_nl_block`
+    test put the same code in both nibbles of every byte. It is fixed.
+  - Checks on the working tree: fmt and clippy `-D warnings` clean; `cargo test --workspace`
+    342 passed, 0 failed, 36 ignored.
+  - Rerunning the logits check: `VORTEX_LOGITS_DIR=<dir> VORTEX_LOGITS_MODE=record` on the
+    commit before a change, then `check` on the change, with `VORTEX_TEST_MODEL` and
+    `VORTEX_VULKAN_LOADER` set (the test's header says so).
+  - Next: both local CI scripts and one push, on the owner's word; stage 3 only when asked.
 - **2026-12-13, model support stage 1 done (branch `claude/vortex-model-support`, from
   8bf82d0).** Both local CI scripts passed on 40478ef on 2026-12-13 (engine: macOS 374 and
   Linux 349 passed, 0 failed, Vulkan tests run; repository: all six jobs). Pushed on the
