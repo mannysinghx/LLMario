@@ -366,7 +366,7 @@ The engine CI script runs before any push, and the push is proposed once, for ap
   matrices and all experts of 17 layers. The IQ4_NL tensors (11.8 GB) are the two embedding
   tables (`token_embd`, `per_layer_token_embd`), which are only looked up, never multiplied.
   **Decided (owner, 2026-12-14, "Yes, option 1"):** both are added to the CPU in stage 5 (see
-  "CPU formats" there). Rejected: waiting for stage 7 (no real-model run until then),
+  "CPU formats" there; the stage 5 outline corrects how much work that is). Rejected: waiting for stage 7 (no real-model run until then),
   converting Q5_K at load (about 5 GB more resident memory, against the ≤16 GB goal), and a
   different download of the model.
 
@@ -381,8 +381,8 @@ The engine CI script runs before any push, and the push is proposed once, for ap
   It is checked against `llama-tokenize` on a fixed text set: code, CJK, emoji and special
   tokens.
 - **Chat template.** Qwen4's is added as a built-in template (see decision 3).
-- **CPU formats (owner's decision, end of stage 4).** Q5_K joins the CPU matrix kernels
-  (scalar, NEON and AVX, checked against hand-built blocks and llama.cpp like Q4_K and Q6_K).
+- **CPU formats (owner's decision, end of stage 4).** Q5_K joins the CPU's matrix formats
+  (no new kernel is needed: see finding 1 of the outline below).
   Tables that are only looked up (`token_embd`, `per_layer_token_embd`) accept any format
   `dequantize_row` decodes, IQ4_NL included, instead of the matrix check. The format check
   becomes per backend: Metal and Vulkan keep refusing Q5_K by name until stage 7.
@@ -390,6 +390,147 @@ The engine CI script runs before any push, and the push is proposed once, for ap
   fixed prompts. This maps 36 GB on the 64 GB Mac, so I ask before each run and check memory
   and swap first.
 - **Done when:** `vortex serve` answers chat requests with Qwen4.
+
+#### Stage 5 outline (2026-12-14, for the owner's approval; no code yet)
+
+Owner: "Yes, write outline". Branch `claude/vortex-stage5-serve`, made from 3bf7d51.
+
+**What is general and what is Qwen4's own.** Parts A, B and D serve every model; part C is
+Qwen4's alone; part E is the check on the real file.
+
+**Two findings from reading the code for this outline.**
+
+1. **The CPU needs no new multiply kernels for Q5_K.** The "CPU formats" bullet above (and
+   my answer to the owner) said Q5_K needs scalar, NEON and AVX kernels. That is wrong.
+   `matmul` in `cpu/mod.rs` decodes each weight row to f32 with `dequantize_row`, then takes
+   dot products, and `dequantize_row` has decoded Q5_K and IQ4_NL since stage 1. The CPU
+   also has no AVX path at all (scalar and NEON only). Part A is therefore a change to the
+   format check, plus tests.
+2. **Qwen4's chat template would be misread today.** It contains `<|im_start|>`, so
+   `ChatTemplate::detect` takes it for plain ChatML. Its own template, read from the file's
+   header, also writes a system line `Reasoning effort is set to high.` and opens the reply
+   with `<think>`. ChatML writes neither, so the prompt would be wrong with no error. Part C
+   fixes this.
+
+**A. Formats (general: every model file with Q5_K matrices or IQ4_NL tables).**
+
+- `engine-backend/src/dequant.rs`: `SUPPORTED_WEIGHT_DTYPES` (formats every backend
+  multiplies) is replaced by `DECODED_DTYPES` (what `dequantize_row` decodes: the eight of
+  today plus Q5_K and IQ4_NL).
+- `model.rs`: `matrix()` and `matrices()` accept any decoded format. Each backend then
+  checks the formats it multiplies:
+  - the CPU multiplies every decoded format;
+  - Metal and Vulkan already choose a kernel per format (`gemv_kernel`) and refuse others by
+    name. I check that they do so when the backend is built, for every matrix, and not at
+    the first batch, and fix it if not.
+- Embedding tables are looked up row by row with `dequantize_row` on every backend, so
+  IQ4_NL tables need no kernel anywhere.
+- `vortex inspect` stops saying "no backend runs it as a matrix" for these two formats, and
+  says "CPU only".
+- **Tests:**
+  - a tiny model whose matrices are Q5_K and whose embedding is IQ4_NL passes the llama.cpp
+    harness. The tensor bytes are random blocks with sensible scales, and llama.cpp reads
+    the same bytes;
+  - Metal and Vulkan refuse that model, naming Q5_K.
+
+**B. A tokenizer from the GGUF's own vocabulary (general: every BPE GGUF with a known
+pre-tokenizer).**
+
+- `engine-weights`: read `tokenizer.ggml.model`, `pre`, `tokens`, `token_type`, `merges`,
+  `eos_token_id` and `add_bos_token` (the GGUF reader already reads string arrays).
+- `engine-core/src/tokenizer.rs`: `Tokenizer::from_gguf(...)`, built with the `tokenizers`
+  crate already in use:
+  - a byte-level BPE model from the tokens and merges;
+  - a split by the pre-tokenizer's pattern, then byte-level mapping;
+  - control and user-defined tokens (`token_type` 3 and 4) as special tokens;
+  - `ignore_merges` where llama.cpp sets it.
+- **Pre-tokenizers:** `qwen2`, `qwen35` and `qwen4` first, with their patterns copied from
+  llama.cpp b13132 `src/llama-vocab.cpp` (MIT). Any other name is refused by name.
+  SentencePiece vocabularies (`tokenizer.ggml.model = llama`) are refused too.
+- `engine-cli/src/setup.rs`: the tokenizer comes from `--tokenizer`, else a `tokenizer.json`
+  beside the model (as today), else the GGUF's vocabulary. `vortex serve` prints which one.
+- **Tests:**
+  - unit tests on a tiny vocabulary;
+  - Qwen2.5-0.5B's GGUF vocabulary gives the same ids as its `tokenizer.json`, on a fixed
+    set of texts (code, CJK, emoji, special tokens, runs of spaces and newlines);
+  - the real Qwen4 file gives the same ids as `llama-tokenize`, on the same texts. That tool
+    loads the vocabulary only (`vocab_only`), so this reads no weights and needs no 36 GB
+    load.
+
+**C. Qwen4's chat template (Qwen4 only).**
+
+- `engine-server/src/template.rs` gains `ChatTemplate::Qwen4`, detected by its system line
+  and checked before ChatML. It renders as the file's template does for text messages:
+  - the system line `Reasoning effort is set to high.` (the template's default);
+  - each system, developer (as system) and user message;
+  - earlier assistant messages as `<think></think>` plus their content;
+  - `<|im_start|>assistant\n<think>` to start the reply.
+
+  Tool messages are refused with an error; tools are stage 10.
+- **The reply** contains the model's reasoning, then `</think>`, then the answer. Stage 5
+  returns it as it is. Splitting it into a separate reasoning field is stage 10 work, with
+  tool calls.
+- **Decision 3 stays open.** This is the built-in route. A Jinja engine (`minijinja`) would
+  render any model's own template, and needs the owner's word.
+- **Tests:** the rendered prompt equals what llama.cpp renders from the file's own template
+  for the same messages.
+
+**D. Serving recurrent models (general: Qwen4 now, and `qwen3next` and `qwen35moe` later).**
+
+- `engine-core`: `ModelConfig::recurrent_state_bytes()`, which is 0 for a model with no
+  recurrent state.
+- `engine-scheduler/src/launch.rs`:
+  - `state_slots = max_running` for a recurrent model. The state memory (about 63 MiB a
+    sequence for Qwen4, so 1 GiB at the default of 16) is printed at start-up;
+  - a Qwen4 `max_context` above 2,048 is refused at launch, naming stage 6, rather than
+    batch by batch.
+- `engine-scheduler/src/scheduler.rs`:
+  - **State slots.** A sequence takes a free slot when it starts to run, and returns it when
+    it finishes, is preempted, is cancelled or restarts after a failed read-back. Its rows go
+    in with `push_row_with_state`.
+  - **Restarts.** A preempted or restarted sequence starts again from position 0, which
+    resets its slot (the stage 4 rule). Its state is recomputed rather than resumed.
+  - **Prefix sharing is off** for recurrent models: no cached prefix is matched at
+    admission, and no request waits for another's prefix.
+  - **Speculation is off** for recurrent models.
+
+  Each switch-off is logged once with `tracing::warn!` at start-up and shown in `/metrics`
+  (invariant 5). Stage 8 brings both back.
+- **Tests** on the tiny Qwen4 (scheduler rig, then the server end to end):
+  - output equals a direct backend run;
+  - 8 concurrent streams stay apart;
+  - preemption and cancellation give the same tokens;
+  - slots are reused, and none leaks;
+  - prefix sharing and speculation are refused with their warnings;
+  - `zero_alloc` covers the scheduler's slot handling.
+
+**E. The real Qwen4, on the CPU.**
+
+- **Greedy output** from `vortex` and from `llama-completion` (b13132, same file), on 3
+  fixed prompts, 32 tokens each, compared token by token. A difference is investigated
+  before anything else, and a near-tie in the logits is reported with its values.
+- **Then one chat request** through `vortex serve`.
+- **Before each run:** each run maps 36 GB on the 64 GB Mac. I ask the owner first, and
+  check memory and swap.
+- **Speed is not a goal of this stage.** Every row is decoded for every batch and the
+  delta-net steps run token by token. It is measured and reported with llama.cpp's on the
+  same prompts, for stage 8.
+
+**Not in stage 5:**
+
+- the GPUs (stage 7);
+- contexts over 2,048 tokens (stage 6);
+- speed, prefix sharing and speculation for recurrent models (stage 8);
+- the MTP block (stage 8);
+- tools, reasoning as a separate field, and other templates (stage 10 / decision 3).
+
+**Order of work.** Each part ends with fmt, clippy, the workspace tests and a local commit:
+
+1. A, then B, then C (independent of each other, and small first);
+2. D;
+3. the mutation check on the new code and the stage 2 logits recording (no change for the
+   earlier models);
+4. E, run only on the owner's word.
 
 ### Stage 6: sparse attention past 2,048 tokens
 

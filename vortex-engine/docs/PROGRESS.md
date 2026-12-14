@@ -32,7 +32,12 @@ existing engine under `crates/engine/`; two files were ported from it by copying
     passed, 0 failed, Vulkan tests run; repository: all six jobs). Pushed on the owner's word
     ("Yes, CI then push") as the new branch `claude/vortex-stage4-qwen4`, with this record
     commit (3540e34, the record of the stage 3 part B push, goes out with it).
-  - Next: stage 5 (with the CPU formats) only when asked, starting with an outline.
+  - Stage 5 outline written on 2026-12-14 (owner: "Yes, write outline") in
+    MODEL_SUPPORT_PLAN.md, "Stage 5 outline", on the new local branch
+    `claude/vortex-stage5-serve` (from 3bf7d51). No code yet. It corrects the CPU formats
+    item: Q5_K needs only the format check, because the CPU decodes rows before multiplying.
+    It also found that Qwen4's chat template would be taken for plain ChatML today.
+  - Next: build stage 5 only on the owner's approval of the outline.
 - **2026-12-13, model support stage 3 part B done and pushed (branch
   `claude/vortex-stage3-part-b`, made from ca0540c in the worktree `kind-easley-68624b`,
   whose `vortex-engine/target` links into `/Volumes/LLMarioBuild/kind-easley-68624b`).**
