@@ -280,6 +280,33 @@ pub fn render(engine: &EngineMetrics, server: &ServerMetrics, running: bool) -> 
         "Sequences holding KV blocks.",
         usage.sequences.into(),
     );
+    gauge(
+        &mut out,
+        "vortex_state_slots",
+        "Recurrent-state slots of the backend (0 for a model without recurrent state).",
+        s.state_slots.into(),
+    );
+    gauge(
+        &mut out,
+        "vortex_state_slots_used",
+        "Recurrent-state slots held by running sequences.",
+        s.state_slots_used.into(),
+    );
+    let _ = writeln!(
+        out,
+        "# HELP vortex_feature_off Features switched off for this model (1), with the reason \
+         in the log.\n# TYPE vortex_feature_off gauge"
+    );
+    for (feature, off) in [
+        ("prefix_sharing", s.prefix_sharing_off),
+        ("speculation", s.speculation_off),
+    ] {
+        let _ = writeln!(
+            out,
+            "vortex_feature_off{{feature=\"{feature}\"}} {}",
+            u8::from(off)
+        );
+    }
     out
 }
 
@@ -318,6 +345,9 @@ mod tests {
         engine.usage.tier0_used = 40;
         engine.live = 2;
         engine.execute_us = 1_500_000;
+        engine.scheduler.state_slots = 4;
+        engine.scheduler.state_slots_used = 3;
+        engine.scheduler.prefix_sharing_off = true;
         let server = ServerMetrics::default();
         server.chat_ok.store(5, Ordering::Relaxed);
         server
@@ -365,6 +395,10 @@ mod tests {
             "vortex_requests_live 2",
             "vortex_execute_seconds_total 1.5",
             "vortex_time_to_first_token_seconds_count 1",
+            "vortex_state_slots 4",
+            "vortex_state_slots_used 3",
+            "vortex_feature_off{feature=\"prefix_sharing\"} 1",
+            "vortex_feature_off{feature=\"speculation\"} 0",
         ] {
             assert!(
                 page.lines().any(|line| line == sample),

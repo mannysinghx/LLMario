@@ -24,7 +24,8 @@ use engine_scheduler::{
     Scheduler, StreamEvent, TokenStream, Usage,
 };
 use engine_weights::Dtype;
-use kit::{Driver, TinyModel, TinySpec, write_gguf};
+use kit::qwen4::{Qwen4Spec, write_qwen4};
+use kit::{Driver, Seq, TinySpec, write_gguf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
@@ -48,6 +49,9 @@ pub struct RigOpts {
     pub nvme_slots: u32,
     pub eos: Vec<u32>,
     pub kv_dtype: KvDtype,
+    /// The tiny Qwen4 model, which keeps a recurrent state, instead of the tiny Qwen2.5 one.
+    /// Its backend allows a context of at most `kit::qwen4::TOP_K` tokens.
+    pub qwen4: bool,
 }
 
 impl Default for RigOpts {
@@ -68,6 +72,7 @@ impl Default for RigOpts {
             nvme_slots: 64,
             eos: Vec::new(),
             kv_dtype: KvDtype::F16,
+            qwen4: false,
         }
     }
 }
@@ -95,18 +100,28 @@ pub struct Rig {
     /// Decode rows per batch that belong to one sequence, at most.
     pub longest_chain: usize,
     pub vocab: u32,
-    _model: TinyModel,
+    _model: Kept,
     dir: TempDir,
 }
 
-pub fn backend_options(cfg: &EngineConfig, kv_dtype: KvDtype) -> BackendOptions {
+/// The model file, kept for as long as its weights are mapped.
+pub type Kept = Box<dyn std::any::Any + Send + Sync>;
+
+/// The backend's options for `opts`: for a model with recurrent state, a state slot per
+/// running sequence, as `launch` gives it.
+pub fn backend_options(opts: &RigOpts) -> BackendOptions {
+    let cfg = &opts.cfg;
     BackendOptions {
         block_tokens: cfg.kv_block_tokens,
-        kv_dtype,
+        kv_dtype: opts.kv_dtype,
         max_batch_tokens: cfg.max_batch_tokens as usize,
         max_batch_rows: cfg.max_batch_rows as usize,
         max_context: cfg.max_context as usize,
-        state_slots: 0,
+        state_slots: if opts.qwen4 {
+            cfg.max_running as usize
+        } else {
+            0
+        },
     }
 }
 
@@ -116,7 +131,7 @@ pub struct Parts<S: Tier0Store> {
     pub backend: Box<dyn ComputeBackend>,
     pub weights: Arc<ModelWeights>,
     pub vocab: u32,
-    pub model: TinyModel,
+    pub model: Kept,
     pub dir: TempDir,
 }
 
@@ -190,24 +205,28 @@ fn scheduler_over<S: Tier0Store>(
     };
     let domain = HashDomain::new(1, opts.kv_dtype.hash_tag(), 0, HashDomain::SINGLE_USER_SALT);
     let cache = KvCache::new(kv, domain, store).unwrap();
-    Scheduler::new(&opts.cfg, cache, weights.config().vocab_size, &opts.eos).unwrap()
+    let state_slots = if opts.qwen4 { opts.cfg.max_running } else { 0 };
+    Scheduler::new(&opts.cfg, cache, weights.config().vocab_size, &opts.eos)
+        .unwrap()
+        .with_state_slots(state_slots)
+        .unwrap()
 }
 
-fn tiny_model() -> (TinyModel, Arc<ModelWeights>) {
+fn tiny_model(opts: &RigOpts) -> (Kept, Arc<ModelWeights>) {
+    if opts.qwen4 {
+        let model = write_qwen4(&Qwen4Spec::joined());
+        let weights = Arc::new(model.open());
+        return (Box::new(model), weights);
+    }
     let model = write_gguf(&TinySpec::small(ModelArch::Qwen25, Dtype::Q8_0));
     let weights = Arc::new(model.open());
-    (model, weights)
+    (Box::new(model), weights)
 }
 
 /// The parts for a backend that shares its pool with the cache as host memory (CPU, Metal).
 pub fn parts(opts: &RigOpts) -> Parts<HostKvStore> {
-    let (model, weights) = tiny_model();
-    let (backend, store) = host_backend(
-        &weights,
-        opts,
-        backend_options(&opts.cfg, opts.kv_dtype),
-        opts.tier0_slots,
-    );
+    let (model, weights) = tiny_model(opts);
+    let (backend, store) = host_backend(&weights, opts, backend_options(opts), opts.tier0_slots);
     let store = store.expect("the stepped rig runs on the CPU or Metal backend");
     let dir = tempfile::tempdir().unwrap();
     let sched = scheduler_over(opts, &weights, store, 0, &dir);
@@ -224,9 +243,8 @@ pub fn parts(opts: &RigOpts) -> Parts<HostKvStore> {
 /// The parts for the Vulkan backend: tier 0 is device memory, so blocks pass through a tier 1
 /// of host memory on their way to and from the file.
 pub fn vulkan_parts(opts: &RigOpts) -> Parts<engine_backend::vulkan::VulkanKvStore> {
-    let (model, weights) = tiny_model();
-    let mut be =
-        VulkanBackend::new(weights.clone(), backend_options(&opts.cfg, opts.kv_dtype)).unwrap();
+    let (model, weights) = tiny_model(opts);
+    let mut be = VulkanBackend::new(weights.clone(), backend_options(opts)).unwrap();
     be.alloc_kv_pool(opts.tier0_slots as usize, block_bytes(&weights, opts))
         .unwrap();
     let store = be.kv_store().unwrap();
@@ -254,7 +272,7 @@ pub fn reference(
     let cfg = &opts.cfg;
     let backend = BackendOptions {
         max_batch_tokens: cfg.max_context as usize,
-        ..backend_options(cfg, opts.kv_dtype)
+        ..backend_options(opts)
     };
     let slots = cfg.max_context.div_ceil(cfg.kv_block_tokens);
     let (mut be, _) = host_backend(weights, opts, backend, slots);
@@ -276,7 +294,11 @@ pub fn reference(
         };
         sampler.sample(be.logits(0).expect("the decode row's logits"), how)
     };
-    let mut seq = driver.prompt(be, prompt);
+    let mut seq = Seq {
+        state_slot: opts.qwen4.then_some(0),
+        ..Seq::default()
+    };
+    driver.prompt_into(be, &mut seq, prompt);
     let mut token = choose(be, driver.result.sampled_tokens[0].1, prompt.len() - 1);
     let mut out = Vec::new();
     loop {
@@ -464,7 +486,7 @@ pub struct EngineRig {
     pub weights: Arc<ModelWeights>,
     pub opts: RigOpts,
     pub vocab: u32,
-    _model: TinyModel,
+    _model: Kept,
     dir: TempDir,
 }
 

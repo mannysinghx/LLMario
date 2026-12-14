@@ -53,6 +53,17 @@
 //! output is the same with speculation on or off. A sequence whose drafts are mostly rejected
 //! stops drafting for a while.
 //!
+//! # Models with recurrent state
+//!
+//! A model whose layers keep a recurrent state (Qwen4's delta-net layers) needs one of the
+//! backend's state slots for every sequence that computes
+//! ([`with_state_slots`](Scheduler::with_state_slots)). A sequence takes a free slot when it
+//! starts to run and gives it back when it ends, is preempted or starts again; its first row,
+//! at position 0, starts the slot afresh. A state cannot be resumed from cached blocks or cut
+//! back like the KV cache, so for such a model prefix sharing (matching cached blocks at
+//! admission, and waiting for another sequence's prefix) and speculation are switched off,
+//! each with a warning; a preempted sequence computes its whole state again.
+//!
 //! # No allocation while decoding
 //!
 //! Every table here is sized in [`Scheduler::new`], and a request brings its own buffers
@@ -142,6 +153,14 @@ pub struct SchedulerStats {
     /// Sequences started again because a block could not be read back from NVMe.
     pub restarts: u64,
     pub io_errors: u64,
+    /// Recurrent-state slots of the backend (0 for a model without recurrent state).
+    pub state_slots: u32,
+    /// State slots held by running sequences now.
+    pub state_slots_used: u32,
+    /// Prefix sharing is off: the model has recurrent state.
+    pub prefix_sharing_off: bool,
+    /// Speculation is off although asked for: the model has recurrent state.
+    pub speculation_off: bool,
 }
 
 struct Slot {
@@ -172,6 +191,9 @@ struct Slot {
     window_accepted: u32,
     /// No drafts until this many tokens have been delivered.
     draft_again_at: u32,
+    /// The backend's recurrent-state slot this running sequence holds, for a model with
+    /// recurrent state.
+    state: Option<u32>,
 }
 
 impl Slot {
@@ -193,6 +215,7 @@ impl Slot {
             window_drafted: 0,
             window_accepted: 0,
             draft_again_at: 0,
+            state: None,
         }
     }
 }
@@ -289,6 +312,11 @@ pub struct Scheduler<T: Tier0Store> {
     /// Set by a preemption: nothing is begun until a sequence finishes, or the preempted one
     /// would take its blocks straight back.
     hold_admission: bool,
+    /// The backend's recurrent-state slots no running sequence holds; empty, with
+    /// `stats.state_slots` 0, for a model without recurrent state.
+    free_states: Vec<u32>,
+    /// Cached prefixes are matched at admission (off for a model with recurrent state).
+    prefix_sharing: bool,
     stats: SchedulerStats,
 }
 
@@ -375,8 +403,50 @@ impl<T: Tier0Store> Scheduler<T> {
             doomed: Vec::with_capacity(slots),
             rotate: 0,
             hold_admission: false,
+            free_states: Vec::new(),
+            prefix_sharing: true,
             stats: SchedulerStats::default(),
         })
+    }
+
+    /// For a model with recurrent state: the backend keeps `slots` states
+    /// (`BackendOptions::state_slots`), at least one per running sequence. Switches prefix
+    /// sharing and speculation off, with a warning each (see the module documentation).
+    /// `slots` 0 changes nothing.
+    pub fn with_state_slots(mut self, slots: u32) -> Result<Self> {
+        if slots == 0 {
+            return Ok(self);
+        }
+        if (slots as usize) < self.max_running {
+            return Err(EngineError::Config(format!(
+                "{slots} recurrent-state slots for {} running sequences: each needs one",
+                self.max_running
+            )));
+        }
+        self.free_states = (0..slots).rev().collect();
+        self.stats.state_slots = slots;
+        self.prefix_sharing = false;
+        self.stats.prefix_sharing_off = true;
+        tracing::warn!(
+            "the model keeps a recurrent state, which cannot resume from cached blocks: prefix \
+             sharing is off, and every prompt is computed in full"
+        );
+        if self.speculation.enabled {
+            self.speculation.enabled = false;
+            self.stats.speculation_off = true;
+            tracing::warn!(
+                "the model keeps a recurrent state, which cannot be rolled back: speculation \
+                 is off"
+            );
+        }
+        Ok(self)
+    }
+
+    /// Gives back the recurrent-state slot request `s` holds, if any.
+    fn release_state(&mut self, s: usize) {
+        if let Some(state) = self.slots[s].state.take() {
+            self.free_states.push(state);
+        }
     }
 
     /// What `KvConfig` must allow for `cfg`: `(max_sequences, max_blocks_per_seq,
@@ -396,7 +466,9 @@ impl<T: Tier0Store> Scheduler<T> {
     }
 
     pub fn stats(&self) -> SchedulerStats {
-        self.stats
+        let mut stats = self.stats;
+        stats.state_slots_used = stats.state_slots - self.free_states.len() as u32;
+        stats
     }
 
     /// The number of tokens the model has.
@@ -713,6 +785,9 @@ impl<T: Tier0Store> Scheduler<T> {
         let Some(mut req) = slot.req.take() else {
             return;
         };
+        if let Some(state) = slot.state.take() {
+            self.free_states.push(state);
+        }
         if let Some(seq) = slot.seq.take() {
             if let Err(e) = self.cache.release(seq) {
                 tracing::error!("releasing a finished sequence: {e}");
@@ -787,6 +862,8 @@ impl<T: Tier0Store> Scheduler<T> {
 
     /// Releases request `s`'s sequence and puts the request back among the queued.
     fn unbegin(&mut self, s: usize) {
+        // Begun again, the sequence starts from position 0 with whichever state slot is free.
+        self.release_state(s);
         let slot = &mut self.slots[s];
         if let Some(seq) = slot.seq.take() {
             if let Err(e) = self.cache.release(seq) {
@@ -801,6 +878,9 @@ impl<T: Tier0Store> Scheduler<T> {
     /// Whether request `s` should wait before it is begun: a begun sequence is still computing
     /// tokens that `s` starts with, and will leave them in the cache as sealed blocks.
     fn must_follow(&mut self, s: usize) -> bool {
+        if !self.prefix_sharing {
+            return false;
+        }
         if let Some((leader, arrival, need)) = self.slots[s].follow {
             let l = &self.slots[leader as usize];
             if l.req.is_some() && l.arrival == arrival && l.seq.is_some() && l.fed < need {
@@ -852,7 +932,13 @@ impl<T: Tier0Store> Scheduler<T> {
             let Some(req) = self.slots[s].req.as_ref() else {
                 continue;
             };
-            match self.cache.begin_sequence(&req.tokens) {
+            // Without prefix sharing nothing cached is matched: the sequence starts at 0.
+            let prompt: &[u32] = if self.prefix_sharing {
+                &req.tokens
+            } else {
+                &[]
+            };
+            match self.cache.begin_sequence(prompt) {
                 Ok((seq, matched)) => {
                     let slot = &mut self.slots[s];
                     slot.seq = Some(seq);
@@ -883,6 +969,14 @@ impl<T: Tier0Store> Scheduler<T> {
             }
             let slot = &mut self.slots[s as usize];
             if slot.seq.is_some() && !slot.running {
+                if self.stats.state_slots > 0 {
+                    // There are as many state slots as running sequences, so one is free.
+                    let Some(state) = self.free_states.pop() else {
+                        tracing::error!("no free recurrent-state slot for a running sequence");
+                        break;
+                    };
+                    slot.state = Some(state);
+                }
                 slot.running = true;
                 running += 1;
             }
@@ -1146,13 +1240,16 @@ impl<T: Tier0Store> Scheduler<T> {
             _ => &req.tokens[first..first + n],
         };
         let decode = p.kind != RowKind::Prefill;
-        job.batch.push_row(
-            p.first,
-            tokens,
-            &self.kv_slots[at..at + n],
-            self.cache.block_table(seq)?,
-            decode,
-        )?;
+        let table = self.cache.block_table(seq)?;
+        let kv = &self.kv_slots[at..at + n];
+        match (slot.state, self.stats.state_slots > 0) {
+            (Some(state), true) => {
+                job.batch
+                    .push_row_with_state(p.first, tokens, kv, table, decode, state)?;
+            }
+            (None, false) => job.batch.push_row(p.first, tokens, kv, table, decode)?,
+            _ => return Err(internal("a running sequence without its state slot")),
+        }
         if decode {
             job.sampling.push(row_sampling(req.sampling, first));
         }

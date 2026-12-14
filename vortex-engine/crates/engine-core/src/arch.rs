@@ -441,6 +441,15 @@ impl ModelConfig {
         }
     }
 
+    /// Bytes of one sequence's recurrent state, in `f32`: 0 for a model without one, which is
+    /// every model but Qwen4 so far. A model with one needs a state slot per running sequence
+    /// (`BackendOptions::state_slots`).
+    pub fn recurrent_state_bytes(&self) -> u64 {
+        self.qwen4
+            .as_ref()
+            .map_or(0, crate::qwen4::Qwen4Config::recurrent_state_bytes)
+    }
+
     /// Layers that keep keys and values: every layer, or for Qwen4 its trunk's attention layers.
     pub fn kv_layers(&self) -> u32 {
         match &self.qwen4 {

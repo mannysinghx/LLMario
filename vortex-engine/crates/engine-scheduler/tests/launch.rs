@@ -291,3 +291,54 @@ fn what_cannot_work_is_refused_before_anything_starts() {
     assert_eq!(BackendChoice::parse("vulkan"), Some(BackendChoice::Vulkan));
     assert_eq!(BackendChoice::parse("cuda"), None);
 }
+
+/// A model with recurrent state is launched with a state slot per running sequence, and
+/// serves; a context longer than its attention indexer chooses from is refused by name.
+#[test]
+fn a_recurrent_model_gets_a_state_slot_per_running_sequence() {
+    use rig::kit::qwen4::{Qwen4Spec, TOP_K, write_qwen4};
+    let model = write_qwen4(&Qwen4Spec::joined());
+    let cfg = EngineConfig {
+        max_context: TOP_K,
+        max_running: 3,
+        ..cfg()
+    };
+    let launched = launch(&model.path, &cfg, &small(BackendChoice::Cpu)).unwrap();
+    assert_eq!(launched.info.state_slots, 3);
+    assert!(launched.info.state_bytes > 0);
+    let prompt: Vec<u32> = (0..40).map(|i| 3 + (i * 7) % 70).collect();
+    let (request, mut stream) =
+        GenerationRequest::new(prompt.clone(), 12, Sampling::GREEDY).unwrap();
+    launched.engine.submit(request).unwrap();
+    let (tokens, reason, _) = rig::collect(&mut stream);
+    let opts = RigOpts {
+        cfg: cfg.clone(),
+        eos: launched.info.eos.clone(),
+        kv_dtype: launched.info.kv_dtype,
+        qwen4: true,
+        ..RigOpts::default()
+    };
+    let weights = Arc::new(model.open());
+    let want = rig::reference(&weights, &opts, &prompt, 12, Sampling::GREEDY);
+    assert_eq!((tokens, reason), want);
+    let m = launched.engine.metrics().scheduler;
+    assert!(m.prefix_sharing_off && !m.speculation_off);
+    launched.engine.shutdown();
+
+    let err = launch(
+        &model.path,
+        &EngineConfig {
+            max_context: TOP_K + 16,
+            ..cfg
+        },
+        &small(BackendChoice::Cpu),
+    )
+    .err()
+    .expect("refused");
+    assert!(err.to_string().contains("stage 6"), "{err}");
+
+    // A model without recurrent state has none.
+    let tiny = self::model();
+    let launched = launch(&tiny.path, &self::cfg(), &small(BackendChoice::Cpu)).unwrap();
+    assert_eq!(launched.info.state_slots, 0);
+}

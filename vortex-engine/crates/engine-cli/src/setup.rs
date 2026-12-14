@@ -222,6 +222,15 @@ pub fn describe(info: &EngineInfo, cfg: &EngineConfig, template: &str) -> String
         info.tier0_blocks,
         mib(info.tier0_blocks),
     );
+    if info.state_slots > 0 {
+        text.push_str(&format!(
+            "\nstate:    {} recurrent-state slots of {} MiB ({} MiB); prefix sharing and \
+             speculation are off for this model",
+            info.state_slots,
+            info.state_bytes >> 20,
+            (u64::from(info.state_slots) * info.state_bytes) >> 20
+        ));
+    }
     if info.tier1_blocks > 0 {
         text.push_str(&format!(
             ", {} in host memory ({} MiB)",

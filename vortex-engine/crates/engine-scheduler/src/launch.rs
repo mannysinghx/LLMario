@@ -109,6 +109,11 @@ pub struct EngineInfo {
     pub kv_file: Option<PathBuf>,
     /// Tokens that end a sequence.
     pub eos: Vec<u32>,
+    /// Recurrent-state slots the backend keeps, one per running sequence (0 for a model
+    /// without recurrent state).
+    pub state_slots: u32,
+    /// Bytes of one slot's state.
+    pub state_bytes: u64,
 }
 
 /// A running engine and what it runs on.
@@ -182,7 +187,12 @@ pub fn launch(model: &Path, cfg: &EngineConfig, opts: &LaunchOptions) -> Result<
         max_batch_tokens: cfg.max_batch_tokens as usize,
         max_batch_rows: cfg.max_batch_rows as usize,
         max_context: cfg.max_context as usize,
-        state_slots: 0,
+        // A model with recurrent state needs one slot per sequence that computes.
+        state_slots: if config.recurrent_state_bytes() > 0 {
+            cfg.max_running as usize
+        } else {
+            0
+        },
     };
     let mut eos = config.eos_token_ids.clone();
     for &id in &opts.extra_eos {
@@ -366,7 +376,9 @@ impl Plan<'_> {
             HashDomain::SINGLE_USER_SALT,
         );
         let cache = KvCache::new(kv, domain, store)?;
-        let scheduler = Scheduler::new(cfg, cache, config.vocab_size, &self.eos)?;
+        let state_slots = self.backend_opts.state_slots as u32;
+        let scheduler = Scheduler::new(cfg, cache, config.vocab_size, &self.eos)?
+            .with_state_slots(state_slots)?;
         let info = EngineInfo {
             backend: backend.name(),
             device,
@@ -379,6 +391,8 @@ impl Plan<'_> {
             file_blocks,
             kv_file,
             eos: self.eos.clone(),
+            state_slots,
+            state_bytes: config.recurrent_state_bytes(),
         };
         let engine = Engine::start(cfg, scheduler, backend)?;
         Ok(Launched { engine, info })
