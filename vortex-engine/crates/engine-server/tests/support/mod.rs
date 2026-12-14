@@ -158,6 +158,43 @@ pub struct TestServer {
     kv_dir: TempDir,
 }
 
+/// A tiny ChatML model on disk with no tokenizer beside it: the GGUF carries the vocabulary
+/// of [`tokenizer_json`] itself, as `tokenizer.ggml.*` (byte-level BPE, Qwen 2's split).
+pub fn model_with_vocab(max_positions: u32) -> TinyModel {
+    let spec = TinySpec {
+        vocab: VOCAB,
+        max_positions,
+        ..TinySpec::small(ModelArch::Qwen25, Dtype::Q8_0)
+    };
+    let specials = ["<|im_start|>", "<|im_end|>", "<|endoftext|>"];
+    let tokens: Vec<String> = specials
+        .iter()
+        .map(|s| (*s).to_owned())
+        .chain(byte_alphabet().into_iter().map(String::from))
+        .collect();
+    let types: Vec<u32> = (0..tokens.len())
+        .map(|i| if i < 3 { 3 } else { 1 })
+        .collect();
+    let extras = GgufExtras {
+        string_meta: vec![
+            (
+                "tokenizer.chat_template".to_owned(),
+                "{% for m in messages %}{{ '<|im_start|>' + m.role }}{% endfor %}".to_owned(),
+            ),
+            ("tokenizer.ggml.model".to_owned(), "gpt2".to_owned()),
+            ("tokenizer.ggml.pre".to_owned(), "qwen2".to_owned()),
+        ],
+        u32_meta: vec![("tokenizer.ggml.eos_token_id".to_owned(), END_OF_TEXT)],
+        string_arrays: vec![
+            ("tokenizer.ggml.tokens".to_owned(), tokens),
+            ("tokenizer.ggml.merges".to_owned(), Vec::new()),
+        ],
+        u32_arrays: vec![("tokenizer.ggml.token_type".to_owned(), types)],
+        ..GgufExtras::default()
+    };
+    write_gguf_with(&spec, &extras)
+}
+
 /// A tiny ChatML model on disk, with its tokenizer beside it.
 pub fn model_on_disk(max_positions: u32) -> TinyModel {
     let spec = TinySpec {

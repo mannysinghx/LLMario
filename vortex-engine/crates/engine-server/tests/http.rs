@@ -753,3 +753,39 @@ fn a_model_without_a_usable_template_or_tokenizer_is_refused() {
         .to_string();
     assert!(e.contains("at most 256 positions"), "{e}");
 }
+
+/// A GGUF with no tokenizer.json beside it is served with the vocabulary it carries, which
+/// tokenizes as the tokenizer.json it was made from.
+#[test]
+fn a_gguf_without_a_tokenizer_json_uses_its_own_vocabulary() {
+    let model = support::model_with_vocab(256);
+    assert!(!model.path.with_file_name("tokenizer.json").exists());
+    let cfg = EngineConfig {
+        max_context: 128,
+        ..EngineConfig::default()
+    };
+    let launch = engine_scheduler::LaunchOptions {
+        backend: engine_scheduler::BackendChoice::Cpu,
+        kv_memory_bytes: Some(8 << 20),
+        ..engine_scheduler::LaunchOptions::default()
+    };
+    let setup = engine_server::ModelSetup {
+        model: model.path.clone(),
+        ..engine_server::ModelSetup::default()
+    };
+    let (state, info) = engine_server::open(&setup, &cfg, launch).unwrap();
+    assert_eq!(state.tokenizer_source(), "the model file's vocabulary");
+    assert_eq!(info.eos, [support::END_OF_TEXT, support::IM_END]);
+    let json = engine_core::Tokenizer::from_bytes(support::tokenizer_json().as_bytes()).unwrap();
+    for text in [
+        "<|im_start|>user\nhello, wörld 🙂<|im_end|>\n",
+        "  two  spaces\n\n",
+        "",
+    ] {
+        assert_eq!(
+            state.tokenizer().encode(text, false).unwrap(),
+            json.encode(text, false).unwrap(),
+            "{text:?}"
+        );
+    }
+}

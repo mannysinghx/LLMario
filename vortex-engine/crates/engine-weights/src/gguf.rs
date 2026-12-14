@@ -616,6 +616,18 @@ impl GgufMetadata for GgufFile {
             .map(MetaValue::as_bool)
             .collect()
     }
+
+    fn meta_str_array(&self, key: &str) -> Option<Vec<&str>> {
+        self.get(key)?
+            .as_array()?
+            .iter()
+            .map(MetaValue::as_str)
+            .collect()
+    }
+
+    fn meta_bool(&self, key: &str) -> Option<bool> {
+        self.get(key)?.as_bool()
+    }
 }
 
 #[cfg(test)]

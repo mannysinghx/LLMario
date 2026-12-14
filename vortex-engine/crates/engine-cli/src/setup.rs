@@ -15,7 +15,8 @@ pub const ENGINE_OPTS: &[Opt] = &[
     opt(
         "tokenizer",
         "FILE",
-        "its tokenizer.json (default: the one in the model's directory)",
+        "its tokenizer.json (default: the one in the model's directory, else a GGUF's own \
+         vocabulary)",
     ),
     opt(
         "chat-template",

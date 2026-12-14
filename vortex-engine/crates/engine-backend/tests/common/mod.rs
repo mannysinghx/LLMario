@@ -469,11 +469,34 @@ fn kv_str(out: &mut Vec<u8>, key: &str, v: &str) {
     put_str(out, v);
 }
 
+/// A GGUF array (value type 9) of strings.
+fn kv_str_array(out: &mut Vec<u8>, key: &str, v: &[String]) {
+    put_str(out, key);
+    out.extend_from_slice(&9u32.to_le_bytes());
+    out.extend_from_slice(&8u32.to_le_bytes());
+    out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+    v.iter().for_each(|s| put_str(out, s));
+}
+
+/// A GGUF array (value type 9) of u32.
+fn kv_u32_array(out: &mut Vec<u8>, key: &str, v: &[u32]) {
+    put_str(out, key);
+    out.extend_from_slice(&9u32.to_le_bytes());
+    out.extend_from_slice(&4u32.to_le_bytes());
+    out.extend_from_slice(&(v.len() as u64).to_le_bytes());
+    v.iter()
+        .for_each(|x| out.extend_from_slice(&x.to_le_bytes()));
+}
+
 /// Extra things a test can put into a GGUF to make it unusual or wrong.
 #[derive(Default)]
 pub struct GgufExtras {
     pub string_meta: Vec<(String, String)>,
     pub u32_meta: Vec<(String, u32)>,
+    /// Arrays of strings (such as `tokenizer.ggml.tokens`).
+    pub string_arrays: Vec<(String, Vec<String>)>,
+    /// Arrays of u32 (such as `tokenizer.ggml.token_type`).
+    pub u32_arrays: Vec<(String, Vec<u32>)>,
     /// Extra f32 tensors: name and shape.
     pub tensors: Vec<(String, Vec<u64>)>,
     /// Tensors to leave out.
@@ -560,6 +583,14 @@ fn gguf_bytes(spec: &TinySpec, extras: &GgufExtras) -> Vec<u8> {
     count += 3;
     for (key, v) in &extras.string_meta {
         kv_str(&mut meta, key, v);
+        count += 1;
+    }
+    for (key, v) in &extras.string_arrays {
+        kv_str_array(&mut meta, key, v);
+        count += 1;
+    }
+    for (key, v) in &extras.u32_arrays {
+        kv_u32_array(&mut meta, key, v);
         count += 1;
     }
 

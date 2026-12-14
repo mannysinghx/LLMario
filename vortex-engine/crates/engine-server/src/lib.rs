@@ -56,6 +56,9 @@ const DISCONNECT_CHECK: Duration = Duration::from_millis(250);
 pub struct AppState {
     engine: EngineHandle,
     tokenizer: Tokenizer,
+    /// Where the tokenizer came from, for a person: a `tokenizer.json` path, or the model
+    /// file's own vocabulary.
+    tokenizer_source: String,
     template: ChatTemplate,
     /// The name the model is listed under.
     model_id: String,
@@ -70,6 +73,7 @@ impl AppState {
     pub fn new(
         engine: EngineHandle,
         tokenizer: Tokenizer,
+        tokenizer_source: String,
         template: ChatTemplate,
         model_id: String,
     ) -> Arc<AppState> {
@@ -79,6 +83,7 @@ impl AppState {
         Arc::new(AppState {
             engine,
             tokenizer,
+            tokenizer_source,
             template,
             model_id,
             created,
@@ -94,6 +99,11 @@ impl AppState {
 
     pub fn tokenizer(&self) -> &Tokenizer {
         &self.tokenizer
+    }
+
+    /// Where the tokenizer came from: a `tokenizer.json` path, or the model file's vocabulary.
+    pub fn tokenizer_source(&self) -> &str {
+        &self.tokenizer_source
     }
 
     pub fn template(&self) -> ChatTemplate {
@@ -130,7 +140,8 @@ impl AppState {
 pub struct ModelSetup {
     /// A `.gguf` file, or a `.safetensors` file with `config.json` beside it.
     pub model: PathBuf,
-    /// The `tokenizer.json` to use. Default: the one in the model's directory.
+    /// The `tokenizer.json` to use. Default: the one in the model's directory, or else, for a
+    /// GGUF file, the vocabulary the file carries.
     pub tokenizer: Option<PathBuf>,
     /// "chatml" or "llama3". Default: whichever the model's own template text shows.
     pub chat_template: Option<String>,
@@ -172,17 +183,7 @@ pub fn open(
     cfg: &EngineConfig,
     mut launch: LaunchOptions,
 ) -> engine_core::Result<(Arc<AppState>, EngineInfo)> {
-    let tokenizer_path = setup
-        .tokenizer
-        .clone()
-        .unwrap_or_else(|| setup.model.with_file_name("tokenizer.json"));
-    if !tokenizer_path.is_file() {
-        return Err(EngineError::Config(format!(
-            "no tokenizer at {}: put the model's tokenizer.json beside the model, or name one",
-            tokenizer_path.display()
-        )));
-    }
-    let tokenizer = Tokenizer::from_file(&tokenizer_path)?;
+    let (tokenizer, tokenizer_source) = open_tokenizer(setup)?;
     let template_text = model_template_text(&setup.model)?;
     let template = ChatTemplate::choose(setup.chat_template.as_deref(), template_text.as_deref())?;
     for token in template.end_tokens() {
@@ -195,8 +196,8 @@ pub fn open(
     if tokenizer.vocab_size() > vocab {
         // Dropping the handle stops the engine.
         return Err(EngineError::Config(format!(
-            "the tokenizer at {} has {} tokens, the model {vocab}: they do not belong together",
-            tokenizer_path.display(),
+            "the tokenizer ({tokenizer_source}) has {} tokens, the model {vocab}: they do not \
+             belong together",
             tokenizer.vocab_size()
         )));
     }
@@ -206,8 +207,41 @@ pub fn open(
             .file_stem()
             .map_or_else(|| "model".to_owned(), |s| s.to_string_lossy().into_owned())
     });
-    let state = AppState::new(launched.engine, tokenizer, template, model_id);
+    let state = AppState::new(
+        launched.engine,
+        tokenizer,
+        tokenizer_source,
+        template,
+        model_id,
+    );
     Ok((state, launched.info))
+}
+
+/// The tokenizer [`open`] uses, and where it came from: the one named, else a `tokenizer.json`
+/// beside the model, else (for a GGUF file) the vocabulary the file carries.
+pub fn open_tokenizer(setup: &ModelSetup) -> engine_core::Result<(Tokenizer, String)> {
+    if let Some(path) = &setup.tokenizer {
+        if !path.is_file() {
+            return Err(EngineError::Config(format!(
+                "no tokenizer at {}",
+                path.display()
+            )));
+        }
+        return Ok((Tokenizer::from_file(path)?, path.display().to_string()));
+    }
+    let beside = setup.model.with_file_name("tokenizer.json");
+    if beside.is_file() {
+        return Ok((Tokenizer::from_file(&beside)?, beside.display().to_string()));
+    }
+    if setup.model.extension().and_then(|e| e.to_str()) == Some("gguf") && setup.model.is_file() {
+        let file = GgufFile::open(&setup.model)?;
+        let tokenizer = Tokenizer::from_gguf(&file)?;
+        return Ok((tokenizer, "the model file's vocabulary".to_owned()));
+    }
+    Err(EngineError::Config(format!(
+        "no tokenizer at {}: put the model's tokenizer.json beside the model, or name one",
+        beside.display()
+    )))
 }
 
 /// The routes.

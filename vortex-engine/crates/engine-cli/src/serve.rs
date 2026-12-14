@@ -64,6 +64,7 @@ pub fn run(parsed: &Parsed) -> Result<ExitCode, String> {
     let (state, info) =
         engine_server::open(&setup.model, &setup.cfg, setup.launch).map_err(|e| e.to_string())?;
     eprintln!("{}", describe(&info, &setup.cfg, state.template().name()));
+    eprintln!("tokenizer: {}", state.tokenizer_source());
     if !host.is_loopback() {
         tracing::warn!(
             "listening on {host}, which other machines can reach: this server has no TLS and \

@@ -132,6 +132,16 @@ pub trait GgufMetadata {
         let _ = key;
         None
     }
+    /// An array of strings. `None` if the key is absent or is not such an array.
+    fn meta_str_array(&self, key: &str) -> Option<Vec<&str>> {
+        let _ = key;
+        None
+    }
+    /// A boolean value.
+    fn meta_bool(&self, key: &str) -> Option<bool> {
+        let _ = key;
+        None
+    }
 }
 
 #[derive(Deserialize)]
