@@ -615,9 +615,21 @@ impl ModelWeights {
         &self.source.part_bytes(m.part)[start..start + m.row_bytes]
     }
 
-    /// What about this model only the CPU backend runs so far, if anything. The GPU backends
-    /// refuse such a model with this reason (docs/MODEL_SUPPORT_PLAN.md, stage 7).
+    /// What about this model only the CPU backend runs so far, if anything: what the Vulkan
+    /// backend refuses a model for (docs/MODEL_SUPPORT_PLAN.md, stage 7).
     pub fn cpu_only(&self) -> Option<&'static str> {
+        self.gpu_refusal(false)
+    }
+
+    /// What about this model the Metal backend does not run yet, if anything: [`cpu_only`]'s
+    /// list less the blocks whose Metal kernels stage 7 has added.
+    ///
+    /// [`cpu_only`]: ModelWeights::cpu_only
+    pub fn metal_refusal(&self) -> Option<&'static str> {
+        self.gpu_refusal(true)
+    }
+
+    fn gpu_refusal(&self, metal: bool) -> Option<&'static str> {
         // The GPU backends wrap or upload weights from the first file only.
         if self.matrices().any(|m| m.part > 0) {
             return Some("matrices in a later file of a split GGUF set");
@@ -625,7 +637,7 @@ impl ModelWeights {
         if let Residual::Hyper { .. } = self.residual {
             return Some("hyper-connections");
         }
-        if self.config.q_dim() != self.config.hidden_size {
+        if !metal && self.config.q_dim() != self.config.hidden_size {
             return Some("query heads whose total width is not the hidden size");
         }
         for layer in &self.layers {
@@ -634,12 +646,17 @@ impl ModelWeights {
             }
             match &layer.mixer {
                 Mixer::DeltaNet(_) => return Some("gated delta-net layers"),
-                Mixer::Attention(a) if a.output_gate => return Some("gated attention"),
-                Mixer::Attention(a) if a.rope_dims != self.config.head_dim() as usize => {
+                Mixer::Attention(a) if !metal && a.output_gate => {
+                    return Some("gated attention");
+                }
+                Mixer::Attention(a) if !metal && a.rope_dims != self.config.head_dim() as usize => {
                     return Some("partial rotary embeddings");
                 }
-                Mixer::Attention(a) if a.q_norm.is_some() || a.k_norm.is_some() => {
+                Mixer::Attention(a) if !metal && (a.q_norm.is_some() || a.k_norm.is_some()) => {
                     return Some("query and key head norms");
+                }
+                Mixer::Attention(a) if a.indexer.is_some() => {
+                    return Some("sparse attention");
                 }
                 Mixer::Attention(_) => {}
             }

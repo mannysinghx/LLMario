@@ -58,7 +58,7 @@ use crate::kv::{HostKvStore, KvDtype, KvLayout, SharedPool};
 use crate::model::{
     Connect, FeedForward, Head, Matrix, Mixer, ModelWeights, Residual, RopePairing,
 };
-use crate::rope::rope_table;
+use crate::rope::{imrope_text_table, rope_table};
 use crate::segments::{PARTIAL_SLOTS_PER_TOKEN, SEGMENT, attention_call};
 use crate::{BackendOptions, BufferHandle, ComputeBackend, FenceId, argmax};
 use engine_core::{EngineError, Result};
@@ -128,7 +128,7 @@ const NORM_GROUPS: usize = 32;
 /// threads and a threadgroup at most `most_threads`: its SIMD groups, as many as give every
 /// thread one element where the device allows it, and never more than one SIMD group can
 /// reduce the sums of.
-fn norm_groups(hidden: usize, width: usize, most_threads: usize) -> usize {
+fn norm_groups_for(hidden: usize, width: usize, most_threads: usize) -> usize {
     hidden
         .div_ceil(width)
         .min(most_threads / width)
@@ -158,6 +158,8 @@ struct RopeParams {
     head_dim: u32,
     half_split: u32,
     tokens: u32,
+    rope_dims: u32,
+    _pad: [u32; 3],
 }
 
 #[repr(C)]
@@ -211,7 +213,7 @@ struct KvStoreParams {
 }
 
 const _: () = assert!(size_of::<NormParams>() == 32);
-const _: () = assert!(size_of::<RopeParams>() == 16);
+const _: () = assert!(size_of::<RopeParams>() == 32);
 const _: () = assert!(size_of::<GemvParams>() == 40);
 const _: () = assert!(size_of::<AttnParams>() == 80);
 const _: () = assert!(size_of::<KvStoreParams>() == 48);
@@ -269,6 +271,9 @@ enum MixerVectors {
         k_bias: Option<u32>,
         v_bias: Option<u32>,
         o_bias: Option<u32>,
+        /// Per-head norm weights of the queries and keys, if the block has them.
+        q_norm: Option<u32>,
+        k_norm: Option<u32>,
     },
 }
 
@@ -282,10 +287,15 @@ struct Buffers {
     x: Buf,
     /// Normalised input of the current sub-layer.
     n: Buf,
+    /// Queries: one row of `q_dim` per token.
     q: Buf,
     k: Buf,
     v: Buf,
-    /// Attention output before the output projection.
+    /// Gated attention: the query projection's output, `[q_h | gate_h]` per head (two rows of
+    /// `q_dim` per token), and the gates split out of it.
+    packed: Buf,
+    attn_gate: Buf,
+    /// Attention output before the output projection: one row of `q_dim` per token.
     attn: Buf,
     /// The segments' partial attention results: per (token, head, segment), the largest
     /// score, the sum of the weights and the weighted values (`head_dim + 2` floats).
@@ -349,7 +359,7 @@ impl MetalBackend {
         most_threads: usize,
     ) -> Result<MetalBackend> {
         let cfg = weights.config();
-        if let Some(what) = weights.cpu_only() {
+        if let Some(what) = weights.metal_refusal() {
             return Err(EngineError::Unsupported(format!(
                 "the model has {what}, which only the CPU backend runs so far; the Metal \
                  kernels for it are stage 7 of docs/MODEL_SUPPORT_PLAN.md"
@@ -446,11 +456,19 @@ impl MetalBackend {
             };
             let (mixer, ffn) = match (&layer.mixer, &layer.ffn) {
                 (Mixer::Attention(a), FeedForward::SwiGlu(_)) => {
+                    if a.output_gate && a.q_bias.is_some() {
+                        // The CPU adds it to the queries after the split; no recipe has one.
+                        return Err(EngineError::Unsupported(
+                            "gated attention with a query bias".to_owned(),
+                        ));
+                    }
                     let mixer = MixerVectors::Attention {
                         q_bias: bias(&mut put, &a.q_bias)?,
                         k_bias: bias(&mut put, &a.k_bias)?,
                         v_bias: bias(&mut put, &a.v_bias)?,
                         o_bias: bias(&mut put, &a.o_bias)?,
+                        q_norm: bias(&mut put, &a.q_norm)?,
+                        k_norm: bias(&mut put, &a.k_norm)?,
                     };
                     (mixer, FfnVectors::SwiGlu)
                 }
@@ -482,7 +500,22 @@ impl MetalBackend {
                 )));
             }
         };
-        let rope = rope_table(cfg.rope_theta, cfg.head_dim() as usize, opts.max_context);
+        // The CPU's table: `rope_dims` floats a position, the head dimension except for Qwen4,
+        // which turns part of each head with IMRoPE (a plain rotation for text).
+        let rope = match &cfg.qwen4 {
+            Some(q) => imrope_text_table(
+                q.attention.rope_theta,
+                q.attention.rope_dims as usize,
+                q.attention.rope_sections,
+                opts.max_context,
+            )?,
+            None => rope_table(cfg.rope_theta, cfg.head_dim() as usize, opts.max_context),
+        };
+        let q_dim = cfg.q_dim() as usize;
+        let gated = weights
+            .layers()
+            .iter()
+            .any(|l| matches!(&l.mixer, Mixer::Attention(a) if a.output_gate));
 
         let floats = |count: usize| gpu.alloc(count * 4);
         let filled = |values: &[f32]| -> Result<Buf> {
@@ -494,10 +527,12 @@ impl MetalBackend {
         let bufs = Buffers {
             x: floats(t * hidden)?,
             n: floats(t * hidden)?,
-            q: floats(t * hidden)?,
+            q: floats(t * q_dim)?,
             k: floats(t * kv_dim)?,
             v: floats(t * kv_dim)?,
-            attn: floats(t * hidden)?,
+            packed: floats(if gated { t * 2 * q_dim } else { 1 })?,
+            attn_gate: floats(if gated { t * q_dim } else { 1 })?,
+            attn: floats(t * q_dim)?,
             partial: floats(partial_slots * heads * (cfg.head_dim() as usize + 2))?,
             proj: floats(t * hidden)?,
             gate: floats(t * inter)?,
@@ -642,7 +677,7 @@ impl MetalBackend {
         let slot_bytes = self.pool()?.slot_bytes() as u64;
 
         let norm_width = self.gpu.width(Kernel::Norm);
-        let norm_groups = norm_groups(
+        let norm_groups = norm_groups_for(
             hidden as usize,
             norm_width,
             self.gpu.max_group(Kernel::Norm),
@@ -665,20 +700,50 @@ impl MetalBackend {
                 Grid::Sized(norm_groups * norm_width, count, 1, 1),
             );
         };
-        let rope = |values: &Buf, heads: u32| {
+        // Rotates the first `rope_dims` dimensions of each head: by the model's pairing when
+        // that is the whole head, else by the half-split one, as the CPU's `rotate_partial`.
+        let rope = |values: &Buf, heads: u32, rope_dims: u32| {
             let params = RopeParams {
                 heads,
                 head_dim,
-                half_split,
+                half_split: if rope_dims == head_dim { half_split } else { 1 },
                 tokens: t as u32,
+                rope_dims,
+                _pad: [0; 3],
             };
             pass.run(
                 Kernel::Rope,
                 &params,
                 &[(values, 0), (&b.rope, 0), (&b.positions, 0)],
-                Grid::Threads(head_dim as usize / 2, heads as usize, t),
+                Grid::Threads(rope_dims as usize / 2, heads as usize, t),
             );
         };
+        // An RMS norm of every head of every token, in place: the norm kernel with a head as its
+        // row.
+        let head_groups = norm_groups_for(
+            head_dim as usize,
+            norm_width,
+            self.gpu.max_group(Kernel::Norm),
+        );
+        let head_norm = |values: &Buf, heads: u32, weight: u32| {
+            let params = NormParams {
+                hidden: head_dim,
+                src_first: 0,
+                dst_first: 0,
+                has_delta: 0,
+                threads: (head_groups * norm_width) as u32,
+                weight_offset: weight,
+                eps: cfg.rms_norm_eps,
+                groups: head_groups as u32,
+            };
+            pass.run(
+                Kernel::Norm,
+                &params,
+                &[(values, 0), (values, 0), (values, 0), (&b.vectors, 0)],
+                Grid::Sized(head_groups * norm_width, t * heads as usize, 1, 1),
+            );
+        };
+        let q_dim = cfg.q_dim();
 
         // One residual stream: a block leaves its output in `proj`, and the next norm (the
         // next block's connection, or the final norm) adds it to `x` before normalising. The
@@ -710,14 +775,32 @@ impl MetalBackend {
                         k_bias,
                         v_bias,
                         o_bias,
+                        q_norm,
+                        k_norm,
                     },
                 ) => {
                     let l = lw.kv_layer as usize;
-                    self.gemv(pass, &lw.q, &b.n, &b.q, *q_bias, t)?;
+                    if lw.output_gate {
+                        self.gemv(pass, &lw.q, &b.n, &b.packed, *q_bias, t)?;
+                        pass.run(
+                            Kernel::SplitQueryGate,
+                            &[q_dim, head_dim],
+                            &[(&b.packed, 0), (&b.q, 0), (&b.attn_gate, 0)],
+                            Grid::Threads(q_dim as usize, t, 1),
+                        );
+                    } else {
+                        self.gemv(pass, &lw.q, &b.n, &b.q, *q_bias, t)?;
+                    }
                     self.gemv(pass, &lw.k, &b.n, &b.k, *k_bias, t)?;
                     self.gemv(pass, &lw.v, &b.n, &b.v, *v_bias, t)?;
-                    rope(&b.q, heads);
-                    rope(&b.k, kv_heads);
+                    if let Some(w) = q_norm {
+                        head_norm(&b.q, heads, *w);
+                    }
+                    if let Some(w) = k_norm {
+                        head_norm(&b.k, kv_heads, *w);
+                    }
+                    rope(&b.q, heads, lw.rope_dims as u32);
+                    rope(&b.k, kv_heads, lw.rope_dims as u32);
 
                     let (key_base, value_base) = (
                         layout.key_offset(l, 0) as u64,
@@ -763,7 +846,7 @@ impl MetalBackend {
                             f16,
                             width: self.gpu.width(Kernel::Attention) as u32,
                             tokens: count as u32,
-                            scale: 1.0 / (head_dim as f32).sqrt(),
+                            scale: lw.scale,
                             first_token: first as u32,
                             segs,
                             combine_threads: self.combine_threads as u32,
@@ -792,6 +875,15 @@ impl MetalBackend {
                         first += count;
                     }
 
+                    if lw.output_gate {
+                        let count = t as u32 * q_dim;
+                        pass.run(
+                            Kernel::OutputGate,
+                            &count,
+                            &[(&b.attn, 0), (&b.attn_gate, 0)],
+                            Grid::Threads(count as usize, 1, 1),
+                        );
+                    }
                     self.gemv(pass, &lw.o, &b.attn, &b.proj, *o_bias, t)?;
                 }
             }
@@ -997,15 +1089,15 @@ mod tests {
     #[test]
     fn the_norm_kernel_is_given_a_thread_an_element_where_it_can_be() {
         // 896 elements are 28 SIMD groups of 32; 64 are two; 16 are part of one.
-        assert_eq!(norm_groups(896, 32, 1024), 28);
-        assert_eq!(norm_groups(64, 32, 1024), 2);
-        assert_eq!(norm_groups(16, 32, 1024), 1);
+        assert_eq!(norm_groups_for(896, 32, 1024), 28);
+        assert_eq!(norm_groups_for(64, 32, 1024), 2);
+        assert_eq!(norm_groups_for(16, 32, 1024), 1);
         // No more SIMD groups than the device's threadgroups hold, than the kernel has room
         // for, or than one SIMD group has threads to reduce the sums of.
-        assert_eq!(norm_groups(896, 32, 256), 8);
-        assert_eq!(norm_groups(4096, 32, 1024), 32);
-        assert_eq!(norm_groups(8192, 64, 4096), NORM_GROUPS);
-        assert_eq!(norm_groups(4096, 16, 1024), 16);
+        assert_eq!(norm_groups_for(896, 32, 256), 8);
+        assert_eq!(norm_groups_for(4096, 32, 1024), 32);
+        assert_eq!(norm_groups_for(8192, 64, 4096), NORM_GROUPS);
+        assert_eq!(norm_groups_for(4096, 16, 1024), 16);
     }
 
     #[test]

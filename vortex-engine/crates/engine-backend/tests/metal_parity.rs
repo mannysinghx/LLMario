@@ -67,6 +67,46 @@ fn q5_k_matrices_match_the_cpu_reference() {
     }
 }
 
+/// The attention blocks of stage 7 part B: `qwen3`'s query and key head norms and queries wider
+/// than the hidden size, on Metal against the CPU. Two sequences are prefilled in one batch,
+/// then decoded side by side.
+#[test]
+fn qwen3_head_norms_and_wide_queries_match_the_cpu_reference() {
+    use common::parity::{Twin, options};
+    use common::{Rng, TinySpec, write_gguf};
+    use engine_backend::KvDtype;
+    use engine_core::ModelArch;
+    use engine_weights::Dtype;
+    // The small spec's rows (64) are too short for the K formats' 256-element blocks.
+    for dtype in [Dtype::F32, Dtype::Q8_0] {
+        let model = write_gguf(&TinySpec::small(ModelArch::Qwen3, dtype));
+        for kv in [KvDtype::F32, KvDtype::F16] {
+            let mut twin = Twin::<MetalBackend>::new(&model, options(16, kv), 2);
+            let mut rng = Rng::new(model.spec.seed + 3);
+            let (a, b) = (
+                rng.tokens(37, model.spec.vocab),
+                rng.tokens(9, model.spec.vocab),
+            );
+            twin.step(&[(0, &a[..36], false), (1, &b[..8], false)]);
+            let mut next = twin.step(&[(0, &a[36..], true), (1, &b[8..], true)]);
+            for _ in 0..10 {
+                let (x, y) = ([next[0]], [next[1]]);
+                next = twin.step(&[(0, &x, true), (1, &y, true)]);
+            }
+            assert_eq!(twin.decode_rows, 22);
+            if kv == KvDtype::F32 {
+                assert!(
+                    twin.worst_logit <= 1e-4,
+                    "{}: {:e}",
+                    twin.label,
+                    twin.worst_logit
+                );
+            }
+            twin.report();
+        }
+    }
+}
+
 /// A row with more chunks of columns than a threadgroup of the small-batch matrix kernels has
 /// threads: the threads take the row's chunks in turns. With threadgroups of 1,024 threads
 /// that takes a row of more than 65,536 columns, so the threadgroups are held to one SIMD

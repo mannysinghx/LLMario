@@ -25,6 +25,8 @@ pub(super) enum Kernel {
     Attention,
     AttentionCombine,
     Swiglu,
+    SplitQueryGate,
+    OutputGate,
     /// What the GPU does with half floats: run once when the kernels are compiled, and by
     /// this module's test.
     HalfSelftest,
@@ -48,13 +50,15 @@ pub(super) enum Kernel {
     GemmQ6K,
 }
 
-const KERNEL_NAMES: [&str; 25] = [
+const KERNEL_NAMES: [&str; 27] = [
     "fused_rmsnorm_residual",
     "rope_inplace",
     "kv_store",
     "paged_attention_v2",
     "paged_attention_combine",
     "swiglu",
+    "split_query_gate",
+    "output_gate",
     "half_selftest",
     "fused_dequant_gemv_f32",
     "fused_dequant_gemv_f16",
