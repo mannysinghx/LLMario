@@ -137,10 +137,9 @@ impl KvLayout {
 
     /// Pooled keys in a block.
     pub const fn index_groups(&self) -> usize {
-        if self.index_pool == 0 {
-            0
-        } else {
-            (self.block_tokens / self.index_pool) as usize
+        match self.block_tokens.checked_div(self.index_pool) {
+            Some(groups) => groups as usize,
+            None => 0,
         }
     }
 

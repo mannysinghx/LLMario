@@ -104,8 +104,8 @@ impl Pass<'_> {
         }
 
         // 2. The pooled key of every group a token of the batch completes.
-        for i in 0..t {
-            let pos = batch.positions[i] as usize;
+        for (i, &pos) in batch.positions[..t].iter().enumerate() {
+            let pos = pos as usize;
             if (pos + 1) % group != 0 {
                 continue;
             }
