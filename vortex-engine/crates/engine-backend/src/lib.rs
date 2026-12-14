@@ -46,8 +46,9 @@ pub mod vulkan;
 
 pub use kv::{HostKvStore, KvDtype, KvLayout, SharedPool};
 pub use model::{
-    AttentionBlock, Connect, FeedForward, Head, Layer, Matrix, Mixer, ModelWeights, MoeBlock,
-    Residual, RopePairing, SwiGluBlock,
+    AttentionBlock, Connect, DeltaNetBlock, FeedForward, Head, HyperMix, Inject, Layer, Matrix,
+    Mixer, ModelWeights, MoeBlock, Pair, PleBlock, Residual, RopePairing, SharedExpert,
+    SwiGluBlock,
 };
 
 use engine_core::{EngineError, Result};
@@ -79,6 +80,11 @@ pub struct BackendOptions {
     pub max_batch_rows: usize,
     /// Longest sequence, in tokens.
     pub max_context: usize,
+    /// Sequences whose recurrent state the backend keeps, for a model that has one (Qwen4's
+    /// delta-net layers): a batch row names one of these slots in
+    /// `ExecutionBatch::state_slots`. The state is allocated when the backend is built. 0 for
+    /// a model without recurrent state; a model with one is refused with 0.
+    pub state_slots: usize,
 }
 
 impl Default for BackendOptions {
@@ -89,6 +95,7 @@ impl Default for BackendOptions {
             max_batch_tokens: 512 + 64,
             max_batch_rows: 64,
             max_context: 4096,
+            state_slots: 0,
         }
     }
 }

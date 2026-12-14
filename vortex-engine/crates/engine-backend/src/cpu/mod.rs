@@ -32,18 +32,21 @@
 //!
 //! Step 3 for the whole batch precedes step 4, so a prefill row's later tokens find its earlier
 //! ones in the pool.
+//!
+//! That is the `dense` recipe. Other recipes swap blocks (see `model.rs`): head norms and wider
+//! query heads, experts (with a shared expert), and for Qwen4 hyper-connected streams around
+//! every block, gated attention with partial rotation, gated delta nets and n-gram embeddings.
+//! Qwen4's recurrent blocks run token after token on each row's state slot (`qwen4.rs` says
+//! what a batch must do with its slots); its attention is batched like any other.
 
-// Qwen4's blocks (stage 3 part B of docs/MODEL_SUPPORT_PLAN.md): tested here, wired into the
-// forward pass with Qwen4's recipe in stage 4, so nothing outside their tests calls them yet.
-#[cfg_attr(not(test), allow(dead_code))]
+// Qwen4's blocks, one token at a time (stage 3 part B of docs/MODEL_SUPPORT_PLAN.md), and
+// their passes over a batch with each sequence's state (stage 4, `qwen4.rs`).
 mod delta_net;
-#[cfg_attr(not(test), allow(dead_code))]
 mod gated_attention;
-#[cfg_attr(not(test), allow(dead_code))]
 mod hyper;
 mod ops;
-#[cfg_attr(not(test), allow(dead_code))]
 mod ple;
+mod qwen4;
 mod workers;
 
 pub use ops::SimdLevel;
@@ -57,12 +60,14 @@ use crate::model::{
     AttentionBlock, Connect, FeedForward, Head, Matrix, Mixer, ModelWeights, MoeBlock, Residual,
     RopePairing, SwiGluBlock,
 };
-use crate::rope::rope_table;
+use crate::rope::{imrope_text_table, rope_table};
 use crate::{BackendOptions, BufferHandle, ComputeBackend, FenceId, argmax};
 use engine_core::{EngineError, Result};
 use engine_proto::{ExecutionBatch, ExecutionResult};
 use engine_weights::Dtype;
+use gated_attention::{apply_output_gate, rotate_partial, split_query_gate};
 use ops::Ops;
+use qwen4::Recurrent;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use workers::{Parted, Workers};
@@ -109,6 +114,8 @@ struct Scratch {
     logits: Vec<f32>,
     /// Mixture-of-experts buffers; empty for a model without experts.
     moe: MoeScratch,
+    /// Qwen4's recurrent state and buffers; `None` for every other model.
+    rec: Option<Recurrent>,
 }
 
 /// What a mixture of experts needs besides the feed-forward buffers, sized for the largest
@@ -193,8 +200,14 @@ impl CpuBackend {
         let group = (cfg.num_attention_heads / cfg.num_kv_heads) as usize;
         let t = opts.max_batch_tokens;
         let workers = Workers::new(threads)?;
+        let rec = Recurrent::for_model(&weights, &opts)?;
+        // Residual streams per token: several for hyper-connections.
+        let streams = rec.as_ref().map_or(1, Recurrent::streams);
         // The longest row of any matrix: what one row of weights decodes to.
-        let row_len = hidden.max(inter).max(q_dim);
+        let row_len = weights
+            .matrices()
+            .map(|m| m.cols)
+            .fold(hidden.max(inter).max(q_dim), usize::max);
         let moe = match &cfg.moe {
             None => MoeScratch::default(),
             Some(m) => {
@@ -213,7 +226,7 @@ impl CpuBackend {
             }
         };
         let scratch = Scratch {
-            x: vec![0.0; t * hidden],
+            x: vec![0.0; t * hidden * streams],
             n: vec![0.0; t * hidden],
             q: vec![0.0; t * q_dim],
             k: vec![0.0; t * kv_dim],
@@ -231,8 +244,19 @@ impl CpuBackend {
             tables: vec![(0, 0); t],
             logits: vec![0.0; opts.max_batch_rows * cfg.vocab_size as usize],
             moe,
+            rec,
         };
-        let rope = rope_table(cfg.rope_theta, head_dim, opts.max_context);
+        // A table of `rope_dims` per position: the head dimension, except for Qwen4, which
+        // turns part of each head with IMRoPE (a plain rotation for text).
+        let rope = match &cfg.qwen4 {
+            Some(q) => imrope_text_table(
+                q.attention.rope_theta,
+                q.attention.rope_dims as usize,
+                q.attention.rope_sections,
+                opts.max_context,
+            )?,
+            None => rope_table(cfg.rope_theta, head_dim, opts.max_context),
+        };
         Ok(CpuBackend {
             weights,
             opts,
@@ -412,7 +436,7 @@ struct Pass<'a> {
 
 impl Pass<'_> {
     /// The input of the next block, in `s.n`, from the residual stream.
-    fn connect_in(&mut self, connect: &Connect) {
+    fn connect_in(&mut self, connect: &Connect) -> Result<()> {
         let t = self.batch.num_tokens();
         let cfg = self.weights.config();
         let hidden = cfg.hidden_size as usize;
@@ -424,14 +448,17 @@ impl Pass<'_> {
                     ops::rms_norm(ops, &s.x[r.clone()], w, cfg.rms_norm_eps, &mut s.n[r]);
                 }
             }
+            Connect::Hyper(h) => self.hyper_mix(h, 0, t)?,
         }
+        Ok(())
     }
 
     /// Adds the block's output, in `s.proj`, back to the residual stream.
-    fn connect_out(&mut self, connect: &Connect) {
+    fn connect_out(&mut self, connect: &Connect) -> Result<()> {
         let t = self.batch.num_tokens();
         let hidden = self.weights.config().hidden_size as usize;
         match connect {
+            Connect::Hyper(_) => self.hyper_combine()?,
             Connect::Norm(_) => {
                 let s = &mut *self.s;
                 for (x, p) in s.x[..t * hidden]
@@ -442,6 +469,7 @@ impl Pass<'_> {
                 }
             }
         }
+        Ok(())
     }
 
     /// Grouped-query attention over the pool; the output projection (and its bias) lands in
@@ -463,23 +491,47 @@ impl Pass<'_> {
         let b = layout.block_tokens as usize;
         let elem = layout.dtype.bytes();
         let half_split = weights.rope_pairing() == RopePairing::HalfSplit;
-        let scale = 1.0 / (head_dim as f32).sqrt();
+        let scale = a.scale;
+        let rope_dims = a.rope_dims;
         let t = batch.num_tokens();
         let max_ctx = self.max_ctx;
         let l = a.kv_layer as usize;
 
-        // 1. Project the block's input to queries, keys and values.
+        // 1. Project the block's input to queries (and their gates), keys and values.
         let n = &s.n[..t * hidden];
-        matmul(
-            workers,
-            ops,
-            weights,
-            &a.q,
-            n,
-            &mut s.q[..t * q_dim],
-            &mut s.row,
-            row_len,
-        )?;
+        if a.output_gate {
+            let r = s
+                .rec
+                .as_mut()
+                .ok_or_else(|| fault("gated attention without its buffers".to_owned()))?;
+            matmul(
+                workers,
+                ops,
+                weights,
+                &a.q,
+                n,
+                &mut r.packed[..t * 2 * q_dim],
+                &mut s.row,
+                row_len,
+            )?;
+            split_query_gate(
+                &r.packed[..t * 2 * q_dim],
+                head_dim,
+                &mut s.q[..t * q_dim],
+                &mut r.attn_gate[..t * q_dim],
+            );
+        } else {
+            matmul(
+                workers,
+                ops,
+                weights,
+                &a.q,
+                n,
+                &mut s.q[..t * q_dim],
+                &mut s.row,
+                row_len,
+            )?;
+        }
         matmul(
             workers,
             ops,
@@ -509,20 +561,27 @@ impl Pass<'_> {
         let tmp = &mut s.kv_head[..head_dim];
         for i in 0..t {
             let pos = batch.positions[i] as usize;
-            let cs = &self.rope[pos * head_dim..(pos + 1) * head_dim];
+            let cs = &self.rope[pos * rope_dims..(pos + 1) * rope_dims];
+            let turn = |head: &mut [f32]| {
+                if rope_dims == head_dim {
+                    ops::rope(head, cs, half_split);
+                } else {
+                    rotate_partial(head, cs);
+                }
+            };
             for head in s.q[i * q_dim..(i + 1) * q_dim].chunks_exact_mut(head_dim) {
                 if let Some(w) = &a.q_norm {
                     tmp.copy_from_slice(head);
                     ops::rms_norm(ops, tmp, w, cfg.rms_norm_eps, head);
                 }
-                ops::rope(head, cs, half_split);
+                turn(head);
             }
             for head in s.k[i * kv_dim..(i + 1) * kv_dim].chunks_exact_mut(head_dim) {
                 if let Some(w) = &a.k_norm {
                     tmp.copy_from_slice(head);
                     ops::rms_norm(ops, tmp, w, cfg.rms_norm_eps, head);
                 }
-                ops::rope(head, cs, half_split);
+                turn(head);
             }
             let target = batch.slot_mapping[i] as usize;
             let (slot, tok) = ((target / b) as u32, target % b);
@@ -597,7 +656,14 @@ impl Pass<'_> {
             });
         }
 
-        // 5. Output projection.
+        // 5. The output gate, if the block has one, and the output projection.
+        if a.output_gate {
+            let r = s
+                .rec
+                .as_ref()
+                .ok_or_else(|| fault("gated attention without its buffers".to_owned()))?;
+            apply_output_gate(&mut s.attn[..t * q_dim], &r.attn_gate[..t * q_dim]);
+        }
         let proj = &mut s.proj[..t * hidden];
         matmul(
             workers,
@@ -729,6 +795,24 @@ impl Pass<'_> {
                     &ms.output[r * hidden..(r + 1) * hidden],
                     &mut proj[i * hidden..(i + 1) * hidden],
                 );
+            }
+        }
+
+        // 4. The shared expert, if there is one, weighted by its own gate.
+        if let Some(shared) = &m.shared {
+            swiglu_rows(
+                workers,
+                ops,
+                weights,
+                &shared.ffn,
+                &s.n[..t * hidden],
+                &mut ms.output[..t * hidden],
+                &mut bufs,
+            )?;
+            for i in 0..t {
+                let r = i * hidden..(i + 1) * hidden;
+                let g = qwen4::shared_gate(ops, &shared.gate, &s.n[r.clone()]);
+                (ops.axpy)(g, &ms.output[r.clone()], &mut proj[r]);
             }
         }
         Ok(())
@@ -894,7 +978,47 @@ impl ComputeBackend for CpuBackend {
             self.weights.config().vocab_size,
             pool.slots(),
         )?;
+        // Qwen4: the rows' state slots are checked before anything changes, then the slots that
+        // start afresh are cleared. A batch that fails after that leaves its slots unusable.
+        let weights = &*self.weights;
+        if let Some(r) = self.scratch.rec.as_mut() {
+            r.check(batch)?;
+            r.start(batch);
+            if let Some(q) = &weights.config().qwen4 {
+                r.hash_ple(q, batch);
+            }
+        }
+        let result = self.forward(batch, &pool, out);
+        if let Some(r) = self.scratch.rec.as_mut() {
+            match &result {
+                Ok(()) => r.finish(),
+                Err(_) => r.abandon(batch),
+            }
+        }
+        result?;
+        out.telemetry_us = started.elapsed().as_micros() as u64;
+        Ok(())
+    }
 
+    fn logits(&self, row: usize) -> Option<&[f32]> {
+        let first_decode = self.last_rows - self.last_decode;
+        if row < first_decode || row >= self.last_rows {
+            return None;
+        }
+        let vocab = self.weights.config().vocab_size as usize;
+        let d = row - first_decode;
+        Some(&self.scratch.logits[d * vocab..(d + 1) * vocab])
+    }
+}
+
+impl CpuBackend {
+    /// The forward pass of a checked batch: logits and sampled tokens of its decode rows.
+    fn forward(
+        &mut self,
+        batch: &ExecutionBatch,
+        pool: &SharedPool,
+        out: &mut ExecutionResult,
+    ) -> Result<()> {
         let weights = &*self.weights;
         let cfg = weights.config();
         let ops = &self.ops;
@@ -913,14 +1037,25 @@ impl ComputeBackend for CpuBackend {
             s.tables[row.tokens].fill(table);
         }
 
-        // Embeddings.
+        // Embeddings: the residual stream, or with hyper-connections a copy in every stream.
         let embed = weights.embed();
+        let into = match weights.residual() {
+            Residual::Single => &mut s.x,
+            Residual::Hyper { .. } => &mut s.n,
+        };
         for (i, &id) in batch.token_ids.iter().enumerate() {
             dequantize_row(
                 embed.dtype,
                 weights.row_bytes(embed, id as usize),
-                &mut s.x[i * hidden..(i + 1) * hidden],
+                &mut into[i * hidden..(i + 1) * hidden],
             )?;
+        }
+        if let Residual::Hyper { .. } = weights.residual() {
+            let r = s
+                .rec
+                .as_ref()
+                .ok_or_else(|| fault("hyper-connections without their buffers".to_owned()))?;
+            r.expand(hidden, t, &s.n, &mut s.x);
         }
 
         {
@@ -930,26 +1065,32 @@ impl ComputeBackend for CpuBackend {
                 layout,
                 workers: &mut *workers,
                 s: &mut *s,
-                pool: &pool,
+                pool,
                 batch,
                 rope: &self.rope,
                 max_ctx,
             };
-            match weights.residual() {
-                Residual::Single => {}
-            }
             for layer in weights.layers() {
-                pass.connect_in(&layer.mixer_in);
+                if let Some(p) = &layer.ple {
+                    pass.ple(p)?;
+                }
+                pass.connect_in(&layer.mixer_in)?;
                 match &layer.mixer {
                     Mixer::Attention(a) => pass.attention(a)?,
+                    Mixer::DeltaNet(d) => pass.delta_net(d)?,
                 }
-                pass.connect_out(&layer.mixer_in);
-                pass.connect_in(&layer.ffn_in);
+                pass.connect_out(&layer.mixer_in)?;
+                pass.connect_in(&layer.ffn_in)?;
                 match &layer.ffn {
                     FeedForward::SwiGlu(f) => pass.swiglu(f)?,
                     FeedForward::Moe(m) => pass.moe(m)?,
                 }
-                pass.connect_out(&layer.ffn_in);
+                pass.connect_out(&layer.ffn_in)?;
+            }
+            // The head of a hyper-connected model is a mix of the decode tokens' streams.
+            if let Head::Hyper(h) = weights.head() {
+                let decode = batch.num_decode_seqs as usize;
+                pass.hyper_mix(h, t - decode, decode)?;
             }
         }
 
@@ -959,16 +1100,17 @@ impl ComputeBackend for CpuBackend {
         let rows = batch.num_rows();
         let vocab = cfg.vocab_size as usize;
         let first_token = t - decode;
-        let Head::Norm(final_norm) = weights.head();
-        for d in 0..decode {
-            let i = first_token + d;
-            ops::rms_norm(
-                ops,
-                &s.x[i * hidden..(i + 1) * hidden],
-                final_norm,
-                cfg.rms_norm_eps,
-                &mut s.n[d * hidden..(d + 1) * hidden],
-            );
+        if let Head::Norm(final_norm) = weights.head() {
+            for d in 0..decode {
+                let i = first_token + d;
+                ops::rms_norm(
+                    ops,
+                    &s.x[i * hidden..(i + 1) * hidden],
+                    final_norm,
+                    cfg.rms_norm_eps,
+                    &mut s.n[d * hidden..(d + 1) * hidden],
+                );
+            }
         }
         matmul(
             workers,
@@ -986,17 +1128,6 @@ impl ComputeBackend for CpuBackend {
             let token = argmax(NAME, &s.logits[d * vocab..(d + 1) * vocab])?;
             out.sampled_tokens.push(((rows - decode + d) as u64, token));
         }
-        out.telemetry_us = started.elapsed().as_micros() as u64;
         Ok(())
-    }
-
-    fn logits(&self, row: usize) -> Option<&[f32]> {
-        let first_decode = self.last_rows - self.last_decode;
-        if row < first_decode || row >= self.last_rows {
-            return None;
-        }
-        let vocab = self.weights.config().vocab_size as usize;
-        let d = row - first_decode;
-        Some(&self.scratch.logits[d * vocab..(d + 1) * vocab])
     }
 }

@@ -20,6 +20,7 @@ fn options(block_tokens: u32, kv_dtype: KvDtype) -> BackendOptions {
         max_batch_tokens: 96,
         max_batch_rows: 8,
         max_context: 128,
+        state_slots: 0,
     }
 }
 

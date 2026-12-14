@@ -30,6 +30,10 @@ pub enum ModelArch {
     /// `general.architecture` = `qwen3moe`: [`Qwen3`](ModelArch::Qwen3) with mixture-of-experts
     /// feed-forwards. GGUF only so far.
     Qwen3Moe,
+    /// `general.architecture` = `qwen4exp`: delta-net and gated attention layers,
+    /// hyper-connections, experts with a shared expert, n-gram embeddings. GGUF only; its own
+    /// settings are in [`ModelConfig::qwen4`].
+    Qwen4Exp,
 }
 
 impl ModelArch {
@@ -40,6 +44,7 @@ impl ModelArch {
             ModelArch::Qwen25 => "qwen2",
             ModelArch::Qwen3 => "qwen3",
             ModelArch::Qwen3Moe => "qwen3moe",
+            ModelArch::Qwen4Exp => crate::qwen4::QWEN4_ARCH,
         }
     }
 
@@ -49,6 +54,7 @@ impl ModelArch {
             "qwen2" => Some(ModelArch::Qwen25),
             "qwen3" => Some(ModelArch::Qwen3),
             "qwen3moe" => Some(ModelArch::Qwen3Moe),
+            crate::qwen4::QWEN4_ARCH => Some(ModelArch::Qwen4Exp),
             _ => None,
         }
     }
@@ -99,6 +105,10 @@ pub struct ModelConfig {
     pub bos_token_id: Option<u32>,
     /// Every token that ends generation. May be empty when the source does not say.
     pub eos_token_ids: Vec<u32>,
+    /// Qwen4's own settings, for [`ModelArch::Qwen4Exp`] alone. The fields above then describe
+    /// its attention layers (`num_layers` counts the trunk, without the next-token-prediction
+    /// layers) and its experts (`intermediate_size` is the shared expert's width).
+    pub qwen4: Option<crate::qwen4::Qwen4Config>,
 }
 
 /// Read access to GGUF metadata, implemented by the GGUF reader in `engine-weights`. It lives
@@ -203,7 +213,10 @@ impl ModelConfig {
                 "model_type `{model_type}` (supported: llama, qwen2)"
             ))
         })?;
-        if matches!(arch, ModelArch::Qwen3 | ModelArch::Qwen3Moe) {
+        if matches!(
+            arch,
+            ModelArch::Qwen3 | ModelArch::Qwen3Moe | ModelArch::Qwen4Exp
+        ) {
             return Err(EngineError::Unsupported(format!(
                 "model_type `{model_type}` from config.json: this family is read from GGUF files \
                  only so far"
@@ -221,7 +234,9 @@ impl ModelConfig {
             ModelArch::Llama3 => (attention_bias, attention_bias),
             // `Qwen2Attention` hard-codes a bias on q, k and v and none on the output projection.
             ModelArch::Qwen25 => (true, false),
-            ModelArch::Qwen3 | ModelArch::Qwen3Moe => unreachable!("refused above"),
+            ModelArch::Qwen3 | ModelArch::Qwen3Moe | ModelArch::Qwen4Exp => {
+                unreachable!("refused above")
+            }
         };
         let rope_theta = raw
             .rope_theta
@@ -251,6 +266,7 @@ impl ModelConfig {
             o_bias,
             bos_token_id: raw.bos_token_id,
             eos_token_ids: raw.eos_token_id.map(TokenIds::into_vec).unwrap_or_default(),
+            qwen4: None,
         };
         config.validate()?;
         Ok(config)
@@ -275,11 +291,8 @@ impl ModelConfig {
             "general.architecture",
         )?;
         if arch_id == crate::qwen4::QWEN4_ARCH {
-            return Err(EngineError::Unsupported(format!(
-                "general.architecture `{arch_id}` (Qwen4): its configuration is read (`vortex \
-                 inspect` shows it), but the engine has no forward pass for it yet \
-                 (docs/MODEL_SUPPORT_PLAN.md, stage 4)"
-            )));
+            let q = crate::qwen4::Qwen4Config::from_gguf(meta)?;
+            return Ok(ModelConfig::for_qwen4(q, meta.has_tensor("output.weight")));
         }
         let arch = ModelArch::from_id(arch_id).ok_or_else(|| {
             EngineError::Unsupported(format!(
@@ -351,6 +364,7 @@ impl ModelConfig {
                 })
             }
             ModelArch::Llama3 | ModelArch::Qwen25 | ModelArch::Qwen3 => None,
+            ModelArch::Qwen4Exp => unreachable!("read above"),
         };
         let eps_key = format!("{arch_id}.attention.layer_norm_rms_epsilon");
         let rms_norm_eps = required(meta.meta_f64(&eps_key), GGUF, &eps_key)?;
@@ -376,9 +390,53 @@ impl ModelConfig {
             eos_token_ids: optional_int("tokenizer.ggml.eos_token_id")?
                 .into_iter()
                 .collect(),
+            qwen4: None,
         };
         config.validate()?;
         Ok(config)
+    }
+
+    /// The common description of a Qwen4 model, whose own settings (already checked) are `q`.
+    /// `has_output` says whether the file has an output projection of its own.
+    fn for_qwen4(q: crate::qwen4::Qwen4Config, has_output: bool) -> ModelConfig {
+        let a = &q.attention;
+        let widest_expert = q.moe.expert_ffn.iter().copied().max().unwrap_or(0);
+        ModelConfig {
+            arch: ModelArch::Qwen4Exp,
+            vocab_size: q.vocab_size,
+            hidden_size: q.hidden_size,
+            intermediate_size: q.moe.shared_ffn,
+            num_layers: q.num_layers,
+            num_attention_heads: a.num_heads,
+            num_kv_heads: a.num_kv_heads,
+            head_dim: a.head_dim,
+            qk_norm: true,
+            moe: Some(MoeConfig {
+                num_experts: q.moe.num_experts,
+                experts_per_token: q.moe.experts_per_token,
+                expert_intermediate_size: widest_expert,
+                // llama.cpp's qwen4exp graph renormalises the chosen experts' weights.
+                normalize_weights: true,
+                weights_scale: q.moe.weights_scale.unwrap_or(1.0),
+            }),
+            max_position_embeddings: q.max_position_embeddings,
+            rms_norm_eps: q.rms_norm_eps,
+            rope_theta: a.rope_theta,
+            tie_word_embeddings: !has_output,
+            qkv_bias: false,
+            o_bias: false,
+            bos_token_id: q.bos_token_id,
+            eos_token_ids: q.eos_token_ids.clone(),
+            qwen4: Some(q),
+        }
+    }
+
+    /// Layers that keep keys and values: every layer, or for Qwen4 its trunk's attention layers.
+    pub fn kv_layers(&self) -> u32 {
+        match &self.qwen4 {
+            Some(q) => q.trunk_mixers().1,
+            None => self.num_layers,
+        }
     }
 
     /// Width of one attention head.

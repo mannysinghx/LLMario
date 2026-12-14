@@ -10,6 +10,25 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-14, model support stage 4 (the Qwen4 recipe) done and committed locally, not
+  pushed (branch `claude/vortex-stage4-qwen4`, made from 3540e34 in the worktree
+  `kind-easley-68624b`).** Owner: "Yes, start stage 4", then "Yes, build it" to the outline,
+  which pulled two parts of stage 5 forward (state slots in the batch; KV for the attention
+  layers only). What it adds, what changed from the outline and the proofs are in
+  MODEL_SUPPORT_PLAN.md under stage 4 ("Done").
+  - Checks on the working tree: fmt and clippy `-D warnings` clean; `cargo test --workspace`
+    382 passed, 0 failed, 39 ignored; the llama.cpp harness passes for both tiny Qwen4 layouts
+    and the five earlier models (largest difference 3.6e-6); mutations 270 to 284 all caught,
+    sources restored; the logits recording matches stage 2 in all 160 cases; speed unchanged.
+  - How to rerun the Qwen4 harness and rewrite its fixture: build `scripts/llamacpp-logits.c`
+    as its header says (against `/Volumes/ARGUS5/AIPROJECTS/llama.cpp-b13132`), then
+    `VORTEX_LLAMACPP_LOGITS=<binary> cargo test --release -p engine-backend --test
+    llamacpp_parity -- --ignored --nocapture`; add `VORTEX_QWEN4_FIXTURE=write` to rewrite
+    `tests/fixtures/qwen4-llamacpp.f32` (only after a deliberate change to the tiny model).
+  - Open for the owner: the real Qwen4's Q5_K and IQ4_NL tensors are not CPU matrix formats
+    yet, and stage 5 needs them (MODEL_SUPPORT_PLAN.md, end of stage 4).
+  - Next: the local CI scripts and a push, only on the owner's word; then stage 5 only when
+    asked.
 - **2026-12-13, model support stage 3 part B done and pushed (branch
   `claude/vortex-stage3-part-b`, made from ca0540c in the worktree `kind-easley-68624b`,
   whose `vortex-engine/target` links into `/Volumes/LLMarioBuild/kind-easley-68624b`).**

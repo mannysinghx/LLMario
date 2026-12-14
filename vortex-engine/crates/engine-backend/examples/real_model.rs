@@ -96,6 +96,7 @@ fn main() {
         max_batch_tokens: tokens.len().max(1),
         max_batch_rows: 1,
         max_context: context,
+        state_slots: 0,
     };
     let block_bytes = KvLayout::for_model(weights.config(), block, kv)
         .unwrap_or_else(|e| fail(&e.to_string()))

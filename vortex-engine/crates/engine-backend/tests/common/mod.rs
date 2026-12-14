@@ -11,6 +11,7 @@
 #![allow(dead_code)]
 
 pub mod parity;
+pub mod qwen4;
 
 use engine_backend::dequant::dequantize_row;
 use engine_backend::f16::{f16_to_f32, f32_to_f16};
@@ -836,10 +837,13 @@ impl Oracle {
                             ffn,
                         }
                     }
+                    // Qwen4 has llama.cpp as its reference (`llamacpp_parity.rs`).
+                    _ => panic!("the oracle runs single-stream attention layers only"),
                 })
                 .collect(),
             final_norm: match w.head() {
                 Head::Norm(n) => wide(n),
+                Head::Hyper(_) => panic!("the oracle runs a final norm only"),
             },
             output: rows_of(w, w.output()),
             kv_dtype,
@@ -984,6 +988,8 @@ pub struct Seq {
     pub tokens: Vec<u32>,
     /// The pool slot of each block.
     pub table: Vec<u32>,
+    /// The backend's recurrent-state slot, for a model that keeps one (Qwen4).
+    pub state_slot: Option<u32>,
 }
 
 /// Hands out pool slots in order and builds batches.
@@ -1074,9 +1080,20 @@ impl Driver {
         for w in work.iter_mut() {
             let first = w.seq.tokens.len() as u32;
             let slots = self.extend(w.seq, w.tokens);
-            self.batch
-                .push_row(first, w.tokens, &slots, &w.seq.table, w.decode)
-                .expect("a valid row");
+            match w.seq.state_slot {
+                Some(state) => self.batch.push_row_with_state(
+                    first,
+                    w.tokens,
+                    &slots,
+                    &w.seq.table,
+                    w.decode,
+                    state,
+                ),
+                None => self
+                    .batch
+                    .push_row(first, w.tokens, &slots, &w.seq.table, w.decode),
+            }
+            .expect("a valid row");
         }
         if let Some((drafted, tokens)) = draft {
             let seq = match drafted {
@@ -1086,9 +1103,14 @@ impl Driver {
             for token in tokens {
                 let first = seq.tokens.len() as u32;
                 let slots = self.extend(seq, std::slice::from_ref(token));
-                self.batch
-                    .push_row(first, std::slice::from_ref(token), &slots, &seq.table, true)
-                    .expect("a valid draft row");
+                let one = std::slice::from_ref(token);
+                match seq.state_slot {
+                    Some(state) => self
+                        .batch
+                        .push_row_with_state(first, one, &slots, &seq.table, true, state),
+                    None => self.batch.push_row(first, one, &slots, &seq.table, true),
+                }
+                .expect("a valid draft row");
             }
         }
         self.batch.validate(b).expect("a valid batch");

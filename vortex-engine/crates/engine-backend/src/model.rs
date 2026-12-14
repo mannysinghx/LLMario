@@ -24,8 +24,13 @@
 //! - A tensor whose shape disagrees with the configuration, or that is missing.
 //! - Rotary-embedding variants the forward pass does not implement: a GGUF with
 //!   `rope_freqs.weight` (Llama-3.1 frequency factors), a `rope.scaling.type` other than `none`,
-//!   or a `rope.dimension_count` that is not the head dimension.
+//!   or a `rope.dimension_count` that is not the head dimension (Qwen4 excepted: it turns part
+//!   of each head, by design).
 //! - A model split over several safetensors files, or a split GGUF set.
+//! - Qwen4: a safetensors file (its recipe reads GGUF names), or the converters' merged
+//!   `ffn_gate_up_exps` (not read yet). Its multi-token-prediction layers are not run. Which
+//!   contexts a backend accepts for it, and that it needs state slots, is the backend's to
+//!   refuse (`cpu/qwen4.rs`).
 
 use crate::dequant::{dequantize_row, weight_dtype_supported};
 use crate::recipe;
@@ -75,6 +80,10 @@ pub enum Residual {
     /// One stream: each block reads it through a [`Connect::Norm`], and its output is added
     /// back to it.
     Single,
+    /// Qwen4's hyper-connections: `streams` copies of the stream, each starting as the token's
+    /// embedding; each block reads them through a [`Connect::Hyper`] and its output goes back
+    /// to each with a weight of its own.
+    Hyper { streams: usize },
 }
 
 /// What a block reads from the residual stream (and how its output goes back).
@@ -82,6 +91,8 @@ pub enum Residual {
 pub enum Connect {
     /// RMS norm with these weights; the block's output is added to the stream.
     Norm(Vec<f32>),
+    /// A hyper-connection mix of the streams (with an inject: the weights of the way back).
+    Hyper(HyperMix),
 }
 
 /// What the output projection reads from the residual stream at the end.
@@ -89,11 +100,40 @@ pub enum Connect {
 pub enum Head {
     /// RMS norm with these weights.
     Norm(Vec<f32>),
+    /// A hyper-connection mix of the streams, with no inject; no norm follows it.
+    Hyper(HyperMix),
 }
 
-/// One layer: a token mixer, then a feed-forward, each fed by its own [`Connect`].
+/// One hyper-connection mix (llama.cpp's `build_hc_mix`; the arithmetic is described in
+/// `cpu/hyper.rs`): every stream RMS-normalised with its own weights (`norm`, `streams *
+/// hidden`), a low-rank `down` projection of all the streams (`rank` rows, followed by the
+/// `streams` inject rows where [`Inject::InDown`]), `silu`, and an `up` projection to a gate of
+/// every stream's every element (`streams * hidden` rows of `rank`).
+#[derive(Debug, Clone)]
+pub struct HyperMix {
+    pub norm: Vec<f32>,
+    pub down: Matrix,
+    pub up: Matrix,
+    pub rank: usize,
+    pub inject: Inject,
+}
+
+/// Where a hyper-connection mix's inject (the block output's weight in each stream) comes from.
+#[derive(Debug, Clone)]
+pub enum Inject {
+    /// The model's head: no block output goes back.
+    None,
+    /// The last `streams` rows of the mix's `down` matrix (one product for both).
+    InDown,
+    /// A matrix of its own, `streams` rows.
+    Separate(Matrix),
+}
+
+/// One layer: a token mixer, then a feed-forward, each fed by its own [`Connect`]; before them,
+/// in one Qwen4 layer, the n-gram embeddings.
 #[derive(Debug, Clone)]
 pub struct Layer {
+    pub ple: Option<PleBlock>,
     pub mixer_in: Connect,
     pub mixer: Mixer,
     pub ffn_in: Connect,
@@ -105,6 +145,67 @@ pub struct Layer {
 pub enum Mixer {
     /// Softmax attention over the paged KV cache, with rotary positions.
     Attention(AttentionBlock),
+    /// Qwen4's linear attention, with a recurrent state per sequence.
+    DeltaNet(DeltaNetBlock),
+}
+
+/// Two products of the same input: one matrix whose rows are the first's then the second's, or
+/// two matrices (GGUF converters write either).
+#[derive(Debug, Clone)]
+pub enum Pair {
+    Joined(Matrix),
+    Split(Matrix, Matrix),
+}
+
+impl Pair {
+    pub fn matrices(&self) -> impl Iterator<Item = &Matrix> {
+        match self {
+            Pair::Joined(m) => [Some(m), None],
+            Pair::Split(a, b) => [Some(a), Some(b)],
+        }
+        .into_iter()
+        .flatten()
+    }
+}
+
+/// Qwen4's gated delta net (llama.cpp's `build_layer_attn_linear`; the arithmetic is described
+/// in `cpu/delta_net.rs`).
+#[derive(Debug, Clone)]
+pub struct DeltaNetBlock {
+    /// The convolution's input (queries, keys and values: `conv_channels` rows), then the
+    /// output gate `z` (`value_dim` rows).
+    pub qkvz: Pair,
+    /// `beta` then `alpha`, one row per value head each.
+    pub beta_alpha: Pair,
+    /// `ssm_conv1d`: `conv_kernel` taps per channel.
+    pub conv: Vec<f32>,
+    pub dt_bias: Vec<f32>,
+    /// `ssm_a` (`-exp(A_log)`), one per value head.
+    pub a: Vec<f32>,
+    /// `ssm_norm`, one head wide.
+    pub norm: Vec<f32>,
+    /// `ssm_out`: `value_dim` back to the hidden size.
+    pub out: Matrix,
+    /// Which of the model's delta-net states (in layer order) is this layer's.
+    pub state: u32,
+}
+
+/// Qwen4's n-gram embeddings (PLE; llama.cpp's `build_ple`; the arithmetic is described in
+/// `cpu/ple.rs`). The hashing settings are the configuration's (`ModelConfig::qwen4`).
+#[derive(Debug, Clone)]
+pub struct PleBlock {
+    /// `per_layer_token_embd`: rows of one head (`head_dim`) each.
+    pub table: Matrix,
+    /// What every gathered row is multiplied by (`per_layer_token_embd.scale`, or 1).
+    pub table_scale: f32,
+    /// `streams * hidden` rows of the embedding width (the hidden size).
+    pub key: Matrix,
+    pub value: Matrix,
+    pub norm_key: Vec<f32>,
+    pub norm_query: Vec<f32>,
+    pub norm_conv: Vec<f32>,
+    /// `ple_conv1d`: `conv_kernel` taps per channel (`streams * hidden` channels).
+    pub conv: Vec<f32>,
 }
 
 /// What transforms each token on its own.
@@ -139,6 +240,14 @@ pub struct AttentionBlock {
     pub k_norm: Option<Vec<f32>>,
     /// Which layer of the KV cache holds this block's keys and values.
     pub kv_layer: u32,
+    /// Each query head is followed by an output gate of its own width (Qwen4): `q` has twice
+    /// the rows, and the attention output of the head is multiplied by `sigmoid(gate)` before
+    /// `o`.
+    pub output_gate: bool,
+    /// Leading elements of each head the rotary embedding turns; the rest pass unchanged.
+    pub rope_dims: usize,
+    /// What the scores are multiplied by: `1 / sqrt(head_dim)`, unless the model says.
+    pub scale: f32,
 }
 
 /// A mixture of SwiGLU experts.
@@ -156,6 +265,16 @@ pub struct MoeBlock {
     pub experts_per_token: usize,
     pub normalize_weights: bool,
     pub weights_scale: f32,
+    /// An expert every token uses, added to the chosen ones' sum (Qwen4).
+    pub shared: Option<SharedExpert>,
+}
+
+/// A shared expert: its output is multiplied by `sigmoid(gate . x)`, one gate per token.
+#[derive(Debug, Clone)]
+pub struct SharedExpert {
+    pub ffn: SwiGluBlock,
+    /// One weight per element of the hidden size.
+    pub gate: Vec<f32>,
 }
 
 /// A SwiGLU feed-forward.
@@ -169,16 +288,53 @@ pub struct SwiGluBlock {
 impl Layer {
     /// The layer's matrices, in the order of the forward pass.
     pub fn matrices(&self) -> impl Iterator<Item = &Matrix> {
-        let mixer = match &self.mixer {
-            Mixer::Attention(a) => [&a.q, &a.k, &a.v, &a.o],
+        let ple: Box<dyn Iterator<Item = &Matrix> + '_> = match &self.ple {
+            Some(p) => Box::new([&p.table, &p.key, &p.value].into_iter()),
+            None => Box::new(std::iter::empty()),
+        };
+        let mixer: Box<dyn Iterator<Item = &Matrix> + '_> = match &self.mixer {
+            Mixer::Attention(a) => Box::new([&a.q, &a.k, &a.v, &a.o].into_iter()),
+            Mixer::DeltaNet(d) => Box::new(
+                d.qkvz
+                    .matrices()
+                    .chain(d.beta_alpha.matrices())
+                    .chain(std::iter::once(&d.out)),
+            ),
         };
         let ffn: Box<dyn Iterator<Item = &Matrix> + '_> = match &self.ffn {
             FeedForward::SwiGlu(f) => Box::new(f.matrices()),
             FeedForward::Moe(m) => Box::new(
-                std::iter::once(&m.router).chain(m.experts.iter().flat_map(SwiGluBlock::matrices)),
+                std::iter::once(&m.router)
+                    .chain(m.experts.iter().flat_map(SwiGluBlock::matrices))
+                    .chain(m.shared.iter().flat_map(|s| s.ffn.matrices())),
             ),
         };
-        mixer.into_iter().chain(ffn)
+        ple.chain(self.mixer_in.matrices())
+            .chain(mixer)
+            .chain(self.ffn_in.matrices())
+            .chain(ffn)
+    }
+}
+
+impl Connect {
+    /// The mix's matrices; none for a norm.
+    pub fn matrices(&self) -> impl Iterator<Item = &Matrix> {
+        match self {
+            Connect::Norm(_) => None,
+            Connect::Hyper(h) => Some(h.matrices()),
+        }
+        .into_iter()
+        .flatten()
+    }
+}
+
+impl HyperMix {
+    pub fn matrices(&self) -> impl Iterator<Item = &Matrix> {
+        let inject = match &self.inject {
+            Inject::Separate(m) => Some(m),
+            Inject::None | Inject::InDown => None,
+        };
+        [&self.down, &self.up].into_iter().chain(inject)
     }
 }
 
@@ -285,8 +441,10 @@ impl ModelWeights {
                 )));
             }
         }
+        // Qwen4 turns part of each head (`Qwen4Attention::rope_dims`), which its recipe passes
+        // on to the attention blocks.
         let dim_key = format!("{arch}.rope.dimension_count");
-        if let Some(dim) = file.meta_u64(&dim_key) {
+        if let Some(dim) = file.meta_u64(&dim_key).filter(|_| config.qwen4.is_none()) {
             if dim != u64::from(config.head_dim()) {
                 return Err(EngineError::Unsupported(format!(
                     "`{dim_key}` = {dim}, but the head dimension is {}; partial rotary \
@@ -297,7 +455,10 @@ impl ModelWeights {
         }
         let rope = match config.arch {
             ModelArch::Llama3 => RopePairing::Adjacent,
-            ModelArch::Qwen25 | ModelArch::Qwen3 | ModelArch::Qwen3Moe => RopePairing::HalfSplit,
+            // Qwen4's IMRoPE turns pairs half a turned width apart, as NEOX does.
+            ModelArch::Qwen25 | ModelArch::Qwen3 | ModelArch::Qwen3Moe | ModelArch::Qwen4Exp => {
+                RopePairing::HalfSplit
+            }
         };
         Self::resolve(Source::Gguf(file), config, rope)
     }
@@ -318,30 +479,33 @@ impl ModelWeights {
             "model.embed_tokens.weight"
         };
         let embed = matrix(&source, embed_name, vocab, hidden)?;
-        let (layers, residual) = match config.arch {
-            ModelArch::Llama3 | ModelArch::Qwen25 | ModelArch::Qwen3 | ModelArch::Qwen3Moe => {
-                recipe::transformer(&source, &config)?
-            }
-        };
-        // The KV cache has one layer for each layer of the configuration (`KvLayout`).
-        for (i, layer) in layers.iter().enumerate() {
-            match &layer.mixer {
-                Mixer::Attention(a) if a.kv_layer >= config.num_layers => {
-                    return Err(EngineError::Config(format!(
-                        "layer {i} keeps its keys and values in cache layer {}, past the {} the \
-                         cache has",
-                        a.kv_layer, config.num_layers
-                    )));
-                }
-                Mixer::Attention(_) => {}
-            }
-        }
         let (norm_name, output_name) = if gguf {
             ("output_norm.weight", "output.weight")
         } else {
             ("model.norm.weight", "lm_head.weight")
         };
-        let head = Head::Norm(vector(&source, norm_name, hidden)?);
+        let (layers, residual, head) = match config.arch {
+            ModelArch::Llama3 | ModelArch::Qwen25 | ModelArch::Qwen3 | ModelArch::Qwen3Moe => {
+                let (layers, residual) = recipe::transformer(&source, &config)?;
+                let head = Head::Norm(vector(&source, norm_name, hidden)?);
+                (layers, residual, head)
+            }
+            ModelArch::Qwen4Exp => recipe::qwen4(&source, &config)?,
+        };
+        // The KV cache has one layer for each attention layer (`KvLayout`).
+        for (i, layer) in layers.iter().enumerate() {
+            match &layer.mixer {
+                Mixer::Attention(a) if a.kv_layer >= config.kv_layers() => {
+                    return Err(EngineError::Config(format!(
+                        "layer {i} keeps its keys and values in cache layer {}, past the {} the \
+                         cache has",
+                        a.kv_layer,
+                        config.kv_layers()
+                    )));
+                }
+                Mixer::Attention(_) | Mixer::DeltaNet(_) => {}
+            }
+        }
         // A tied output projection is the embedding matrix. GGUF says so by leaving the tensor
         // out; `config.json` says so with a flag, and the file may or may not repeat the tensor.
         let output = if source.tensor(output_name).is_some() {
@@ -421,11 +585,22 @@ impl ModelWeights {
     /// What about this model only the CPU backend runs so far, if anything. The GPU backends
     /// refuse such a model with this reason (docs/MODEL_SUPPORT_PLAN.md, stage 7).
     pub fn cpu_only(&self) -> Option<&'static str> {
+        if let Residual::Hyper { .. } = self.residual {
+            return Some("hyper-connections");
+        }
         if self.config.q_dim() != self.config.hidden_size {
             return Some("query heads whose total width is not the hidden size");
         }
         for layer in &self.layers {
+            if layer.ple.is_some() {
+                return Some("n-gram embeddings (PLE)");
+            }
             match &layer.mixer {
+                Mixer::DeltaNet(_) => return Some("gated delta-net layers"),
+                Mixer::Attention(a) if a.output_gate => return Some("gated attention"),
+                Mixer::Attention(a) if a.rope_dims != self.config.head_dim() as usize => {
+                    return Some("partial rotary embeddings");
+                }
                 Mixer::Attention(a) if a.q_norm.is_some() || a.k_norm.is_some() => {
                     return Some("query and key head norms");
                 }
@@ -442,8 +617,13 @@ impl ModelWeights {
     /// Every matrix of the model, each once (a tied output projection is not repeated).
     pub fn matrices(&self) -> impl Iterator<Item = &Matrix> {
         let tied = self.output == self.embed;
+        let head = match &self.head {
+            Head::Norm(_) => None,
+            Head::Hyper(h) => Some(h.matrices()),
+        };
         std::iter::once(&self.embed)
             .chain(self.layers.iter().flat_map(Layer::matrices))
+            .chain(head.into_iter().flatten())
             .chain((!tied).then_some(&self.output))
     }
 }
@@ -526,10 +706,24 @@ pub(crate) fn matrices(
 
 /// A one-dimensional tensor, decoded to `f32`.
 pub(crate) fn vector(source: &Source, name: &str, len: usize) -> Result<Vec<f32>> {
+    values(source, name, &[&[len]])
+}
+
+/// A small tensor of any of the `shapes` (llama.cpp reshapes some tensors on load, so a
+/// converter may write either form), decoded to `f32` in file order.
+pub(crate) fn values(source: &Source, name: &str, shapes: &[&[usize]]) -> Result<Vec<f32>> {
     let t = source.tensor(name).ok_or_else(|| missing(source, name))?;
-    if t.shape != [len as u64] {
-        return Err(wrong_shape(source, &t, &[len]));
-    }
+    let fits = |shape: &&[usize]| {
+        shape.len() == t.shape.len()
+            && shape
+                .iter()
+                .zip(t.shape.iter())
+                .all(|(a, b)| *a as u64 == *b)
+    };
+    let Some(shape) = shapes.iter().copied().find(fits) else {
+        return Err(wrong_shape(source, &t, shapes[0]));
+    };
+    let len: usize = shape.iter().product();
     if !matches!(t.dtype, Dtype::F32 | Dtype::F16 | Dtype::BF16) {
         return Err(EngineError::Unsupported(format!(
             "tensor `{name}` is {}; norm weights and biases must be f32, f16 or bf16",

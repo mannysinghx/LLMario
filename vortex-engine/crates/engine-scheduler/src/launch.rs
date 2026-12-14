@@ -182,6 +182,7 @@ pub fn launch(model: &Path, cfg: &EngineConfig, opts: &LaunchOptions) -> Result<
         max_batch_tokens: cfg.max_batch_tokens as usize,
         max_batch_rows: cfg.max_batch_rows as usize,
         max_context: cfg.max_context as usize,
+        state_slots: 0,
     };
     let mut eos = config.eos_token_ids.clone();
     for &id in &opts.extra_eos {

@@ -64,6 +64,7 @@ fn compare(label: &str, build: Build) {
             max_batch_tokens: 64,
             max_batch_rows: 1,
             max_context: 64,
+            state_slots: 0,
         };
         let mut reference = CpuBackend::new(weights.clone(), opts).unwrap();
         let mut device = build(weights.clone(), opts).unwrap();

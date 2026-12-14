@@ -40,6 +40,15 @@
 //! `engine-backend`'s parity tests prove both, bit for bit, on every backend
 //! (`several_decode_rows_of_one_sequence`).
 //!
+//! # Recurrent state
+//!
+//! A model with a per-sequence state besides its keys and values (Qwen4's delta-net layers)
+//! needs to know which state each row continues. `state_slots` then holds one backend state
+//! slot per row ([`ExecutionBatch::push_row_with_state`]); for every other model it is empty.
+//! A batch has a state slot for every row or for none. The backend keeps the state, and the
+//! rules for using a slot (a row at position 0 starts it afresh; any other row continues it
+//! exactly where it stopped) are the backend's to check.
+//!
 //! # Rows in the result
 //!
 //! The batch carries no sequence identifiers, so `ExecutionResult::sampled_tokens` names a
@@ -68,6 +77,9 @@ pub struct ExecutionBatch {
     pub block_tables: Vec<u32>,
     pub block_table_offsets: Vec<u32>,
     pub context_lens: Vec<u32>,
+    /// One recurrent-state slot per row, or empty for a model without recurrent state (see
+    /// "Recurrent state" in the module documentation). An addition to `CLAUDE.md` §5.2.
+    pub state_slots: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -87,6 +99,8 @@ pub struct BatchRow<'a> {
     pub context_len: u32,
     /// Whether the row is a decode row (one token, one sampled token back).
     pub decode: bool,
+    /// The row's recurrent-state slot, if the batch has them.
+    pub state_slot: Option<u32>,
 }
 
 fn violation(reason: String) -> EngineError {
@@ -107,6 +121,7 @@ impl ExecutionBatch {
             block_tables: Vec::with_capacity(max_table_entries),
             block_table_offsets: Vec::with_capacity(max_rows + 1),
             context_lens: Vec::with_capacity(max_rows),
+            state_slots: Vec::with_capacity(max_rows),
         }
     }
 
@@ -120,6 +135,7 @@ impl ExecutionBatch {
         self.block_tables.clear();
         self.block_table_offsets.clear();
         self.context_lens.clear();
+        self.state_slots.clear();
     }
 
     pub fn num_rows(&self) -> usize {
@@ -137,6 +153,51 @@ impl ExecutionBatch {
     /// Nothing is changed if the row is refused, and a row that does not fit in the capacity the
     /// batch was created with is refused rather than grown into.
     pub fn push_row(
+        &mut self,
+        first_position: u32,
+        tokens: &[u32],
+        slots: &[u32],
+        block_table: &[u32],
+        decode: bool,
+    ) -> Result<()> {
+        if !self.state_slots.is_empty() {
+            return Err(violation(
+                "a row without a state slot in a batch whose rows have them".to_owned(),
+            ));
+        }
+        self.push_any_row(first_position, tokens, slots, block_table, decode)
+    }
+
+    /// As [`push_row`](Self::push_row), for a model with recurrent state: the row continues
+    /// (or, at position 0, starts) the state in backend slot `state_slot`. Every row of the
+    /// batch must have one.
+    pub fn push_row_with_state(
+        &mut self,
+        first_position: u32,
+        tokens: &[u32],
+        slots: &[u32],
+        block_table: &[u32],
+        decode: bool,
+        state_slot: u32,
+    ) -> Result<()> {
+        if self.state_slots.len() != self.context_lens.len() {
+            return Err(violation(
+                "a row with a state slot in a batch whose rows have none".to_owned(),
+            ));
+        }
+        if self.state_slots.len() == self.state_slots.capacity() {
+            return Err(violation(format!(
+                "a state slot does not fit: {} of {} are in use",
+                self.state_slots.len(),
+                self.state_slots.capacity()
+            )));
+        }
+        self.push_any_row(first_position, tokens, slots, block_table, decode)?;
+        self.state_slots.push(state_slot);
+        Ok(())
+    }
+
+    fn push_any_row(
         &mut self,
         first_position: u32,
         tokens: &[u32],
@@ -233,6 +294,7 @@ impl ExecutionBatch {
                 block_table,
                 context_len,
                 decode: r >= first_decode_row,
+                state_slot: self.state_slots.get(r).copied(),
             })
         })
     }
@@ -263,6 +325,12 @@ impl ExecutionBatch {
             return Err(violation(format!(
                 "{} decode rows in a batch of {rows} rows",
                 self.num_decode_seqs
+            )));
+        }
+        if !self.state_slots.is_empty() && self.state_slots.len() != rows {
+            return Err(violation(format!(
+                "{} state slots for {rows} rows: a batch has one per row or none",
+                self.state_slots.len()
             )));
         }
         if rows == 0 {
@@ -587,6 +655,55 @@ mod tests {
         assert!(sample().validate(0).is_err());
         // The same batch is wrong for another block size.
         assert!(sample().validate(32).is_err());
+    }
+
+    #[test]
+    fn state_slots_go_with_every_row_or_none() {
+        let t = [3];
+        let mut batch = ExecutionBatch::with_capacity(8, 2, 4);
+        batch
+            .push_row_with_state(0, &[1, 2], &slots(&t, 0, 2), &t, false, 5)
+            .unwrap();
+        // A row without a slot cannot join, and nothing changes.
+        let before = batch.clone();
+        assert!(batch.push_row(2, &[9], &slots(&t, 2, 1), &t, true).is_err());
+        assert_eq!(batch, before);
+        batch
+            .push_row_with_state(2, &[9], &slots(&t, 2, 1), &t, true, 1)
+            .unwrap();
+        batch.validate(B).unwrap();
+        let got: Vec<_> = batch.rows().map(|r| r.state_slot).collect();
+        assert_eq!(got, [Some(5), Some(1)]);
+        // A third row does not fit, and changes nothing.
+        let before = batch.clone();
+        assert!(
+            batch
+                .push_row_with_state(3, &[9], &slots(&t, 3, 1), &t, true, 2)
+                .is_err()
+        );
+        assert_eq!(batch, before);
+        // Clearing keeps the capacity.
+        let capacity = batch.state_slots.capacity();
+        batch.clear();
+        assert!(batch.state_slots.is_empty());
+        assert_eq!(batch.state_slots.capacity(), capacity);
+
+        // A row with a slot cannot join rows without.
+        let mut plain = ExecutionBatch::with_capacity(8, 2, 4);
+        plain
+            .push_row(0, &[1], &slots(&t, 0, 1), &t, false)
+            .unwrap();
+        assert!(
+            plain
+                .push_row_with_state(1, &[2], &slots(&t, 1, 1), &t, true, 0)
+                .is_err()
+        );
+        assert!(plain.rows().all(|r| r.state_slot.is_none()));
+
+        // A count that is neither 0 nor the rows is refused.
+        let mut damaged = sample();
+        damaged.state_slots.push(0);
+        assert!(matches!(damaged.validate(B), Err(EngineError::Protocol(_))));
     }
 
     #[test]

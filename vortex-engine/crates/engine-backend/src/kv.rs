@@ -69,7 +69,7 @@ impl KvLayout {
         }
         Ok(KvLayout {
             block_tokens,
-            layers: config.num_layers,
+            layers: config.kv_layers(),
             kv_heads: config.num_kv_heads,
             head_dim: config.head_dim(),
             dtype,

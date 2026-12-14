@@ -9,8 +9,9 @@
 //! - one layer adds hashed n-gram embeddings (PLE);
 //! - the last layer is a next-token-prediction (MTP) block.
 //!
-//! Its configuration is therefore a type of its own. The engine reads and checks it, but has no
-//! forward pass for it yet (`docs/MODEL_SUPPORT_PLAN.md`, stage 4).
+//! Its configuration is therefore a type of its own, carried in
+//! [`ModelConfig::qwen4`](crate::ModelConfig::qwen4); the common fields of `ModelConfig`
+//! describe its attention layers and experts.
 //!
 //! The keys, their defaults and the checks follow llama.cpp b13132
 //! (`src/models/qwen4exp.cpp`, `llama_model_qwen4exp::load_arch_hparams`). Where llama.cpp falls
@@ -885,6 +886,47 @@ mod tests {
         assert_eq!(c.recurrent_state_bytes(), state);
         assert_eq!(state / (1 << 20), 63);
         assert_eq!(c.kv_bytes_per_token(2), 20 * 1024);
+    }
+
+    #[test]
+    fn the_common_config_describes_qwen4_35b() {
+        use crate::{ModelArch, ModelConfig};
+        let c = ModelConfig::from_gguf(&qwen4_35b()).unwrap();
+        assert_eq!(c.arch, ModelArch::Qwen4Exp);
+        assert_eq!(
+            (c.num_layers, c.hidden_size, c.vocab_size),
+            (40, 2048, 248_320)
+        );
+        assert_eq!(
+            (c.num_attention_heads, c.num_kv_heads, c.head_dim),
+            (16, 2, 256)
+        );
+        // Ten attention layers keep keys and values; the thirty delta-net layers do not.
+        assert_eq!(c.kv_layers(), 10);
+        assert!(c.qk_norm && !c.qkv_bias && !c.o_bias);
+        let moe = c.moe.as_ref().unwrap();
+        assert_eq!(
+            (
+                moe.num_experts,
+                moe.experts_per_token,
+                moe.expert_intermediate_size
+            ),
+            (256, 8, 512)
+        );
+        assert!(moe.normalize_weights);
+        assert_eq!(moe.weights_scale, 1.0);
+        assert_eq!(c.intermediate_size, 512);
+        // `has_tensor` says no to everything here, so the output is tied.
+        assert!(c.tie_word_embeddings);
+        assert_eq!(c.eos_token_ids, [248_046]);
+        assert_eq!(c.qwen4, Some(Qwen4Config::from_gguf(&qwen4_35b()).unwrap()));
+        // The same file's errors come through.
+        let mut bad = qwen4_35b();
+        bad.int("hyper_connection.count", 1);
+        assert!(ModelConfig::from_gguf(&bad).is_err());
+        // The identifier maps both ways.
+        assert_eq!(ModelArch::from_id("qwen4exp"), Some(ModelArch::Qwen4Exp));
+        assert_eq!(ModelArch::Qwen4Exp.id(), "qwen4exp");
     }
 
     #[test]

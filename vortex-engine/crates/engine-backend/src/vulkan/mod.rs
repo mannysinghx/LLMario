@@ -635,9 +635,23 @@ impl VulkanBackend {
             // The two norms first, then the biases: the order the buffer has always had.
             let mixer_in = match &layer.mixer_in {
                 Connect::Norm(w) => ConnectVectors::Norm(put(w)?),
+                // Refused above (`cpu_only`); named again here, never reached.
+                Connect::Hyper(_) => {
+                    return Err(EngineError::Unsupported(format!(
+                        "{}, which the Vulkan backend does not run yet",
+                        weights.cpu_only().unwrap_or("this model")
+                    )));
+                }
             };
             let ffn_in = match &layer.ffn_in {
                 Connect::Norm(w) => ConnectVectors::Norm(put(w)?),
+                // Refused above (`cpu_only`); named again here, never reached.
+                Connect::Hyper(_) => {
+                    return Err(EngineError::Unsupported(format!(
+                        "{}, which the Vulkan backend does not run yet",
+                        weights.cpu_only().unwrap_or("this model")
+                    )));
+                }
             };
             let (mixer, ffn) = match (&layer.mixer, &layer.ffn) {
                 (Mixer::Attention(a), FeedForward::SwiGlu(_)) => {
@@ -648,6 +662,12 @@ impl VulkanBackend {
                         o_bias: bias(&mut put, &a.o_bias)?,
                     };
                     (mixer, FfnVectors::SwiGlu)
+                }
+                (Mixer::DeltaNet(_), _) => {
+                    return Err(EngineError::Unsupported(format!(
+                        "{}, which the Vulkan backend does not run yet",
+                        weights.cpu_only().unwrap_or("this model")
+                    )));
                 }
                 (_, FeedForward::Moe(_)) => {
                     return Err(EngineError::Unsupported(
@@ -665,6 +685,12 @@ impl VulkanBackend {
         }
         let final_norm = match weights.head() {
             Head::Norm(w) => put(w)?,
+            Head::Hyper(_) => {
+                return Err(EngineError::Unsupported(format!(
+                    "{}, which the Vulkan backend does not run yet",
+                    weights.cpu_only().unwrap_or("this model")
+                )));
+            }
         };
         let rope = rope_table(cfg.rope_theta, cfg.head_dim() as usize, opts.max_context);
 
@@ -916,6 +942,11 @@ impl VulkanBackend {
         // first block has nothing to add.
         match self.weights.residual() {
             Residual::Single => {}
+            Residual::Hyper { .. } => {
+                return Err(EngineError::Unsupported(
+                    "hyper-connections, which the Vulkan backend does not run yet".to_owned(),
+                ));
+            }
         }
         let mut pending = false;
         for (layer, lv) in self.weights.layers().iter().zip(&self.layer_vectors) {
@@ -923,6 +954,12 @@ impl VulkanBackend {
                 ConnectVectors::Norm(w) => norm(0, t, pending, *w)?,
             }
             match (&layer.mixer, &lv.mixer) {
+                (Mixer::DeltaNet(_), _) => {
+                    return Err(EngineError::Unsupported(
+                        "gated delta-net layers, which the Vulkan backend does not run yet"
+                            .to_owned(),
+                    ));
+                }
                 (
                     Mixer::Attention(lw),
                     MixerVectors::Attention {

@@ -313,6 +313,55 @@ The engine CI script runs before any push, and the push is proposed once, for ap
   refused with an explicit error until stage 6.
 - **Done when:** a tiny random `qwen4exp` with 4 layers (linear, PLE, linear, attention) passes
   the parity harness.
+- **Done (2026-12-14, branch `claude/vortex-stage4-qwen4`), on the owner's "Yes, build it"
+  to an outline that pulled two parts of stage 5 forward:**
+  - **Configuration.** `ModelConfig::qwen4` carries the `qwen4exp` settings; a Qwen4 GGUF now
+    opens (`ModelConfig::for_qwen4`). `ModelConfig::kv_layers()` counts the attention layers
+    only, and the KV layout uses it (pulled forward from stage 5: the paged KV covers only the
+    layers that attend; 10 of the real model's 40).
+  - **State slots** (pulled forward from stage 5). `ExecutionBatch::state_slots` (one per row,
+    or none; an addition to CLAUDE.md §5.2), `push_row_with_state`, and
+    `BackendOptions::state_slots`. The CPU keeps each slot's delta-net and n-gram state and
+    window. A row at position 0 starts its slot afresh; any other row must continue exactly
+    where its slot stopped (a recurrent state cannot be wound back, so a rejected draft is the
+    scheduler's to avoid, stage 5); a batch that breaks a rule is refused before it changes
+    anything, and a batch that fails part-way leaves its slots unusable until restarted.
+  - **The recipe** (`recipe::qwen4`) reads both layouts the converters write: combined
+    (`hc_*_down_inject`, `attn_qkv_gate`, `ssm_beta_alpha`) or separate tensors, flat or 2-D
+    norms, an optional table scale. The MTP layers are skipped. Refused by name: safetensors,
+    and the merged `ffn_gate_up_exps` (not read yet).
+  - **The CPU forward pass** wires the stage 3 blocks: hyper-connected streams around every
+    block and as the head, PLE, delta nets, gated attention with partial IMRoPE and the file's
+    attention scale, experts with the shared expert (`sigmoid(gate . x)` times a SwiGLU).
+    Metal and Vulkan refuse the model by name ("hyper-connections"), as before for stage 7.
+  - **Sparse attention.** Contexts up to the indexer's budget (`top_k`, 2,048 cells in the real
+    model) run as dense attention; a backend built for a longer context is refused, naming
+    stage 6. The reading above is now checked at small scale: llama.cpp ran its indexed path on
+    the tiny model (budget 128, keys pooled by 4) and matched dense attention up to 34
+    positions. Not checked at 2,048.
+  - **Changed from the outline, without asking (small):** the recurrent blocks run token after
+    token in batch order, not rows of different slots in parallel (a speed item for stage 8);
+    Qwen4 layers without experts are not built, because llama.cpp requires experts in every
+    layer of this architecture.
+  - **Not tested:** that a batch failing part-way leaves its slots unusable (no failure after
+    the checks can be caused in a test); the scheduler passes no state slots yet, so it gets
+    the backend's refusal (stage 5 hands slots out).
+  - **Proofs.** The llama.cpp harness (`llamacpp_parity.rs`, `qwen4_on_the_cpu_matches_llama_cpp`)
+    passes for both tiny layouts (4 layers: delta net, delta net with PLE, delta net, indexed
+    attention; 8 experts and a shared expert; 4 streams), three sequences in their own slots
+    with a draft row and the PLE end-of-sequence token, both kernel sets: largest difference
+    3.6e-6. The earlier models still pass. Because that test needs llama.cpp, its logits for a
+    fixed schedule are committed (`tests/fixtures/qwen4-llamacpp.f32`, 10 KB, written by
+    `record_the_qwen4_fixture`, which also checks llama.cpp still gives them bit for bit) and
+    `tests/qwen4.rs` checks the engine against them on every run, with chunked prefill,
+    1 and 4 threads, slot isolation, the slot rules and the refusals. The decode loop allocates
+    nothing (`zero_alloc.rs`, 1 and 4 threads). 15 new mutations (270 to 284) all caught. The
+    160-case logits recording matches stage 2 bit for bit, and speed on Qwen2.5 is unchanged
+    (paired runs, stage 4 over stage 2 median time: CPU 1.002, Metal 0.998).
+- **Found for stage 5 (owner decides):** the real file's 65 Q5_K and 2 IQ4_NL tensors are
+  decoded since stage 1 but are not matrix formats on the CPU (`SUPPORTED_WEIGHT_DTYPES` in
+  `dequant.rs`; `vortex inspect` says "no backend runs it as a matrix"). Stage 5's real-model
+  run needs them in the CPU matrix kernels; the plan lists them for the GPUs only (stage 7).
 
 ### Stage 5: serve it (most of this is general)
 

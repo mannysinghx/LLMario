@@ -119,6 +119,7 @@ fn options() -> BackendOptions {
         max_batch_tokens: 8,
         max_batch_rows: 2,
         max_context: 40,
+        state_slots: 0,
     }
 }
 

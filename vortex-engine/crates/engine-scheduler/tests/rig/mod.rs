@@ -106,6 +106,7 @@ pub fn backend_options(cfg: &EngineConfig, kv_dtype: KvDtype) -> BackendOptions 
         max_batch_tokens: cfg.max_batch_tokens as usize,
         max_batch_rows: cfg.max_batch_rows as usize,
         max_context: cfg.max_context as usize,
+        state_slots: 0,
     }
 }
 

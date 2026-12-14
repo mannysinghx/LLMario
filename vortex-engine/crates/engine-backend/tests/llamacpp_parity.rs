@@ -14,6 +14,11 @@
 //! draft (several decode rows of one sequence) and decode steps of three sequences. The tokens
 //! are fixed in advance. Every decode row's logits are compared; the bar is `1e-4`, with keys
 //! and values stored in f32 on both sides.
+//!
+//! Qwen4 (`qwen4exp`) is checked the same way on two tiny models (`common::qwen4`), one with the
+//! converters' combined tensors and one with separate ones. Each sequence keeps its recurrent
+//! state in a slot of its own, and every ninth token is the n-gram hash's end-of-sequence
+//! token, so that the hash's window is cut as well as filled.
 
 mod common;
 
@@ -77,14 +82,20 @@ fn schedule() -> Vec<Step> {
 }
 
 /// Runs the schedule on the CPU backend. Returns every decode row's logits and the schedule in
-/// the tool's format (`token,position,sequence,out` per entry, a batch per line).
-fn run_engine(weights: &Arc<ModelWeights>, simd: Option<SimdLevel>) -> (Vec<f32>, String) {
+/// the tool's format (`token,position,sequence,out` per entry, a batch per line). With `eos`,
+/// every ninth token of the schedule is that token, and each sequence has a state slot.
+fn run_engine(
+    weights: &Arc<ModelWeights>,
+    simd: Option<SimdLevel>,
+    eos: Option<u32>,
+) -> (Vec<f32>, String) {
     let opts = BackendOptions {
         block_tokens: 16,
         kv_dtype: KvDtype::F32,
         max_batch_tokens: 128,
         max_batch_rows: 8,
         max_context: 128,
+        state_slots: if eos.is_some() { 3 } else { 0 },
     };
     let mut be = match simd {
         Some(level) => CpuBackend::with_simd(weights.clone(), opts, level).unwrap(),
@@ -98,15 +109,33 @@ fn run_engine(weights: &Arc<ModelWeights>, simd: Option<SimdLevel>) -> (Vec<f32>
     let mut rng = Rng::new(4242);
     let mut driver = Driver::new(16, SLOTS);
     let mut seqs = [Seq::default(), Seq::default(), Seq::default()];
+    if eos.is_some() {
+        for (i, seq) in seqs.iter_mut().enumerate() {
+            seq.state_slot = Some(i as u32);
+        }
+    }
     let (mut logits, mut text) = (Vec::new(), String::new());
+    let mut count = 0usize;
+    let mut tokens_of = |n: usize, rng: &mut Rng| -> Vec<u32> {
+        let mut t = rng.tokens(n, vocab);
+        if let Some(eos) = eos {
+            for x in &mut t {
+                count += 1;
+                if count % 9 == 4 {
+                    *x = eos;
+                }
+            }
+        }
+        t
+    };
 
     for step in schedule() {
         let tokens: Vec<Vec<u32>> = step
             .rows
             .iter()
-            .map(|r| rng.tokens(r.tokens, vocab))
+            .map(|r| tokens_of(r.tokens, &mut rng))
             .collect();
-        let draft_tokens = step.draft.map(|(_, n)| rng.tokens(n, vocab));
+        let draft_tokens = step.draft.map(|(_, n)| tokens_of(n, &mut rng));
         // The tool's line: every entry of every row, in batch order.
         let mut line = String::new();
         let mut entry = |token: u32, pos: usize, seq: usize, out: bool| {
@@ -215,17 +244,82 @@ fn models() -> Vec<(String, TinyModel)> {
     list
 }
 
+fn tool() -> PathBuf {
+    PathBuf::from(std::env::var("VORTEX_LLAMACPP_LOGITS").expect("set VORTEX_LLAMACPP_LOGITS"))
+}
+
 #[test]
 #[ignore = "needs VORTEX_LLAMACPP_LOGITS=<built scripts/llamacpp-logits.c>"]
 fn the_cpu_backend_matches_llama_cpp() {
-    let tool =
-        PathBuf::from(std::env::var("VORTEX_LLAMACPP_LOGITS").expect("set VORTEX_LLAMACPP_LOGITS"));
+    let models: Vec<_> = models();
+    let opened: Vec<_> = models.iter().map(|(_, m)| Arc::new(m.open())).collect();
+    compare(
+        &tool(),
+        models
+            .iter()
+            .zip(&opened)
+            .map(|((name, m), w)| (name.as_str(), m.path.as_path(), w, None)),
+    );
+}
+
+#[test]
+#[ignore = "needs VORTEX_LLAMACPP_LOGITS=<built scripts/llamacpp-logits.c>"]
+fn qwen4_on_the_cpu_matches_llama_cpp() {
+    use common::qwen4::{PLE_EOS, Qwen4Spec, write_qwen4};
+    let models = [
+        ("qwen4exp-joined", write_qwen4(&Qwen4Spec::joined())),
+        ("qwen4exp-split", write_qwen4(&Qwen4Spec::split())),
+    ];
+    let opened: Vec<_> = models.iter().map(|(_, m)| Arc::new(m.open())).collect();
+    compare(
+        &tool(),
+        models
+            .iter()
+            .zip(&opened)
+            .map(|((name, m), w)| (*name, m.path.as_path(), w, Some(PLE_EOS))),
+    );
+}
+
+/// Writes the committed Qwen4 fixture (`tests/fixtures/qwen4-llamacpp.f32`) from llama.cpp when
+/// `VORTEX_QWEN4_FIXTURE=write`; otherwise checks that llama.cpp still gives what it holds, to
+/// the bit. `qwen4.rs` checks the engine against it on every test run.
+#[test]
+#[ignore = "needs VORTEX_LLAMACPP_LOGITS=<built scripts/llamacpp-logits.c>"]
+fn record_the_qwen4_fixture() {
+    use common::qwen4::*;
+    let schedule = fixture_schedule();
+    let mut logits = Vec::new();
+    for spec in [Qwen4Spec::joined(), Qwen4Spec::split()] {
+        let model = write_qwen4(&spec);
+        logits.extend(run_llamacpp(&tool(), &model.path, &schedule));
+    }
+    assert_eq!(logits.len(), 2 * FIXTURE_ROWS * VOCAB as usize);
+    let bytes: Vec<u8> = logits.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let path = fixture_path();
+    if std::env::var("VORTEX_QWEN4_FIXTURE").as_deref() == Ok("write") {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        println!("wrote {}", path.display());
+    } else {
+        assert!(
+            std::fs::read(&path).unwrap() == bytes,
+            "llama.cpp no longer gives the fixture"
+        );
+    }
+}
+
+/// Runs the schedule on both sides for every model (name, file, weights, and the end-of-sequence
+/// token for a Qwen4 model), with both kernel sets, and fails if any logit differs by more than
+/// [`TOLERANCE`].
+fn compare<'a>(
+    tool: &Path,
+    models: impl Iterator<Item = (&'a str, &'a Path, &'a Arc<ModelWeights>, Option<u32>)>,
+) {
     let mut failed = Vec::new();
-    for (name, model) in models() {
-        let weights = Arc::new(model.open());
+    for (name, path, weights, eos) in models {
         for simd in [None, Some(SimdLevel::Scalar)] {
-            let (ours, schedule) = run_engine(&weights, simd);
-            let theirs = run_llamacpp(&tool, &model.path, &schedule);
+            let (ours, schedule) = run_engine(weights, simd, eos);
+            let theirs = run_llamacpp(tool, path, &schedule);
             assert_eq!(
                 ours.len(),
                 theirs.len(),

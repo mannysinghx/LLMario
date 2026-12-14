@@ -47,6 +47,16 @@ pub(crate) fn check_batch(
             "block table names slot {slot}, the pool has {pool_slots}"
         ));
     }
+    if let Some(slot) = batch
+        .state_slots
+        .iter()
+        .find(|&&s| s as usize >= opts.state_slots)
+    {
+        return bad(format!(
+            "a row names state slot {slot}, the backend keeps {}",
+            opts.state_slots
+        ));
+    }
     Ok(())
 }
 

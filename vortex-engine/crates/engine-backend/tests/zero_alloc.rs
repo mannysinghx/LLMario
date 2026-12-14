@@ -66,6 +66,7 @@ fn options(kv: KvDtype) -> BackendOptions {
         max_batch_tokens: 64,
         max_batch_rows: 4,
         max_context: 200,
+        state_slots: 0,
     }
 }
 
@@ -180,6 +181,85 @@ fn run<S: Tier0Store>(
     allocations
 }
 
+/// Qwen4 on the CPU: its hyper-connections, delta nets, n-gram embeddings and the state slots
+/// of two sequences, prefilled in chunks and decoded together. The batches are built before the
+/// counter is armed (the cache's rig has no state slots yet: stage 5), so this counts the
+/// backend.
+fn qwen4(threads: usize) -> u64 {
+    use common::qwen4::{Qwen4Spec, TOP_K, VOCAB, write_qwen4};
+    let model = write_qwen4(&Qwen4Spec::joined());
+    let opts = BackendOptions {
+        block_tokens: 16,
+        kv_dtype: KvDtype::F16,
+        max_batch_tokens: 64,
+        max_batch_rows: 4,
+        max_context: TOP_K as usize,
+        state_slots: 2,
+    };
+    let mut be =
+        CpuBackend::with_threads(Arc::new(model.open()), opts, SimdLevel::best(), threads).unwrap();
+    let block_bytes = be.kv_layout().block_bytes();
+    be.alloc_kv_pool(16, block_bytes).unwrap();
+
+    let mut rng = Rng::new(31);
+    let mut driver = Driver::new(16, 16);
+    let mut a = Seq {
+        state_slot: Some(0),
+        ..Seq::default()
+    };
+    let mut b = Seq {
+        state_slot: Some(1),
+        ..Seq::default()
+    };
+    let mut batches = Vec::new();
+    let (pa, pb) = (rng.tokens(40, VOCAB), rng.tokens(33, VOCAB));
+    for (ca, cb) in pa.chunks(20).zip(pb.chunks(17)) {
+        let mut work = [
+            Work {
+                seq: &mut a,
+                tokens: ca,
+                decode: false,
+            },
+            Work {
+                seq: &mut b,
+                tokens: cb,
+                decode: false,
+            },
+        ];
+        driver.build(&mut work);
+        batches.push(driver.batch.clone());
+    }
+    for _ in 0..30 {
+        let (ta, tb) = (rng.tokens(1, VOCAB), rng.tokens(1, VOCAB));
+        let mut work = [
+            Work {
+                seq: &mut a,
+                tokens: &ta,
+                decode: true,
+            },
+            Work {
+                seq: &mut b,
+                tokens: &tb,
+                decode: true,
+            },
+        ];
+        driver.build(&mut work);
+        batches.push(driver.batch.clone());
+    }
+    let mut out = engine_proto::ExecutionResult::with_capacity(4);
+    // Warm-up, unarmed; the first batch then starts both slots afresh.
+    be.execute_batch_into(&batches[0], &mut out).unwrap();
+    ARMED.with(|a| a.set(true));
+    for batch in &batches {
+        be.execute_batch_into(batch, &mut out).unwrap();
+    }
+    ARMED.with(|a| a.set(false));
+    assert_eq!(out.sampled_tokens.len(), 2);
+    let allocations = ALLOCATIONS.with(Cell::get);
+    ALLOCATIONS.with(|n| n.set(0));
+    allocations
+}
+
 // One test for the backends every machine has, because the counter is per thread and the
 // allocator is the whole binary's.
 #[test]
@@ -198,6 +278,10 @@ fn the_decode_loop_allocates_nothing() {
             "{arch:?}"
         );
     }
+
+    // Qwen4's blocks and state slots, on one thread and on four.
+    assert_eq!(qwen4(1), 0, "qwen4exp");
+    assert_eq!(qwen4(4), 0, "qwen4exp, 4 threads");
 
     // On Metal the counter sees the Rust side of the loop: filling the shared buffers and
     // encoding the kernels. (What the Metal framework itself allocates for a command buffer

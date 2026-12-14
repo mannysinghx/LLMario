@@ -39,7 +39,9 @@ fn qwen3_adds_head_norms_and_wider_queries() {
     let w = write_gguf(&TinySpec::small(ModelArch::Qwen3, Dtype::Q8_0)).open();
     let (hidden, q_dim) = (64, 128);
     for (i, layer) in w.layers().iter().enumerate() {
-        let Mixer::Attention(a) = &layer.mixer;
+        let Mixer::Attention(a) = &layer.mixer else {
+            panic!("an attention layer");
+        };
         assert_eq!(
             (a.q.rows, a.q.cols, a.o.rows, a.o.cols),
             (q_dim, hidden, hidden, q_dim)
@@ -51,7 +53,9 @@ fn qwen3_adds_head_norms_and_wider_queries() {
     }
     // The older families have none.
     let w = write_gguf(&TinySpec::small(ModelArch::Qwen25, Dtype::Q8_0)).open();
-    let Mixer::Attention(a) = &w.layers()[0].mixer;
+    let Mixer::Attention(a) = &w.layers()[0].mixer else {
+        panic!("an attention layer");
+    };
     assert!(a.q_norm.is_none() && a.k_norm.is_none());
 }
 
@@ -90,14 +94,18 @@ fn the_dense_recipe_makes_attention_and_swiglu_layers() {
     let w = write_gguf(&TinySpec::small(ModelArch::Llama3, Dtype::Q8_0)).open();
     assert_eq!(w.residual(), Residual::Single);
     assert_eq!(layers_of(&w), [(0, false, false), (1, false, false)]);
-    let Head::Norm(final_norm) = w.head();
+    let Head::Norm(final_norm) = w.head() else {
+        panic!("a final norm");
+    };
     assert_eq!(final_norm.len(), w.config().hidden_size as usize);
 
     // Qwen 2: biases on the query, key and value projections, none on the output.
     let w = write_gguf(&TinySpec::small(ModelArch::Qwen25, Dtype::Q8_0)).open();
     assert_eq!(layers_of(&w), [(0, true, false), (1, true, false)]);
     for layer in w.layers() {
-        let Mixer::Attention(a) = &layer.mixer;
+        let Mixer::Attention(a) = &layer.mixer else {
+            panic!("an attention layer");
+        };
         assert!(a.k_bias.is_some() && a.v_bias.is_some());
     }
 

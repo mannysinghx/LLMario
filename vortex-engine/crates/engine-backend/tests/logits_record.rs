@@ -244,6 +244,7 @@ fn record_or_check_logits() {
                     max_batch_tokens: 128,
                     max_batch_rows: 8,
                     max_context: 128,
+                    state_slots: 0,
                 };
                 let mut be = build(weights.clone(), opts)
                     .unwrap_or_else(|e| panic!("{backend_name} on {model_name}: {e}"));

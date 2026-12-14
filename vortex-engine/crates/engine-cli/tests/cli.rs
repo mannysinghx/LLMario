@@ -627,8 +627,9 @@ fn inspect_a_split_qwen4_set() {
         "n-gram embeddings (PLE) in layer 1: 4 heads of 8",
         "per_layer_token_embd.weight",
         "part 2 at byte ",
-        "runs: no: unsupported: general.architecture `qwen4exp` (Qwen4)",
-        "no forward pass for it yet",
+        // The configuration is now run, but not yet from a split set (stage 5).
+        "runs: no: unsupported: ",
+        "is a split GGUF set of 2 files",
     ] {
         assert!(stdout.contains(want), "no `{want}` in:\n{stdout}");
     }
