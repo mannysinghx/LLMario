@@ -222,15 +222,6 @@ pub fn describe(info: &EngineInfo, cfg: &EngineConfig, template: &str) -> String
         info.tier0_blocks,
         mib(info.tier0_blocks),
     );
-    if info.state_slots > 0 {
-        text.push_str(&format!(
-            "\nstate:    {} recurrent-state slots of {} MiB ({} MiB); prefix sharing and \
-             speculation are off for this model",
-            info.state_slots,
-            info.state_bytes >> 20,
-            (u64::from(info.state_slots) * info.state_bytes) >> 20
-        ));
-    }
     if info.tier1_blocks > 0 {
         text.push_str(&format!(
             ", {} in host memory ({} MiB)",
@@ -247,6 +238,16 @@ pub fn describe(info: &EngineInfo, cfg: &EngineConfig, template: &str) -> String
         )),
         None => text.push_str(", no cache file"),
     }
+    // After the KV cache line, which the tiers above continue.
+    if info.state_slots > 0 {
+        text.push_str(&format!(
+            "\nstate:    {} recurrent-state slots of {} MiB ({} MiB); prefix sharing and \
+             speculation are off for this model",
+            info.state_slots,
+            info.state_bytes >> 20,
+            (u64::from(info.state_slots) * info.state_bytes) >> 20
+        ));
+    }
     if cfg.speculation.enabled {
         text.push_str("\nspeculation: on");
     }
@@ -261,6 +262,48 @@ mod tests {
     fn setup(line: &str) -> Result<EngineSetup, String> {
         let parsed = parse(ENGINE_OPTS, line.split_whitespace().map(str::to_owned))?;
         EngineSetup::from_args(&parsed)
+    }
+
+    /// The state line follows the whole KV cache line, which the tiers continue.
+    #[test]
+    fn the_description_names_state_slots_on_a_line_of_their_own() {
+        let model = engine_core::ModelConfig::from_hf_json(
+            r#"{"architectures": ["Qwen2ForCausalLM"], "model_type": "qwen2",
+                "hidden_size": 64, "intermediate_size": 128, "max_position_embeddings": 256,
+                "num_attention_heads": 4, "num_hidden_layers": 2, "num_key_value_heads": 2,
+                "rms_norm_eps": 1e-06, "rope_theta": 10000.0, "vocab_size": 300,
+                "eos_token_id": 1}"#,
+        )
+        .unwrap();
+        let mut info = EngineInfo {
+            backend: "cpu",
+            device: "scalar kernels, 1 thread".to_owned(),
+            model,
+            format: "GGUF",
+            kv_dtype: KvDtype::F16,
+            block_bytes: 1 << 20,
+            tier0_blocks: 8,
+            tier1_blocks: 0,
+            file_blocks: 0,
+            kv_file: None,
+            eos: vec![1],
+            state_slots: 0,
+            state_bytes: 0,
+        };
+        let cfg = EngineConfig::default();
+        let plain = describe(&info, &cfg, "chatml");
+        assert!(!plain.contains("state:"), "{plain}");
+        info.state_slots = 2;
+        info.state_bytes = 63 << 20;
+        let text = describe(&info, &cfg, "qwen4");
+        let kv = text.lines().find(|l| l.starts_with("KV cache:")).unwrap();
+        assert!(kv.ends_with(", no cache file"), "{text}");
+        let state = text.lines().find(|l| l.starts_with("state:")).unwrap();
+        assert_eq!(
+            state,
+            "state:    2 recurrent-state slots of 63 MiB (126 MiB); prefix sharing and \
+             speculation are off for this model"
+        );
     }
 
     #[test]

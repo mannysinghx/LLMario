@@ -22,10 +22,20 @@ existing engine under `crates/engine/`; two files were ported from it by copying
     to D: done".
   - Split GGUF sets now run on the CPU (owner: "Read split models"; ad974b6, local). The
     checks are in MODEL_SUPPORT_PLAN.md, "Split GGUF sets on the CPU: done".
+  - Part E run on 2026-12-14 (owner: "Yes, run part E"). Same tokens as llama.cpp on 2
+    prompts (23 and 32), and 22 of 32 on the third before a near-tie. One chat through `vortex
+    serve` answered correctly. Details are in MODEL_SUPPORT_PLAN.md, "Stage 5 part E".
   - **Waiting for the owner:**
-    1. Part E (the real Qwen4 on the CPU): each real-model run, and even opening the real
-       file beyond its header, needs the owner's word after a memory and swap check.
-    2. Pushing stage 5 is not approved. It needs both local CI scripts on the head first.
+    1. Whether to rerun llama.cpp with `--no-repack` to settle the step 22 difference. Its
+       first run filled swap to 36.3 GB, leaving 6.7 GB free on the internal disk's VM volume
+       (OPS_LOG, 08:12).
+    2. The dropped `</think>` in replies (stage 10, or sooner).
+    3. Pushing stage 5 is not approved. It needs both local CI scripts on the head first.
+  - How to rerun part E: `VORTEX_QWEN4_MODEL=<part 1> VORTEX_REAL_OUT=<out.jsonl> cargo test
+    --release -p engine-server --test real_qwen4 -- --ignored --nocapture`, and
+    `crates/engine-backend/tests/real_logits.rs` for per-step log-probabilities (its header
+    says how). The llama.cpp side is `llama-server --device none -ngl 0 -c 2048` and
+    `/completion` with the prompt ids, `temperature` 0 and `n_probs` 2.
   - How to rerun the checks:
     - the reference check of the template: extract the file's template (header only), then
       `llama-server -m <qwen2.5-0.5b gguf> --jinja --chat-template-file <it> --port <free>`

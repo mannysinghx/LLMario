@@ -624,6 +624,57 @@ a03c34e (C), 4f1e0c4 (D), then the check record. Part E waits for the owner (see
 - **Not done yet.** Opening the real file: it reads its vector tensors as well as the header,
   so it waits for the owner's word with part E.
 
+#### Stage 5 part E: the real Qwen4 on the CPU (2026-12-14, owner: "Yes, run part E")
+
+- **How it was run.** Each run had the owner's word and was preceded by a memory and swap
+  check; every run is in docs/OPS_LOG.md.
+  - Vortex: `crates/engine-server/tests/real_qwen4.rs` (ignored) runs the real split set
+    through `launch` on the CPU: the scheduler with its state slots, the GGUF tokenizer and the
+    Qwen4 template. It takes 3 prompts (two chats, one plain text) and 32 greedy tokens each.
+  - llama.cpp: `llama-server` b13132 on the CPU only (`--device none -ngl 0`), fed the same
+    prompt ids through `/completion`, greedy, with its top 2 log-probabilities.
+  - **Changed from the outline:** `llama-server` instead of `llama-completion`, so that it
+    takes token ids and reports probabilities.
+- **Result.**
+  - `chat-capital`: 23 of 23 tokens the same, both ending at the model's own stop ("…</think>The
+    capital of France is Paris.").
+  - `chat-haiku`: 32 of 32 the same.
+  - `text-colours`: 22 of 32 the same, then a near-tie:
+    - llama.cpp takes " forms" (log-probability −0.986) over " is" (−1.241);
+    - vortex takes " is" (−0.886) over " forms" (−1.285).
+    - Vortex's per-step log-probabilities (`crates/engine-backend/tests/real_logits.rs`,
+      ignored) agree with the engine run at all 22 steps. Vortex had closer calls at steps 7
+      and 8 (gap 0.30) where both engines chose alike.
+    - **Not yet established:** whether a swing of about 0.65 between the two engines is the
+      expected drift or a fault. llama.cpp rounds activations to 8 bits before every quantised
+      matrix, and the engine does not (part A). llama.cpp's per-step values for this prompt
+      were not kept, so the drift at the other steps is unknown.
+- **One chat request through `vortex serve`** (`--backend cpu --context 2048 --parallel 2`).
+  - It answered correctly: 43 prompt tokens, 126 reply tokens, ending at its own stop, in 27 s.
+  - The server chose the `qwen4` template and the file's own vocabulary by itself. `/metrics`
+    showed 2 state slots, none held after the request, and prefix sharing off.
+  - **Found:** the reply's `</think>` is a special token and is dropped when the reply is
+    decoded. The reasoning runs straight into the answer with nothing between them. Returning
+    the reasoning separately is stage 10; until then the boundary is lost.
+  - **Fixed:** `vortex serve`'s description put its new state line inside the KV cache line.
+    It now follows it, with a unit test.
+- **Speed** (not a goal of this stage; for stage 8). Decode on the CPU:
+  - vortex: 3.6, 4.8 and 4.0 tokens a second;
+  - llama.cpp: 7.1, 10.5 and 12.7.
+  - Vortex's first run of the session took 9.3 s to its first token, while the model's pages
+    came from the drive.
+- **Found: the llama.cpp run filled swap.**
+  - While `llama-server` loaded the model (08:09:30 to 08:10:04), macOS created 23 swap
+    files of 1 GB. Swap went from 14.9 to 36.3 GB used, and the internal disk's VM volume was
+    left with 6.7 GB free.
+  - The likely cause, not confirmed from its log, is that llama.cpp's CPU backend repacks
+    weights into anonymous memory.
+  - Vortex's runs map the file and allocated at most 42 MB. The swap did not grow during them
+    after that.
+- **Next, the owner's call.** To settle the step 22 difference, rerun llama.cpp with
+  `--no-repack` (weights stay mapped from the file), keeping its per-step log-probabilities
+  for `text-colours`, and compare the drift step by step.
+
 ### Stage 6: sparse attention past 2,048 tokens
 
 - **Indexer cache.** Indexer keys are cached per cell, raw and pooled, alongside the KV.
