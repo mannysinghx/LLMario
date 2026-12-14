@@ -184,10 +184,10 @@ fn run<S: Tier0Store>(
 /// Qwen4 on the CPU: its hyper-connections, delta nets, n-gram embeddings and the state slots
 /// of two sequences, prefilled in chunks and decoded together. The batches are built before the
 /// counter is armed (the cache's rig has no state slots yet: stage 5), so this counts the
-/// backend.
-fn qwen4(threads: usize) -> u64 {
-    use common::qwen4::{Qwen4Spec, TOP_K, VOCAB, write_qwen4};
-    let model = write_qwen4(&Qwen4Spec::joined());
+/// backend. With [`Qwen4Spec::sparse`] the attention is sparse from position 19 on.
+fn qwen4(spec: common::qwen4::Qwen4Spec, threads: usize) -> u64 {
+    use common::qwen4::{TOP_K, VOCAB, write_qwen4};
+    let model = write_qwen4(&spec);
     let opts = BackendOptions {
         block_tokens: 16,
         kv_dtype: KvDtype::F16,
@@ -279,9 +279,16 @@ fn the_decode_loop_allocates_nothing() {
         );
     }
 
-    // Qwen4's blocks and state slots, on one thread and on four.
-    assert_eq!(qwen4(1), 0, "qwen4exp");
-    assert_eq!(qwen4(4), 0, "qwen4exp, 4 threads");
+    // Qwen4's blocks and state slots, on one thread and on four, and its sparse attention.
+    use common::qwen4::Qwen4Spec;
+    assert_eq!(qwen4(Qwen4Spec::joined(), 1), 0, "qwen4exp");
+    assert_eq!(qwen4(Qwen4Spec::joined(), 4), 0, "qwen4exp, 4 threads");
+    assert_eq!(qwen4(Qwen4Spec::sparse(), 1), 0, "qwen4exp, sparse");
+    assert_eq!(
+        qwen4(Qwen4Spec::sparse(), 4),
+        0,
+        "qwen4exp, sparse, 4 threads"
+    );
 
     // On Metal the counter sees the Rust side of the loop: filling the shared buffers and
     // encoding the kernels. (What the Metal framework itself allocates for a command buffer

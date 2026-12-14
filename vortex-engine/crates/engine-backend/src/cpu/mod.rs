@@ -47,6 +47,7 @@ mod hyper;
 mod ops;
 mod ple;
 mod qwen4;
+mod sparse;
 mod workers;
 
 pub use ops::SimdLevel;
@@ -68,6 +69,7 @@ use engine_weights::Dtype;
 use gated_attention::{apply_output_gate, rotate_partial, split_query_gate};
 use ops::Ops;
 use qwen4::Recurrent;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 use workers::{Parted, Workers};
@@ -105,9 +107,14 @@ struct Scratch {
     kv_head_bytes: Vec<u8>,
     /// One token's keys or values as stored.
     kv_bytes: Vec<u8>,
-    /// Attention weights for every thread: one row of `max_context` per query head of a
-    /// key/value head.
+    /// Attention weights for every thread: one row of `att_cap` per query head of a key/value
+    /// head.
     scores: Vec<f32>,
+    /// Most positions one token attends to: `max_context`, or less when every attention layer
+    /// is indexed.
+    att_cap: usize,
+    /// The sparse-attention indexer's buffers; `None` for a model without one.
+    index: Option<IndexScratch>,
     /// Where each token's row has its block table in the batch: first and one past the last.
     tables: Vec<(u32, u32)>,
     /// Logits of the last batch's decode rows: one row of `vocab` each.
@@ -116,6 +123,70 @@ struct Scratch {
     moe: MoeScratch,
     /// Qwen4's recurrent state and buffers; `None` for every other model.
     rec: Option<Recurrent>,
+}
+
+/// What the sparse-attention indexer needs (`sparse.rs`), sized for the largest batch: `t`
+/// tokens of `heads` query heads of `dim`, keys pooled by `pool`.
+struct IndexScratch {
+    /// Each token's queries (`heads * dim`) and raw key (`dim`).
+    q: Vec<f32>,
+    k: Vec<f32>,
+    /// One key as stored, a group's raw keys decoded (`pool * dim`), and two keys of `dim`.
+    bytes: Vec<u8>,
+    raws: Vec<f32>,
+    sum: Vec<f32>,
+    key: Vec<f32>,
+    /// For every thread: one key decoded and as stored, and the scores and order of up to
+    /// `max_groups` groups.
+    thread_key: Vec<f32>,
+    thread_bytes: Vec<u8>,
+    scores: Vec<f32>,
+    order: Vec<u32>,
+    max_groups: usize,
+    /// Each token's chosen positions (`cap` each) and how many.
+    cells: Vec<u32>,
+    lens: Vec<usize>,
+    cap: usize,
+    /// Selections that scored groups, and those decided by a tie (see `sparse::choose`).
+    selections: AtomicU64,
+    ties: AtomicU64,
+}
+
+impl IndexScratch {
+    /// Buffers for `weights`' indexers, or `None` if it has none. All indexers of a model share
+    /// one shape.
+    fn for_model(
+        weights: &ModelWeights,
+        opts: &BackendOptions,
+        layout: &KvLayout,
+        threads: usize,
+    ) -> Option<IndexScratch> {
+        let x = weights.layers().iter().find_map(|l| match &l.mixer {
+            Mixer::Attention(a) => a.indexer.as_ref(),
+            _ => None,
+        })?;
+        let (t, dim, elem) = (opts.max_batch_tokens, x.head_dim, layout.dtype.bytes());
+        let max_groups = opts.max_context / x.pool;
+        let cap = opts.max_context.min(x.top_k + x.pool - 1);
+        Some(IndexScratch {
+            q: vec![0.0; t * x.heads * dim],
+            k: vec![0.0; t * dim],
+            bytes: vec![0; dim * elem],
+            raws: vec![0.0; x.pool * dim],
+            sum: vec![0.0; dim],
+            key: vec![0.0; dim],
+            thread_key: vec![0.0; threads * dim],
+            thread_bytes: vec![0; threads * dim * elem],
+            scores: vec![0.0; threads * max_groups],
+            order: vec![0; threads * max_groups],
+            max_groups,
+            cells: vec![0; t * cap],
+            lens: vec![0; t],
+            cap,
+            selections: AtomicU64::new(0),
+            ties: AtomicU64::new(0),
+        })
+    }
 }
 
 /// What a mixture of experts needs besides the feed-forward buffers, sized for the largest
@@ -225,6 +296,17 @@ impl CpuBackend {
                 }
             }
         };
+        let index = IndexScratch::for_model(&weights, &opts, &layout, threads);
+        // Positions one token attends to: all of its context, unless every attention layer
+        // chooses at most `cap` of them.
+        let every_attention_indexed = weights.layers().iter().all(|l| match &l.mixer {
+            Mixer::Attention(a) => a.indexer.is_some(),
+            _ => true,
+        });
+        let att_cap = match &index {
+            Some(ix) if every_attention_indexed => ix.cap,
+            _ => opts.max_context,
+        };
         let scratch = Scratch {
             x: vec![0.0; t * hidden * streams],
             n: vec![0.0; t * hidden],
@@ -240,7 +322,9 @@ impl CpuBackend {
             kv_head: vec![0.0; threads * head_dim],
             kv_head_bytes: vec![0; threads * head_dim * layout.dtype.bytes()],
             kv_bytes: vec![0; layout.token_bytes()],
-            scores: vec![0.0; threads * group * opts.max_context],
+            scores: vec![0.0; threads * group * att_cap],
+            att_cap,
+            index,
             tables: vec![(0, 0); t],
             logits: vec![0.0; opts.max_batch_rows * cfg.vocab_size as usize],
             moe,
@@ -283,6 +367,19 @@ impl CpuBackend {
 
     pub fn kv_layout(&self) -> &KvLayout {
         &self.layout
+    }
+
+    /// Sparse-attention choices made since the backend was built that had more groups to
+    /// choose from than the budget (every token and indexed layer counts), and how many of
+    /// them a tie of scores decided (`sparse::choose`): `(choices, ties)`. `(0, 0)` for a model
+    /// without an indexer.
+    pub fn sparse_choices(&self) -> (u64, u64) {
+        self.scratch.index.as_ref().map_or((0, 0), |ix| {
+            (
+                ix.selections.load(Ordering::Relaxed),
+                ix.ties.load(Ordering::Relaxed),
+            )
+        })
     }
 
     pub fn options(&self) -> &BackendOptions {
@@ -431,7 +528,6 @@ struct Pass<'a> {
     pool: &'a SharedPool,
     batch: &'a ExecutionBatch,
     rope: &'a [f32],
-    max_ctx: usize,
 }
 
 impl Pass<'_> {
@@ -494,7 +590,6 @@ impl Pass<'_> {
         let scale = a.scale;
         let rope_dims = a.rope_dims;
         let t = batch.num_tokens();
-        let max_ctx = self.max_ctx;
         let l = a.kv_layer as usize;
 
         // 1. Project the block's input to queries (and their gates), keys and values.
@@ -599,12 +694,25 @@ impl Pass<'_> {
             pool.write(slot, layout.value_offset(l, tok), &s.kv_bytes);
         }
 
-        // 4. Attention over the pool: one part for each head of keys of each token.
+        // The indexer, if the block has one, chooses each token's positions (`sparse.rs`).
+        if let Some(x) = &a.indexer {
+            self.index_select(a, x)?;
+        }
+        let (workers, s) = (&mut *self.workers, &mut *self.s);
+
+        // 4. Attention over the pool: one part for each head of keys of each token, over every
+        // earlier position or the ones the indexer chose (in increasing order).
         let head_bytes = head_dim * elem;
         let group_dim = group * head_dim;
+        let cap = s.att_cap;
         {
             let q = &s.q[..t * q_dim];
             let tables = &s.tables[..t];
+            let chosen = match (&a.indexer, &s.index) {
+                (None, _) => None,
+                (Some(_), Some(ix)) => Some((&ix.cells[..], &ix.lens[..], ix.cap)),
+                (Some(_), None) => return Err(fault("an indexer without its buffers".to_owned())),
+            };
             let attn = Parted::new(&mut s.attn[..t * q_dim]);
             let kv_heads_buf = Parted::new(&mut s.kv_head[..]);
             let kv_bytes_buf = Parted::new(&mut s.kv_head_bytes[..]);
@@ -612,7 +720,19 @@ impl Pass<'_> {
             let pool = &pool;
             workers.run(t * kv_heads, &|thread, part| {
                 let (i, g) = (part / kv_heads, part % kv_heads);
-                let ctx = batch.positions[i] as usize + 1;
+                let (ctx, cells) = match chosen {
+                    Some((cells, lens, stride)) => {
+                        (lens[i], &cells[i * stride..i * stride + lens[i]])
+                    }
+                    None => (batch.positions[i] as usize + 1, &[][..]),
+                };
+                let at = |j: usize| {
+                    if chosen.is_some() {
+                        cells[j] as usize
+                    } else {
+                        j
+                    }
+                };
                 let block_table = &batch.block_tables[tables[i].0 as usize..tables[i].1 as usize];
                 // SAFETY: the four buffers of thread number `thread` are used by this part
                 // alone while it runs, and heads `g * group..(g + 1) * group` of token `i`
@@ -622,32 +742,34 @@ impl Pass<'_> {
                         attn.slice(i * q_dim + g * group_dim, group_dim),
                         kv_heads_buf.slice(thread * head_dim, head_dim),
                         kv_bytes_buf.slice(thread * head_bytes, head_bytes),
-                        scores_buf.slice(thread * group * max_ctx, group * max_ctx),
+                        scores_buf.slice(thread * group * cap, group * cap),
                     )
                 };
                 out.fill(0.0);
                 for j in 0..ctx {
-                    let slot = block_table[j / b];
-                    let off = layout.key_offset(l, j % b) + g * head_bytes;
+                    let c = at(j);
+                    let slot = block_table[c / b];
+                    let off = layout.key_offset(l, c % b) + g * head_bytes;
                     pool.read(slot, off, kv_bytes);
                     decode_kv(layout.dtype, kv_bytes, kv_head);
                     for hh in 0..group {
                         let h = g * group + hh;
                         let q = &q[i * q_dim + h * head_dim..][..head_dim];
-                        scores[hh * max_ctx + j] = (ops.dot)(q, kv_head) * scale;
+                        scores[hh * cap + j] = (ops.dot)(q, kv_head) * scale;
                     }
                 }
                 for hh in 0..group {
-                    ops::softmax(&mut scores[hh * max_ctx..hh * max_ctx + ctx]);
+                    ops::softmax(&mut scores[hh * cap..hh * cap + ctx]);
                 }
                 for j in 0..ctx {
-                    let slot = block_table[j / b];
-                    let off = layout.value_offset(l, j % b) + g * head_bytes;
+                    let c = at(j);
+                    let slot = block_table[c / b];
+                    let off = layout.value_offset(l, c % b) + g * head_bytes;
                     pool.read(slot, off, kv_bytes);
                     decode_kv(layout.dtype, kv_bytes, kv_head);
                     for hh in 0..group {
                         (ops.axpy)(
-                            scores[hh * max_ctx + j],
+                            scores[hh * cap + j],
                             kv_head,
                             &mut out[hh * head_dim..(hh + 1) * head_dim],
                         );
@@ -1028,7 +1150,6 @@ impl CpuBackend {
         let row_len = s.row_len;
         let hidden = cfg.hidden_size as usize;
         let t = batch.num_tokens();
-        let max_ctx = self.opts.max_context;
         for (r, row) in batch.rows().enumerate() {
             let table = (
                 batch.block_table_offsets[r],
@@ -1068,7 +1189,6 @@ impl CpuBackend {
                 pool,
                 batch,
                 rope: &self.rope,
-                max_ctx,
             };
             for layer in weights.layers() {
                 if let Some(p) = &layer.ple {

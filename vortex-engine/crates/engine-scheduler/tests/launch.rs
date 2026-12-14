@@ -325,7 +325,8 @@ fn a_recurrent_model_gets_a_state_slot_per_running_sequence() {
     assert!(m.prefix_sharing_off && !m.speculation_off);
     launched.engine.shutdown();
 
-    let err = launch(
+    // Past the indexer's budget the attention is sparse (stage 6), not refused.
+    let launched = launch(
         &model.path,
         &EngineConfig {
             max_context: TOP_K + 16,
@@ -333,9 +334,8 @@ fn a_recurrent_model_gets_a_state_slot_per_running_sequence() {
         },
         &small(BackendChoice::Cpu),
     )
-    .err()
-    .expect("refused");
-    assert!(err.to_string().contains("stage 6"), "{err}");
+    .expect("a context past the indexer's budget");
+    launched.engine.shutdown();
 
     // A model without recurrent state has none.
     let tiny = self::model();

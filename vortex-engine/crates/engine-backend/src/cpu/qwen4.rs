@@ -36,7 +36,7 @@ use crate::BackendOptions;
 use crate::dequant::dequantize_row;
 use crate::model::{DeltaNetBlock, HyperMix, Inject, ModelWeights, Pair, PleBlock};
 use engine_core::qwen4::Qwen4Config;
-use engine_core::{EngineError, Qwen4Mixer, Result};
+use engine_core::{EngineError, Result};
 use engine_proto::ExecutionBatch;
 
 /// A slot with no state to continue.
@@ -114,8 +114,7 @@ pub(super) struct Recurrent {
 
 impl Recurrent {
     /// The state and buffers for `weights` (a Qwen4 model), or `None` for a model without
-    /// recurrent state. A Qwen4 model needs at least one state slot and, if its attention is
-    /// indexed, a context no longer than the indexer's budget.
+    /// recurrent state. A Qwen4 model needs at least one state slot.
     pub(super) fn for_model(
         weights: &ModelWeights,
         opts: &BackendOptions,
@@ -136,26 +135,7 @@ impl Recurrent {
                     .to_owned(),
             ));
         }
-        Self::check_context(q, opts.max_context)?;
         Ok(Some(Self::new(q, opts)))
-    }
-
-    /// Sparse attention (the indexer choosing cells) is not implemented: with a context no
-    /// longer than its budget it chooses every cell, which is the dense attention computed here.
-    fn check_context(q: &Qwen4Config, max_context: usize) -> Result<()> {
-        let indexed = q.layers[..q.num_layers as usize]
-            .iter()
-            .any(|l| matches!(l, Qwen4Mixer::Attention { compress_ratio } if *compress_ratio > 0));
-        if indexed && max_context > q.indexer.top_k as usize {
-            return Err(EngineError::Unsupported(format!(
-                "a context of {max_context} tokens: this model's attention indexer chooses {} \
-                 cells, and beyond that budget its sparse attention is not implemented \
-                 (docs/MODEL_SUPPORT_PLAN.md, stage 6); build the backend with max_context at \
-                 most {}",
-                q.indexer.top_k, q.indexer.top_k
-            )));
-        }
-        Ok(())
     }
 
     fn new(q: &Qwen4Config, opts: &BackendOptions) -> Recurrent {

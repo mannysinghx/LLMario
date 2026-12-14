@@ -320,6 +320,30 @@ fn record_the_qwen4_fixture() {
     }
 }
 
+/// Writes the committed sparse-attention fixture (`tests/fixtures/qwen4-sparse-llamacpp.f32`)
+/// from llama.cpp when `VORTEX_QWEN4_FIXTURE=write`; otherwise checks that llama.cpp still gives
+/// what it holds, to the bit. `qwen4.rs` checks the engine against it on every test run.
+#[test]
+#[ignore = "needs VORTEX_LLAMACPP_LOGITS=<built scripts/llamacpp-logits.c>"]
+fn record_the_qwen4_sparse_fixture() {
+    use common::qwen4::*;
+    let model = write_qwen4(&Qwen4Spec::sparse());
+    let logits = run_llamacpp(&tool(), &model.path, &sparse_schedule());
+    assert_eq!(logits.len(), SPARSE_ROWS * VOCAB as usize);
+    let bytes: Vec<u8> = logits.iter().flat_map(|x| x.to_le_bytes()).collect();
+    let path = sparse_fixture_path();
+    if std::env::var("VORTEX_QWEN4_FIXTURE").as_deref() == Ok("write") {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        println!("wrote {}", path.display());
+    } else {
+        assert!(
+            std::fs::read(&path).unwrap() == bytes,
+            "llama.cpp no longer gives the sparse fixture"
+        );
+    }
+}
+
 /// Runs the schedule on both sides for every model (name, file, weights, and the end-of-sequence
 /// token for a Qwen4 model), with both kernel sets, and fails if any logit differs by more than
 /// [`TOLERANCE`].

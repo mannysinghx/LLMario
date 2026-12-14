@@ -249,16 +249,13 @@ fn backends_refuse_what_they_cannot_run() {
         matches!(&err, EngineError::Config(m) if m.contains("state_slots")),
         "{err}"
     );
-    // A context past the indexer's budget: sparse attention is stage 6.
-    let err = new(BackendOptions {
-        max_context: TOP_K as usize + 1,
-        ..options()
-    })
-    .err()
-    .unwrap();
+    // A context past the indexer's budget is sparse attention, not a refusal (stage 6).
     assert!(
-        matches!(&err, EngineError::Unsupported(m) if m.contains("stage 6")),
-        "{err}"
+        new(BackendOptions {
+            max_context: TOP_K as usize + 1,
+            ..options()
+        })
+        .is_ok()
     );
     // A model with no recurrent state does not take slots.
     let dense = Arc::new(write_gguf(&TinySpec::small(ModelArch::Qwen25, Dtype::F32)).open());
@@ -452,4 +449,112 @@ fn state_slot_rules_are_enforced() {
         got.extend_from_slice(be.logits(0).unwrap());
     }
     assert!(got == want);
+}
+
+/// Options for [`Qwen4Spec::sparse`]: a context well past its budget, and a state slot for each
+/// of the fixture's sequences.
+fn sparse_options() -> BackendOptions {
+    BackendOptions {
+        max_context: 256,
+        state_slots: SPARSE_PROMPTS.len(),
+        ..options()
+    }
+}
+
+fn sparse_backend(weights: &Arc<ModelWeights>, level: SimdLevel, threads: usize) -> CpuBackend {
+    let mut be =
+        CpuBackend::with_threads(weights.clone(), sparse_options(), level, threads).unwrap();
+    let bytes = be.kv_layout().block_bytes();
+    be.alloc_kv_pool(SLOTS as usize, bytes).unwrap();
+    be
+}
+
+/// Sparse attention (stage 6) against llama.cpp's logits committed in
+/// `tests/fixtures/qwen4-sparse-llamacpp.f32`: every position of four prompts on both sides of
+/// the budget, and four decodes each, with both kernel sets and 1 or 4 threads. No choice may
+/// have been decided by a tie, which llama.cpp breaks its own way.
+#[test]
+fn sparse_attention_matches_the_llama_cpp_fixture() {
+    let bytes = std::fs::read(sparse_fixture_path()).expect("the committed fixture");
+    let want: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(want.len(), SPARSE_ROWS * VOCAB as usize);
+    let weights = Arc::new(write_qwen4(&Qwen4Spec::sparse()).open());
+    for (level, threads) in [
+        (SimdLevel::best(), 1),
+        (SimdLevel::Scalar, 1),
+        (SimdLevel::best(), 4),
+    ] {
+        let mut be = sparse_backend(&weights, level, threads);
+        let got = sparse_engine(&mut be);
+        assert_eq!(got.len(), want.len());
+        let row = VOCAB as usize;
+        let errs: Vec<f32> = got
+            .chunks_exact(row)
+            .zip(want.chunks_exact(row))
+            .map(|(a, b)| {
+                a.iter()
+                    .zip(b)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0, f32::max)
+            })
+            .collect();
+        let worst = errs.iter().copied().fold(0.0f32, f32::max);
+        let bad: Vec<usize> = (0..errs.len()).filter(|&r| errs[r] > 1e-4).collect();
+        assert!(
+            worst <= 1e-4,
+            "{level:?}, {threads} threads: {worst:e}; {} rows over, the first {:?}",
+            bad.len(),
+            &bad[..bad.len().min(12)]
+        );
+        let (choices, ties) = be.sparse_choices();
+        // Positions 19 on choose, in each sequence's prompt and 4 decodes: 4 + 5 + 6 + 185.
+        assert_eq!(choices, 200);
+        assert_eq!(ties, 0, "a tie decided {ties} of {choices} choices");
+    }
+}
+
+/// Up to its budget an indexed layer chooses every position, in order: the logits are those of
+/// the same weights with dense attention, to the bit. Past it they are not.
+#[test]
+fn below_the_budget_sparse_attention_is_dense_to_the_bit() {
+    let run = |spec: Qwen4Spec| {
+        let weights = Arc::new(write_qwen4(&spec).open());
+        let mut be = sparse_backend(&weights, SimdLevel::best(), 1);
+        sparse_engine(&mut be)
+    };
+    let (sparse, dense) = (run(Qwen4Spec::sparse()), run(Qwen4Spec::sparse().dense()));
+    let row = VOCAB as usize;
+    // The first prompt's 19 positions are all within the budget (16 + 3).
+    assert!(sparse[..19 * row] == dense[..19 * row]);
+    assert!(sparse != dense, "sparse attention changed nothing");
+    // The bigger budget of the other tiny models covers their whole fixture.
+    for spec in [Qwen4Spec::joined(), Qwen4Spec::split()] {
+        let logits = |spec: Qwen4Spec| {
+            let weights = Arc::new(write_qwen4(&spec).open());
+            fixture_engine(&mut backend(&weights, 1))
+        };
+        assert!(logits(spec) == logits(spec.dense()), "{spec:?}");
+    }
+}
+
+/// Past the budget, chunks of the prompt and threads still change no bit.
+#[test]
+fn sparse_chunks_and_threads_change_no_bit() {
+    let weights = Arc::new(write_qwen4(&Qwen4Spec::sparse()).open());
+    let prompt = tokens(8, 150);
+    let stream = tokens(9, 12);
+    let mut results = Vec::new();
+    for (chunk, threads) in [(64, 1), (7, 1), (1, 1), (13, 4)] {
+        let mut be = sparse_backend(&weights, SimdLevel::best(), threads);
+        let mut driver = Driver::new(16, SLOTS);
+        let mut s = seq(1);
+        results.push(run(&mut be, &mut driver, &mut s, &prompt, chunk, &stream));
+    }
+    assert!(results[0].iter().all(|x| x.is_finite()));
+    for (i, r) in results.iter().enumerate().skip(1) {
+        assert!(r == &results[0], "run {i} differs");
+    }
 }

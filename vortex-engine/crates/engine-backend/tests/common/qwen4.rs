@@ -24,9 +24,14 @@ pub const HEAD_DIM: usize = 32;
 pub const ROPE_DIMS: usize = 16;
 pub const SECTIONS: [u32; 4] = [3, 3, 2, 0];
 pub const IDX_HEADS: usize = 2;
+/// The indexer heads of [`Qwen4Spec::sparse`]: with more heads a group's score is less often
+/// exactly 0, so fewer choices are ties.
+pub const SPARSE_IDX_HEADS: usize = 8;
 pub const IDX_DIM: usize = 16;
-/// The indexer's budget: the longest context the backends accept for this model.
+/// The indexer's budget: up to `TOP_K + POOL - 1` positions, attention is dense.
 pub const TOP_K: u32 = 128;
+/// The budget of [`Qwen4Spec::sparse`]: its attention is sparse from position 19 on.
+pub const SPARSE_TOP_K: u32 = 16;
 pub const POOL: u32 = 4;
 pub const K_HEADS: usize = 2;
 pub const V_HEADS: usize = 4;
@@ -53,6 +58,13 @@ pub struct Qwen4Spec {
     /// Combined tensors, flat norms and a table scale; else separate tensors and 2-D norms.
     pub joined: bool,
     pub seed: u64,
+    /// The indexer's budget (`attention.indexer.top_k`).
+    pub top_k: u32,
+    /// The attention layer has a compress ratio of [`POOL`]; else 0, and its attention is dense
+    /// (the indexer's tensors are still written, and not read).
+    pub indexed: bool,
+    /// The indexer's query heads.
+    pub idx_heads: usize,
 }
 
 impl Qwen4Spec {
@@ -60,6 +72,9 @@ impl Qwen4Spec {
         Qwen4Spec {
             joined: true,
             seed: 41,
+            top_k: TOP_K,
+            indexed: true,
+            idx_heads: IDX_HEADS,
         }
     }
 
@@ -67,6 +82,29 @@ impl Qwen4Spec {
         Qwen4Spec {
             joined: false,
             seed: 43,
+            top_k: TOP_K,
+            indexed: true,
+            idx_heads: IDX_HEADS,
+        }
+    }
+
+    /// Separate tensors, and a budget of [`SPARSE_TOP_K`] so that attention is sparse in short
+    /// prompts.
+    pub fn sparse() -> Qwen4Spec {
+        Qwen4Spec {
+            joined: false,
+            seed: 47,
+            top_k: SPARSE_TOP_K,
+            indexed: true,
+            idx_heads: SPARSE_IDX_HEADS,
+        }
+    }
+
+    /// The same weights with dense attention.
+    pub fn dense(self) -> Qwen4Spec {
+        Qwen4Spec {
+            indexed: false,
+            ..self
         }
     }
 }
@@ -204,7 +242,7 @@ fn tensors(spec: &Qwen4Spec) -> Tensors {
             t.around(&n("attn_k_norm.weight"), &[HEAD_DIM], 1.0, 0.2);
             t.random(
                 &n("indexer.q_proj.weight"),
-                &[IDX_HEADS * IDX_DIM, HIDDEN],
+                &[spec.idx_heads * IDX_DIM, HIDDEN],
                 0.2,
             );
             t.random(&n("indexer.k_proj.weight"), &[IDX_DIM, HIDDEN], 0.2);
@@ -268,7 +306,7 @@ fn tensors(spec: &Qwen4Spec) -> Tensors {
     t
 }
 
-fn metadata() -> Vec<(String, Value)> {
+fn metadata(spec: &Qwen4Spec) -> Vec<(String, Value)> {
     let a = |k: &str| format!("qwen4exp.{k}");
     let ple_heads = (NGRAM - 1) * PER_NGRAM;
     let mut offsets = Vec::with_capacity(ple_heads);
@@ -307,9 +345,9 @@ fn metadata() -> Vec<(String, Value)> {
         ("full_attention_interval", 4),
         ("hyper_connection.count", STREAMS as u32),
         ("hyper_connection.low_rank", RANK as u32),
-        ("attention.indexer.head_count", IDX_HEADS as u32),
+        ("attention.indexer.head_count", spec.idx_heads as u32),
         ("attention.indexer.key_length", IDX_DIM as u32),
-        ("attention.indexer.top_k", TOP_K),
+        ("attention.indexer.top_k", spec.top_k),
         ("ple.ngram_size", NGRAM as u32),
         ("ple.heads_per_ngram", PER_NGRAM as u32),
         ("ple.conv_kernel", PLE_CONV as u32),
@@ -325,7 +363,13 @@ fn metadata() -> Vec<(String, Value)> {
         a("attention.compress_ratios"),
         Value::U32s(
             (0..LAYERS)
-                .map(|i| if i == LAYERS - 1 { POOL } else { 0 })
+                .map(|i| {
+                    if i == LAYERS - 1 && spec.indexed {
+                        POOL
+                    } else {
+                        0
+                    }
+                })
                 .collect(),
         ),
     ));
@@ -341,7 +385,7 @@ fn metadata() -> Vec<(String, Value)> {
 
 /// Writes the tiny model, leaving out the tensors named in `omit`.
 pub fn write_qwen4_without(spec: &Qwen4Spec, omit: &[&str]) -> Qwen4Model {
-    let meta = metadata();
+    let meta = metadata(spec);
     let mut list = tensors(spec).list;
     list.retain(|(name, _, _)| !omit.contains(&name.as_str()));
 
@@ -490,6 +534,105 @@ pub fn fixture_engine(be: &mut dyn engine_backend::ComputeBackend) -> Vec<f32> {
         );
         for row in 0..2 {
             out.extend_from_slice(be.logits(row).expect("logits"));
+        }
+    }
+    out
+}
+
+/// The committed llama.cpp logits of [`Qwen4Spec::sparse`] for [`sparse_schedule`]. Rewritten by
+/// `llamacpp_parity.rs`'s `record_the_qwen4_sparse_fixture`.
+pub fn sparse_fixture_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/qwen4-sparse-llamacpp.f32")
+}
+
+/// Prompt lengths of the sparse fixture's sequences: the last dense position (19 tokens), the
+/// first two sparse ones, and well past them.
+pub const SPARSE_PROMPTS: [usize; 4] = [19, 20, 21, 200];
+
+/// Rows the sparse fixture holds: every prompt position, then [`FIXTURE_STEPS`] decodes each.
+pub const SPARSE_ROWS: usize = 19 + 20 + 21 + 200 + SPARSE_PROMPTS.len() * FIXTURE_STEPS;
+
+/// Each sequence's prompt (with the n-gram hash's end-of-sequence token) and decoded tokens.
+pub fn sparse_tokens() -> Vec<(Vec<u32>, Vec<u32>)> {
+    let mut rng = Rng::new(2027);
+    SPARSE_PROMPTS
+        .iter()
+        .map(|&n| {
+            let mut prompt = rng.tokens(n, VOCAB);
+            prompt[n / 2] = PLE_EOS;
+            (prompt, rng.tokens(FIXTURE_STEPS, VOCAB))
+        })
+        .collect()
+}
+
+/// The sparse fixture's schedule: every prompt in one batch with the logits of every position,
+/// then a token of each sequence per batch. Rows: each sequence's prompt positions in turn,
+/// then each step's sequences.
+pub fn sparse_schedule() -> String {
+    let seqs = sparse_tokens();
+    let mut text = String::new();
+    for (s, (prompt, _)) in seqs.iter().enumerate() {
+        for (p, t) in prompt.iter().enumerate() {
+            text += &format!("{t},{p},{s},1 ");
+        }
+    }
+    text.push('\n');
+    for step in 0..FIXTURE_STEPS {
+        for (s, (prompt, decode)) in seqs.iter().enumerate() {
+            text += &format!("{},{},{s},1 ", decode[step], prompt.len() + step);
+        }
+        text.push('\n');
+    }
+    text
+}
+
+/// The same rows on a backend (a pool of at least 24 slots of 16 tokens, 4 state slots and a
+/// context of at least 204), one token per sequence per batch, every sequence in each batch
+/// while it has tokens left. Returns the rows in the fixture's order.
+pub fn sparse_engine(be: &mut dyn engine_backend::ComputeBackend) -> Vec<f32> {
+    use super::{Driver, Seq, Work};
+    let seqs = sparse_tokens();
+    let streams: Vec<Vec<u32>> = seqs
+        .iter()
+        .map(|(p, d)| [&p[..], &d[..]].concat())
+        .collect();
+    let mut driver = Driver::new(16, 32);
+    let mut state: Vec<Seq> = (0..seqs.len())
+        .map(|s| Seq {
+            state_slot: Some(s as u32),
+            ..Seq::default()
+        })
+        .collect();
+    let mut rows: Vec<Vec<Vec<f32>>> = vec![Vec::new(); seqs.len()];
+    let longest = streams.iter().map(Vec::len).max().unwrap();
+    for pos in 0..longest {
+        let live: Vec<usize> = (0..seqs.len())
+            .filter(|&s| pos < streams[s].len())
+            .collect();
+        let mut work: Vec<Work<'_>> = state
+            .iter_mut()
+            .enumerate()
+            .filter(|(s, _)| live.contains(s))
+            .map(|(s, seq)| Work {
+                seq,
+                tokens: &streams[s][pos..=pos],
+                decode: true,
+            })
+            .collect();
+        driver.run(be, &mut work);
+        for (row, &s) in live.iter().enumerate() {
+            rows[s].push(be.logits(row).expect("logits").to_vec());
+        }
+    }
+    let mut out = Vec::new();
+    for (s, (prompt, _)) in seqs.iter().enumerate() {
+        rows[s][..prompt.len()]
+            .iter()
+            .for_each(|r| out.extend_from_slice(r));
+    }
+    for step in 0..FIXTURE_STEPS {
+        for (s, (prompt, _)) in seqs.iter().enumerate() {
+            out.extend_from_slice(&rows[s][prompt.len() + step]);
         }
     }
     out
