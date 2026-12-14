@@ -14,9 +14,10 @@ use crate::f16::f16_to_f32;
 use engine_core::{EngineError, Result};
 use engine_weights::Dtype;
 
-/// The weight formats a matrix may have: every backend has kernels for these. Anything else is
-/// refused when a model is opened. [`dequantize_row`] decodes more formats than this (Q5_K and
-/// IQ4_NL too); a format joins this list once the Metal and Vulkan kernels run it.
+/// The weight formats every backend multiplies: the Metal and Vulkan kernels exist for these.
+/// A GPU backend refuses a model with a matrix in any other format, naming it, when it is
+/// built. A format joins this list once the Metal and Vulkan kernels run it (stage 7 of
+/// docs/MODEL_SUPPORT_PLAN.md for Q5_K and IQ4_NL).
 pub const SUPPORTED_WEIGHT_DTYPES: [Dtype; 8] = [
     Dtype::F32,
     Dtype::F16,
@@ -28,8 +29,33 @@ pub const SUPPORTED_WEIGHT_DTYPES: [Dtype; 8] = [
     Dtype::Q6_K,
 ];
 
+/// The weight formats [`dequantize_row`] decodes: those of [`SUPPORTED_WEIGHT_DTYPES`], and
+/// Q5_K and IQ4_NL. A model may have matrices in any of these: the CPU backend decodes every
+/// weight row before it multiplies, so it runs them all, and an embedding table is looked up
+/// row by row with [`dequantize_row`] on every backend. Anything else is refused when a model
+/// is opened.
+pub const DECODED_WEIGHT_DTYPES: [Dtype; 10] = [
+    Dtype::F32,
+    Dtype::F16,
+    Dtype::BF16,
+    Dtype::Q4_0,
+    Dtype::Q5_0,
+    Dtype::Q8_0,
+    Dtype::Q4_K,
+    Dtype::Q5_K,
+    Dtype::Q6_K,
+    Dtype::IQ4_NL,
+];
+
+/// Whether every backend multiplies matrices of `dtype`.
 pub fn weight_dtype_supported(dtype: Dtype) -> bool {
     SUPPORTED_WEIGHT_DTYPES.contains(&dtype)
+}
+
+/// Whether [`dequantize_row`] decodes `dtype`, so a model may have matrices in it (the CPU
+/// backend runs them).
+pub fn weight_dtype_decoded(dtype: Dtype) -> bool {
+    DECODED_WEIGHT_DTYPES.contains(&dtype)
 }
 
 #[inline]
@@ -447,9 +473,23 @@ mod tests {
         let mut out = [0.0f32; 256];
         let err = dequantize_row(Dtype::IQ4_XS, &[0; 136], &mut out).unwrap_err();
         assert!(err.to_string().contains("iq4_xs"), "{err}");
-        // Decoded, but not yet run by the GPU kernels, so not a weight format a model may use.
-        assert!(!weight_dtype_supported(Dtype::Q5_K));
-        assert!(!weight_dtype_supported(Dtype::IQ4_NL));
-        assert!(weight_dtype_supported(Dtype::Q6_K));
+        // Decoded, so a model may use them (the CPU runs them), but not yet run by the GPU
+        // kernels.
+        for dtype in [Dtype::Q5_K, Dtype::IQ4_NL] {
+            assert!(!weight_dtype_supported(dtype) && weight_dtype_decoded(dtype));
+        }
+        assert!(weight_dtype_supported(Dtype::Q6_K) && weight_dtype_decoded(Dtype::Q6_K));
+        assert!(!weight_dtype_decoded(Dtype::IQ4_XS));
+        // Every format listed as decoded is decoded.
+        for dtype in DECODED_WEIGHT_DTYPES {
+            let layout = dtype.layout();
+            let mut out = vec![0.0f32; layout.block_elems as usize];
+            dequantize_row(dtype, &vec![0; layout.block_bytes as usize], &mut out).unwrap();
+        }
+        assert!(
+            SUPPORTED_WEIGHT_DTYPES
+                .iter()
+                .all(|d| DECODED_WEIGHT_DTYPES.contains(d))
+        );
     }
 }

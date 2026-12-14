@@ -9,7 +9,12 @@
 //!
 //! Each model is written as a GGUF with f32 weights (so llama.cpp multiplies by the weights as
 //! they are, without rounding its activations), and a vocabulary of `no_vocab` that llama.cpp
-//! accepts in place of a tokenizer. One schedule of batches is run on both: two prompts
+//! accepts in place of a tokenizer. Two more have every matrix in Q5_K or IQ4_NL, the formats
+//! only the CPU multiplies. For a quantised matrix llama.cpp rounds the activations to 8 bits
+//! first (ggml's `vec_dot_type`: Q8_K for the K formats, Q8_0 for IQ4_NL), and the engine does
+//! not, so their logits differ by about `3e-2` (as much as for Q4_K, Q6_K and Q8_0, checked on
+//! 2026-12-14). They are held to [`QUANTISED_TOLERANCE`], which still catches a wrong decoder;
+//! the decoders themselves match ggml bit for bit (`tests/dequant_reference.rs`). One schedule of batches is run on both: two prompts
 //! prefilled together, a third prompt's body beside the first two's decode rows, a speculative
 //! draft (several decode rows of one sequence) and decode steps of three sequences. The tokens
 //! are fixed in advance. Every decode row's logits are compared; the bar is `1e-4`, with keys
@@ -32,6 +37,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 const TOLERANCE: f32 = 1e-4;
+/// The bar for a model with quantised matrices: llama.cpp rounds its activations for them.
+const QUANTISED_TOLERANCE: f32 = 1e-1;
 const SLOTS: u32 = 64;
 
 /// One row of a step: which sequence, how many new tokens, and whether it is a decode row.
@@ -241,6 +248,11 @@ fn models() -> Vec<(String, TinyModel)> {
         ..TinySpec::small(ModelArch::Qwen25, Dtype::F32)
     };
     list.push(("qwen2-tied".into(), write_gguf_with(&tied, &no_vocab())));
+    // The formats only the CPU multiplies: every matrix, the embedding included, in one.
+    for (name, dtype) in [("qwen2-q5_K", Dtype::Q5_K), ("qwen2-iq4_nl", Dtype::IQ4_NL)] {
+        let spec = TinySpec::for_dtype(ModelArch::Qwen25, dtype);
+        list.push((name.into(), write_gguf_with(&spec, &no_vocab())));
+    }
     list
 }
 
@@ -317,6 +329,11 @@ fn compare<'a>(
 ) {
     let mut failed = Vec::new();
     for (name, path, weights, eos) in models {
+        let bar = if weights.matrices().all(|m| m.dtype == Dtype::F32) {
+            TOLERANCE
+        } else {
+            QUANTISED_TOLERANCE
+        };
         for simd in [None, Some(SimdLevel::Scalar)] {
             let (ours, schedule) = run_engine(weights, simd, eos);
             let theirs = run_llamacpp(tool, path, &schedule);
@@ -333,14 +350,10 @@ fn compare<'a>(
                 ours.len() / weights.config().vocab_size as usize
             );
             // A NaN difference fails too.
-            if diff.is_nan() || diff > TOLERANCE {
-                failed.push(format!("{name} ({label}): {diff:e}"));
+            if diff.is_nan() || diff > bar {
+                failed.push(format!("{name} ({label}): {diff:e} (bar {bar:e})"));
             }
         }
     }
-    assert!(
-        failed.is_empty(),
-        "beyond {TOLERANCE:e}: {}",
-        failed.join(", ")
-    );
+    assert!(failed.is_empty(), "beyond the bar: {}", failed.join(", "));
 }

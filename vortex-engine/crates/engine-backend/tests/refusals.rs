@@ -21,17 +21,17 @@ fn open_error(spec: &TinySpec, extras: GgufExtras) -> String {
 
 #[test]
 fn models_the_backends_cannot_run_are_refused_by_name() {
-    // A matrix in a format outside the supported eight.
+    // A matrix in a format the engine does not decode.
     let wide = TinySpec::wide(ModelArch::Llama3, Dtype::Q4_K);
     let text = open_error(
         &wide,
         GgufExtras {
-            retype: vec![("blk.1.ffn_up.weight".into(), Dtype::Q5_K)],
+            retype: vec![("blk.1.ffn_up.weight".into(), Dtype::IQ4_XS)],
             ..GgufExtras::default()
         },
     );
     assert!(
-        text.contains("blk.1.ffn_up.weight") && text.contains("q5_K"),
+        text.contains("blk.1.ffn_up.weight") && text.contains("iq4_xs"),
         "{text}"
     );
 
@@ -360,4 +360,30 @@ fn a_split_set_is_refused_by_the_loader() {
         text.contains("split GGUF set of 2 files") && text.contains("do not run split sets"),
         "{text}"
     );
+}
+
+/// Q5_K and IQ4_NL matrices: the CPU runs them, and the GPU backends refuse them by name when
+/// they are built, not at the first batch (stage 7 of docs/MODEL_SUPPORT_PLAN.md).
+#[test]
+fn cpu_only_formats_run_on_the_cpu_and_the_gpus_name_them() {
+    for dtype in [Dtype::Q5_K, Dtype::IQ4_NL] {
+        let model = write_gguf(&TinySpec::for_dtype(ModelArch::Qwen25, dtype));
+        let weights = Arc::new(model.open());
+        assert!(CpuBackend::with_simd(weights.clone(), options(), SimdLevel::Scalar).is_ok());
+        let name = dtype.to_string();
+        #[cfg(target_os = "macos")]
+        {
+            let err = engine_backend::metal::MetalBackend::new(weights.clone(), options())
+                .err()
+                .expect("Metal refuses");
+            assert!(err.to_string().contains(&name), "{err}");
+        }
+        if std::env::var_os("VORTEX_VULKAN_LOADER").is_some() || cfg!(target_os = "linux") {
+            let err = engine_backend::vulkan::VulkanBackend::new(weights.clone(), options())
+                .err()
+                .expect("Vulkan refuses");
+            assert!(err.to_string().contains(&name), "{err}");
+        }
+        let _ = &name;
+    }
 }

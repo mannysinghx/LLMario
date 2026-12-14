@@ -20,7 +20,9 @@
 //!
 //! # What is refused, by name
 //!
-//! - A matrix in a format outside [`SUPPORTED_WEIGHT_DTYPES`](crate::dequant::SUPPORTED_WEIGHT_DTYPES).
+//! - A matrix in a format outside [`DECODED_WEIGHT_DTYPES`](crate::dequant::DECODED_WEIGHT_DTYPES).
+//!   The GPU backends also refuse, when they are built, a matrix outside
+//!   [`SUPPORTED_WEIGHT_DTYPES`](crate::dequant::SUPPORTED_WEIGHT_DTYPES) (Q5_K and IQ4_NL).
 //! - A tensor whose shape disagrees with the configuration, or that is missing.
 //! - Rotary-embedding variants the forward pass does not implement: a GGUF with
 //!   `rope_freqs.weight` (Llama-3.1 frequency factors), a `rope.scaling.type` other than `none`,
@@ -32,7 +34,7 @@
 //!   contexts a backend accepts for it, and that it needs state slots, is the backend's to
 //!   refuse (`cpu/qwen4.rs`).
 
-use crate::dequant::{dequantize_row, weight_dtype_supported};
+use crate::dequant::{dequantize_row, weight_dtype_decoded};
 use crate::recipe;
 use engine_core::{EngineError, GgufMetadata, ModelArch, ModelConfig, Result};
 use engine_weights::{Dtype, GgufFile, SafetensorsFile, TensorView};
@@ -645,18 +647,23 @@ fn wrong_shape(source: &Source, t: &TensorView<'_>, expected: &[usize]) -> Engin
     )
 }
 
+/// Refuses a matrix in a format [`dequantize_row`] does not decode.
+fn check_decoded(name: &str, dtype: Dtype) -> Result<()> {
+    if weight_dtype_decoded(dtype) {
+        return Ok(());
+    }
+    Err(EngineError::Unsupported(format!(
+        "tensor `{name}` is {dtype}; the engine runs f32, f16, bf16, q4_0, q5_0, q8_0, q4_K, \
+         q5_K, q6_K and iq4_nl weights (q5_K and iq4_nl on the CPU backend only)"
+    )))
+}
+
 pub(crate) fn matrix(source: &Source, name: &str, rows: usize, cols: usize) -> Result<Matrix> {
     let t = source.tensor(name).ok_or_else(|| missing(source, name))?;
     if t.shape != [rows as u64, cols as u64] {
         return Err(wrong_shape(source, &t, &[rows, cols]));
     }
-    if !weight_dtype_supported(t.dtype) {
-        return Err(EngineError::Unsupported(format!(
-            "tensor `{name}` is {}; the backends run f32, f16, bf16, q4_0, q5_0, q8_0, q4_K and \
-             q6_K weights",
-            t.dtype
-        )));
-    }
+    check_decoded(name, t.dtype)?;
     let layout = t.dtype.layout();
     // The readers have already checked that the row length is a whole number of blocks.
     let row_bytes = cols / layout.block_elems as usize * layout.block_bytes as usize;
@@ -683,13 +690,7 @@ pub(crate) fn matrices(
     if t.shape != [count as u64, rows as u64, cols as u64] {
         return Err(wrong_shape(source, &t, &[count, rows, cols]));
     }
-    if !weight_dtype_supported(t.dtype) {
-        return Err(EngineError::Unsupported(format!(
-            "tensor `{name}` is {}; the backends run f32, f16, bf16, q4_0, q5_0, q8_0, q4_K and \
-             q6_K weights",
-            t.dtype
-        )));
-    }
+    check_decoded(name, t.dtype)?;
     let layout = t.dtype.layout();
     let row_bytes = cols / layout.block_elems as usize * layout.block_bytes as usize;
     debug_assert_eq!(row_bytes * rows * count, t.data.len());

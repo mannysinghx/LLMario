@@ -5,7 +5,7 @@
 
 use crate::args::{Opt, Parsed, flag, opt};
 use engine_backend::ModelWeights;
-use engine_backend::dequant::weight_dtype_supported;
+use engine_backend::dequant::{weight_dtype_decoded, weight_dtype_supported};
 use engine_core::{ModelConfig, Qwen4Config, Qwen4Mixer};
 use engine_weights::{GgufFile, MetaValue};
 use std::collections::BTreeMap;
@@ -189,20 +189,22 @@ fn report(file: &GgufFile, tensors: bool) -> String {
     );
     let _ = writeln!(out, "architecture: {arch}{name}");
 
-    let mut formats: BTreeMap<String, (usize, u64, bool)> = BTreeMap::new();
+    let mut formats: BTreeMap<String, (usize, u64, engine_weights::Dtype)> = BTreeMap::new();
     for e in file.entries() {
-        let slot =
-            formats
-                .entry(e.dtype.to_string())
-                .or_insert((0, 0, weight_dtype_supported(e.dtype)));
+        let slot = formats
+            .entry(e.dtype.to_string())
+            .or_insert((0, 0, e.dtype));
         slot.0 += 1;
         slot.1 += e.len;
     }
     let _ = writeln!(out, "tensor formats:");
-    for (dtype, (count, bytes, runs)) in &formats {
-        // A matrix in a format outside the backends' kernels stops the model from running.
-        let note = if *runs {
+    for (dtype, (count, bytes, format)) in &formats {
+        // A matrix in a format outside the backends' kernels stops the model from running
+        // there.
+        let note = if weight_dtype_supported(*format) {
             ""
+        } else if weight_dtype_decoded(*format) {
+            "  (matrices on the CPU backend only)"
         } else {
             "  (no backend runs it as a matrix)"
         };

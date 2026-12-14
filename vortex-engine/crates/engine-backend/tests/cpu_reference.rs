@@ -5,7 +5,7 @@ mod common;
 
 use common::*;
 use engine_backend::cpu::{CpuBackend, SimdLevel};
-use engine_backend::dequant::SUPPORTED_WEIGHT_DTYPES;
+use engine_backend::dequant::DECODED_WEIGHT_DTYPES;
 use engine_backend::{BackendOptions, ComputeBackend, KvDtype, ModelWeights};
 use engine_core::ModelArch;
 use engine_weights::Dtype;
@@ -95,7 +95,8 @@ fn prompt_and_decode(
 
 #[test]
 fn every_weight_format_matches_the_oracle() {
-    for dtype in SUPPORTED_WEIGHT_DTYPES {
+    // Every format the CPU runs, Q5_K and IQ4_NL included (the GPUs run fewer).
+    for dtype in DECODED_WEIGHT_DTYPES {
         for arch in [
             ModelArch::Llama3,
             ModelArch::Qwen25,

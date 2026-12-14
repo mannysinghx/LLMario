@@ -217,6 +217,21 @@ pub fn matrix_bytes(dtype: Dtype, rows: usize, cols: usize, a: f32, rng: &mut Rn
                 (0..12 + 128).for_each(|_| out.push(rng.next() as u8));
             }
         }
+        Dtype::Q5_K => {
+            // value = d * scale6 * q5 - dmin * min6: with these, roughly within [-a, a].
+            for _ in 0..n / 256 {
+                out.extend_from_slice(&half_bytes(scale(rng, a / 960.0)));
+                out.extend_from_slice(&half_bytes(scale(rng, a / 64.0)));
+                (0..12 + 32 + 128).for_each(|_| out.push(rng.next() as u8));
+            }
+        }
+        Dtype::IQ4_NL => {
+            // value = d * table[q4], the table within [-127, 113].
+            for _ in 0..n / 32 {
+                out.extend_from_slice(&half_bytes(scale(rng, a / 128.0)));
+                (0..16).for_each(|_| out.push(rng.next() as u8));
+            }
+        }
         Dtype::Q6_K => {
             // value = d * scale8 * (q6 - 32).
             for _ in 0..n / 256 {
