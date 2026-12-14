@@ -6,18 +6,9 @@
 //! # State slots
 //!
 //! A slot holds one sequence's state: for every delta-net layer its convolution tail and its
-//! `num_v_heads` states, the n-gram embeddings' convolution tail, and the last `ngram - 1`
-//! tokens (the n-gram hash's predecessors). All of it is allocated when the backend is built.
-//!
-//! A row of a batch names its slot. A row at position 0 starts the slot afresh; any other row
-//! must continue the slot exactly where it stopped (the position after the last token it
-//! computed), because the state cannot be wound back: a speculative draft's rejected tokens
-//! cannot be undone, and a sequence cannot be recomputed from the middle. Anything else is
-//! refused before the batch changes anything. Within one batch a slot's rows follow each other
-//! in position order, and only its first row may start it afresh.
-//!
-//! If a batch fails part-way, the slots it touched are marked as having no state, so a later
-//! row that tries to continue one is refused rather than computed on a half-updated state.
+//! `num_v_heads` states, and the n-gram embeddings' convolution tail. All of it is allocated
+//! when the backend is built. Which row may use which slot, and the slots' last tokens for the
+//! n-gram hash, are kept by [`SlotBook`] (`state_slots.rs`), as on Metal.
 //!
 //! The tokens of a batch are taken one after another for the recurrent steps (the
 //! convolutions and the delta rule), in batch order, which is each sequence's position order;
@@ -28,29 +19,17 @@ use super::delta_net::{
 };
 use super::hyper::{hc_combine, hc_down_finish, hc_expand, hc_mixed, hc_norm};
 use super::ops::{Ops, sigmoid};
-use super::ple::{
-    PleBufs, PleConv, PleHash, PleNorms, PleShape, ple_conv, ple_finish, ple_gate, ple_rows,
-};
+use super::ple::{PleBufs, PleConv, PleNorms, PleShape, ple_conv, ple_finish, ple_gate};
 use super::{Pass, matmul};
 use crate::BackendOptions;
 use crate::dequant::dequantize_row;
 use crate::model::{DeltaNetBlock, HyperMix, Inject, ModelWeights, Pair, PleBlock};
+use crate::state_slots::SlotBook;
+use engine_core::Result;
 use engine_core::qwen4::Qwen4Config;
-use engine_core::{EngineError, Result};
 use engine_proto::ExecutionBatch;
 
-/// A slot with no state to continue.
-const NO_STATE: u32 = u32::MAX;
-/// A predecessor the window does not have.
-const MISSING: u32 = u32::MAX;
-/// llama.cpp's `LLAMA_MAX_PLE_NGRAM`.
-const MAX_NGRAM: usize = 8;
-
-fn protocol(reason: String) -> EngineError {
-    EngineError::Protocol(format!("execution batch: {reason}"))
-}
-
-/// The n-gram embeddings' sizes and hash settings.
+/// The n-gram embeddings' sizes.
 struct PleSizes {
     ngram: usize,
     heads: usize,
@@ -70,18 +49,8 @@ pub(super) struct Recurrent {
     /// Floats of one slot.
     slot_len: usize,
     state: Vec<f32>,
-    /// The position each slot continues at, or [`NO_STATE`].
-    next_pos: Vec<u32>,
-    /// The batch's view of `next_pos` while it is checked; it becomes `next_pos` when the batch
-    /// succeeds.
-    pending: Vec<u32>,
-    /// The number of the last batch that used each slot.
-    stamp: Vec<u64>,
-    batches: u64,
-    /// The last `ngram - 1` tokens of each slot, oldest first ([`MISSING`] where there is none).
-    window: Vec<u32>,
-    /// Each token's slot.
-    token_slot: Vec<u32>,
+    /// Which row may use which slot, each token's slot, and the n-gram hash's windows.
+    book: SlotBook,
 
     // Hyper-connection mixes.
     xn: Vec<f32>,
@@ -119,26 +88,14 @@ impl Recurrent {
         weights: &ModelWeights,
         opts: &BackendOptions,
     ) -> Result<Option<Recurrent>> {
-        let Some(q) = &weights.config().qwen4 else {
-            if opts.state_slots != 0 {
-                return Err(EngineError::Config(format!(
-                    "{} state slots were asked for, but this model keeps no recurrent state",
-                    opts.state_slots
-                )));
-            }
+        let (Some(book), Some(q)) = (SlotBook::for_model(weights, opts)?, &weights.config().qwen4)
+        else {
             return Ok(None);
         };
-        if opts.state_slots == 0 {
-            return Err(EngineError::Config(
-                "this model keeps a recurrent state per sequence (Qwen4's delta-net layers): \
-                 BackendOptions::state_slots must be at least 1"
-                    .to_owned(),
-            ));
-        }
-        Ok(Some(Self::new(q, opts)))
+        Ok(Some(Self::new(q, opts, book)))
     }
 
-    fn new(q: &Qwen4Config, opts: &BackendOptions) -> Recurrent {
+    fn new(q: &Qwen4Config, opts: &BackendOptions, book: SlotBook) -> Recurrent {
         let t = opts.max_batch_tokens;
         let slots = opts.state_slots;
         let hidden = q.hidden_size as usize;
@@ -164,7 +121,6 @@ impl Recurrent {
         });
         let ple_len = ple.as_ref().map_or(0, |p| p.history * wide);
         let slot_len = delta_layers * layer_len + ple_len;
-        let n_prev = ple.as_ref().map_or(0, |p| p.ngram - 1);
         let a = &q.attention;
         let q_dim = (a.num_heads * a.head_dim) as usize;
         let channels = shape.conv_channels();
@@ -182,12 +138,7 @@ impl Recurrent {
             ple,
             slot_len,
             state: vec![0.0; slots * slot_len],
-            next_pos: vec![NO_STATE; slots],
-            pending: vec![NO_STATE; slots],
-            stamp: vec![0; slots],
-            batches: 0,
-            window: vec![MISSING; slots * n_prev],
-            token_slot: vec![0; t],
+            book,
             xn: vec![0.0; t * wide],
             down: vec![0.0; t * (rank + streams)],
             lo: vec![0.0; t * rank],
@@ -219,110 +170,33 @@ impl Recurrent {
         self.streams
     }
 
-    /// Checks the batch's state slots against the rules in the module documentation, changing
-    /// nothing.
+    /// Checks the batch's state slots (see [`SlotBook::check`]).
     pub(super) fn check(&mut self, batch: &ExecutionBatch) -> Result<()> {
-        let rows = batch.num_rows();
-        if batch.state_slots.len() != rows {
-            return Err(protocol(format!(
-                "this model keeps a recurrent state per sequence, so every row needs a state \
-                 slot; {rows} rows have {}",
-                batch.state_slots.len()
-            )));
-        }
-        self.batches += 1;
-        let stamp = self.batches;
-        self.pending.copy_from_slice(&self.next_pos);
-        for (r, (row, &slot)) in batch.rows().zip(&batch.state_slots).enumerate() {
-            let s = slot as usize;
-            let first = batch.positions[row.tokens.start];
-            let seen = self.stamp[s] == stamp;
-            if first == 0 && seen {
-                return Err(protocol(format!(
-                    "row {r} starts state slot {slot} afresh, but an earlier row of the batch \
-                     uses it"
-                )));
-            }
-            if first != 0 && self.pending[s] != first {
-                let at = match self.pending[s] {
-                    NO_STATE => "has no state to continue (it was never started, or a failed \
-                                 batch left it unusable); start it at position 0"
-                        .to_owned(),
-                    p => format!("continues at position {p}"),
-                };
-                return Err(protocol(format!(
-                    "row {r} continues state slot {slot} at position {first}, but the slot {at} \
-                     (a recurrent state cannot be wound back)"
-                )));
-            }
-            self.stamp[s] = stamp;
-            self.pending[s] = row.context_len;
-        }
-        Ok(())
+        self.book.check(batch)
     }
 
     /// Starts the batch [`check`](Self::check) accepted: slots whose first row is at position 0
     /// are cleared, each token's slot is noted, and the n-gram embeddings' rows are hashed (the
     /// token windows move on).
     pub(super) fn start(&mut self, batch: &ExecutionBatch) {
-        let n_prev = self.ple.as_ref().map_or(0, |p| p.ngram - 1);
-        for (row, &slot) in batch.rows().zip(&batch.state_slots) {
-            let s = slot as usize;
-            if batch.positions[row.tokens.start] == 0 {
-                self.state[s * self.slot_len..(s + 1) * self.slot_len].fill(0.0);
-                self.window[s * n_prev..(s + 1) * n_prev].fill(MISSING);
-            }
-            self.token_slot[row.tokens.clone()].fill(slot);
-        }
+        let (state, len) = (&mut self.state, self.slot_len);
+        self.book
+            .start(batch, |s| state[s * len..(s + 1) * len].fill(0.0));
     }
 
     /// Hashes every token's n-gram embedding rows (`q` is the model's configuration).
     pub(super) fn hash_ple(&mut self, q: &Qwen4Config, batch: &ExecutionBatch) {
-        let (Some(sizes), Some(p)) = (&self.ple, &q.ple) else {
-            return;
-        };
-        let n_prev = sizes.ngram - 1;
-        let heads = sizes.heads;
-        let hash = PleHash {
-            ngram: sizes.ngram,
-            heads_per_ngram: p.heads_per_ngram as usize,
-            eos: p.eos_token_id,
-            multipliers: &p.layer_multipliers,
-            offsets: &p.head_offsets,
-            vocab_sizes: &p.head_vocab_sizes,
-        };
-        let mut prev = [None; MAX_NGRAM];
-        for (row, &slot) in batch.rows().zip(&batch.state_slots) {
-            let window = &mut self.window[slot as usize * n_prev..(slot as usize + 1) * n_prev];
-            for i in row.tokens {
-                let token = batch.token_ids[i];
-                for (p, &w) in prev.iter_mut().zip(window.iter()) {
-                    *p = (w != MISSING).then_some(w);
-                }
-                ple_rows(
-                    &hash,
-                    token,
-                    &prev[..n_prev],
-                    &mut self.ple_rows[i * heads..(i + 1) * heads],
-                );
-                if n_prev > 0 {
-                    window.copy_within(1.., 0);
-                    window[n_prev - 1] = token;
-                }
-            }
-        }
+        self.book.hash_ple(q, batch, &mut self.ple_rows);
     }
 
     /// The batch succeeded: its slots continue after its rows.
     pub(super) fn finish(&mut self) {
-        self.next_pos.copy_from_slice(&self.pending);
+        self.book.finish();
     }
 
     /// The batch failed part-way: its slots have no state to continue.
     pub(super) fn abandon(&mut self, batch: &ExecutionBatch) {
-        for &slot in &batch.state_slots {
-            self.next_pos[slot as usize] = NO_STATE;
-        }
+        self.book.abandon(batch);
     }
 
     /// The streams of every token start as copies of its embedding, which is in `n`.
@@ -508,7 +382,8 @@ impl Pass<'_> {
         };
         let conv_len = shape.conv_state_len();
         for i in 0..t {
-            let base = r.token_slot[i] as usize * r.slot_len + d.state as usize * r.layer_len;
+            let base =
+                r.book.token_slot()[i] as usize * r.slot_len + d.state as usize * r.layer_len;
             let (conv, ssm) = r.state[base..base + r.layer_len].split_at_mut(conv_len);
             delta_net_token(
                 &shape,
@@ -626,7 +501,7 @@ impl Pass<'_> {
                     normalized: &mut r.normalized[rows.clone()],
                 },
             );
-            let base = r.token_slot[i] as usize * r.slot_len + hist_base;
+            let base = r.book.token_slot()[i] as usize * r.slot_len + hist_base;
             ple_conv(
                 &conv,
                 &p.conv,

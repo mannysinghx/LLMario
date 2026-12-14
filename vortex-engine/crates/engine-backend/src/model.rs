@@ -634,18 +634,19 @@ impl ModelWeights {
         if self.matrices().any(|m| m.part > 0) {
             return Some("matrices in a later file of a split GGUF set");
         }
-        if let Residual::Hyper { .. } = self.residual {
+        if !metal && let Residual::Hyper { .. } = self.residual {
             return Some("hyper-connections");
         }
         if !metal && self.config.q_dim() != self.config.hidden_size {
             return Some("query heads whose total width is not the hidden size");
         }
         for layer in &self.layers {
-            if layer.ple.is_some() {
+            if !metal && layer.ple.is_some() {
                 return Some("n-gram embeddings (PLE)");
             }
             match &layer.mixer {
-                Mixer::DeltaNet(_) => return Some("gated delta-net layers"),
+                Mixer::DeltaNet(_) if !metal => return Some("gated delta-net layers"),
+                Mixer::DeltaNet(_) => {}
                 Mixer::Attention(a) if !metal && a.output_gate => {
                     return Some("gated attention");
                 }
@@ -655,7 +656,8 @@ impl ModelWeights {
                 Mixer::Attention(a) if !metal && (a.q_norm.is_some() || a.k_norm.is_some()) => {
                     return Some("query and key head norms");
                 }
-                Mixer::Attention(a) if a.indexer.is_some() => {
+                // On Metal, past the indexer's budget only: `MetalBackend::new` knows the context.
+                Mixer::Attention(a) if !metal && a.indexer.is_some() => {
                     return Some("sparse attention");
                 }
                 Mixer::Attention(_) => {}

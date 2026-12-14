@@ -18,6 +18,9 @@ struct NormParams {
     uint weight_offset;  // in floats, into the vectors buffer
     float eps;
     uint groups;         // SIMD groups of one threadgroup, at most NORM_GROUPS
+    // Rows of weights, used in turn: row r of a call takes the weights at weight_offset +
+    // (r % weight_rows) * hidden. 1 for one row of weights; Qwen4's streams have one each.
+    uint weight_rows;
 };
 
 kernel void fused_rmsnorm_residual(
@@ -52,7 +55,7 @@ kernel void fused_rmsnorm_residual(
     float total = simd_sum(lane < p.groups ? sums[min(uint(lane), p.groups - 1u)] : 0.0f);
     float scale = 1.0f / sqrt(total / float(p.hidden) + p.eps);
     device float *nr = n + ulong(p.dst_first + group.x) * p.hidden;
-    device const float *w = vectors + p.weight_offset;
+    device const float *w = vectors + p.weight_offset + (group.x % p.weight_rows) * p.hidden;
     for (uint i = thread_id; i < p.hidden; i += p.threads) {
         nr[i] = xr[i] * scale * w[i];
     }

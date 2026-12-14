@@ -42,6 +42,7 @@ pub mod model;
 pub mod recipe;
 pub mod rope;
 mod segments;
+mod state_slots;
 pub mod vulkan;
 
 pub use kv::{HostKvStore, KvDtype, KvLayout, SharedPool};

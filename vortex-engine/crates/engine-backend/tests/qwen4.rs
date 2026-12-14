@@ -37,6 +37,20 @@ fn backend(weights: &Arc<ModelWeights>, threads: usize) -> CpuBackend {
     be
 }
 
+/// The backends the slot and chunk tests run on: the CPU with `threads` threads, and Metal.
+fn backends(weights: &Arc<ModelWeights>, threads: usize) -> Vec<Box<dyn ComputeBackend>> {
+    #[allow(unused_mut)]
+    let mut all: Vec<Box<dyn ComputeBackend>> = vec![Box::new(backend(weights, threads))];
+    #[cfg(target_os = "macos")]
+    {
+        let mut be = engine_backend::metal::MetalBackend::new(weights.clone(), options()).unwrap();
+        let bytes = be.kv_layout().block_bytes();
+        be.alloc_kv_pool(SLOTS as usize, bytes).unwrap();
+        all.push(Box::new(be));
+    }
+    all
+}
+
 fn seq(state: u32) -> Seq {
     Seq {
         state_slot: Some(state),
@@ -47,7 +61,7 @@ fn seq(state: u32) -> Seq {
 /// Feeds `prompt` in chunks of `chunk` tokens (its last token as a decode row of its own),
 /// then decodes `steps` tokens of `stream`. Returns every decode row's logits.
 fn run(
-    be: &mut CpuBackend,
+    be: &mut dyn ComputeBackend,
     driver: &mut Driver,
     s: &mut Seq,
     prompt: &[u32],
@@ -264,13 +278,22 @@ fn backends_refuse_what_they_cannot_run() {
         .unwrap();
     assert!(matches!(err, EngineError::Config(_)), "{err}");
 
-    // The GPU backends name what they do not run.
+    // Metal runs Qwen4's blocks (stage 7 part D), and dense attention up to the indexer's
+    // budget; past it, sparse attention is named. Vulkan names what it does not run.
     #[cfg(target_os = "macos")]
     {
-        let err = engine_backend::metal::MetalBackend::new(weights.clone(), options())
-            .err()
-            .expect("Metal refuses");
-        assert!(err.to_string().contains("hyper-connections"), "{err}");
+        use engine_backend::metal::MetalBackend;
+        assert!(MetalBackend::new(weights.clone(), options()).is_ok());
+        let err = MetalBackend::new(
+            weights.clone(),
+            BackendOptions {
+                max_context: TOP_K as usize + POOL as usize,
+                ..options()
+            },
+        )
+        .err()
+        .expect("Metal refuses");
+        assert!(err.to_string().contains("sparse attention"), "{err}");
     }
     if std::env::var_os("VORTEX_VULKAN_LOADER").is_some() || cfg!(target_os = "linux") {
         let err = engine_backend::vulkan::VulkanBackend::new(weights.clone(), options())
@@ -285,16 +308,30 @@ fn chunks_and_threads_change_no_bit() {
     let weights = Arc::new(write_qwen4(&Qwen4Spec::joined()).open());
     let prompt = tokens(5, 45);
     let stream = tokens(6, 12);
-    let mut results = Vec::new();
-    for (chunk, threads) in [(64, 1), (7, 1), (1, 1), (13, 4)] {
-        let mut be = backend(&weights, threads);
-        let mut driver = Driver::new(16, SLOTS);
-        let mut s = seq(1);
-        results.push(run(&mut be, &mut driver, &mut s, &prompt, chunk, &stream));
-    }
-    assert!(results[0].iter().all(|x| x.is_finite()));
-    for (i, r) in results.iter().enumerate().skip(1) {
-        assert!(r == &results[0], "run {i} differs");
+    // On each backend, every chunking gives the same bits; the backends agree to 1e-4.
+    let mut first = Vec::new();
+    for b in 0..backends(&weights, 1).len() {
+        let mut results = Vec::new();
+        for (chunk, threads) in [(64, 1), (7, 1), (1, 1), (13, 4)] {
+            let mut be = backends(&weights, threads).swap_remove(b);
+            let mut driver = Driver::new(16, SLOTS);
+            let mut s = seq(1);
+            results.push(run(&mut *be, &mut driver, &mut s, &prompt, chunk, &stream));
+        }
+        assert!(results[0].iter().all(|x| x.is_finite()));
+        for (i, r) in results.iter().enumerate().skip(1) {
+            assert!(r == &results[0], "backend {b}: run {i} differs");
+        }
+        if b == 0 {
+            first = results.swap_remove(0);
+        } else {
+            let worst = first
+                .iter()
+                .zip(&results[0])
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(worst <= 1e-4, "backend {b}: {worst:e} from the CPU");
+        }
     }
 }
 
@@ -303,19 +340,30 @@ fn chunks_and_threads_change_no_bit() {
 fn slots_keep_sequences_apart() {
     let weights = Arc::new(write_qwen4(&Qwen4Spec::split()).open());
     let (pa, pb) = (tokens(8, 20), tokens(9, 30));
-    let alone = |p: &[u32], slot: u32| {
-        let mut be = backend(&weights, 1);
-        let mut driver = Driver::new(16, SLOTS);
-        let mut s = seq(slot);
-        run(&mut be, &mut driver, &mut s, p, 64, &[])
-    };
-    let (want_a, want_b) = (alone(&pa, 0), alone(&pb, 1));
+    for b in 0..backends(&weights, 1).len() {
+        let alone = |p: &[u32], slot: u32| {
+            let mut be = backends(&weights, 1).swap_remove(b);
+            let mut driver = Driver::new(16, SLOTS);
+            let mut s = seq(slot);
+            run(&mut *be, &mut driver, &mut s, p, 64, &[])
+        };
+        let (want_a, want_b) = (alone(&pa, 0), alone(&pb, 1));
+        let mut be = backends(&weights, 1).swap_remove(b);
+        slots_apart(&mut *be, &pa, &pb, &want_a, &want_b);
+    }
+}
 
-    let mut be = backend(&weights, 1);
+fn slots_apart(
+    be: &mut dyn ComputeBackend,
+    pa: &[u32],
+    pb: &[u32],
+    want_a: &[f32],
+    want_b: &[f32],
+) {
     let mut driver = Driver::new(16, SLOTS);
     let (mut a, mut b) = (seq(0), seq(1));
     driver.run(
-        &mut be,
+        be,
         &mut [
             Work {
                 seq: &mut a,
@@ -330,7 +378,7 @@ fn slots_keep_sequences_apart() {
         ],
     );
     driver.run(
-        &mut be,
+        be,
         &mut [
             Work {
                 seq: &mut a,
@@ -344,8 +392,8 @@ fn slots_keep_sequences_apart() {
             },
         ],
     );
-    assert!(be.logits(0).unwrap() == want_a.as_slice());
-    assert!(be.logits(1).unwrap() == want_b.as_slice());
+    assert!(be.logits(0).unwrap() == want_a);
+    assert!(be.logits(1).unwrap() == want_b);
 }
 
 /// A batch that breaks a slot's rules is refused before it changes anything; a slot that starts
@@ -355,23 +403,28 @@ fn state_slot_rules_are_enforced() {
     let weights = Arc::new(write_qwen4(&Qwen4Spec::joined()).open());
     let prompt = tokens(11, 20);
     let stream = tokens(12, 4);
-    let want = {
-        let mut be = backend(&weights, 1);
-        let mut driver = Driver::new(16, SLOTS);
-        let mut s = seq(0);
-        run(&mut be, &mut driver, &mut s, &prompt, 64, &stream)
-    };
+    for b in 0..backends(&weights, 1).len() {
+        let want = {
+            let mut be = backends(&weights, 1).swap_remove(b);
+            let mut driver = Driver::new(16, SLOTS);
+            let mut s = seq(0);
+            run(&mut *be, &mut driver, &mut s, &prompt, 64, &stream)
+        };
+        let mut be = backends(&weights, 1).swap_remove(b);
+        slot_rules(&mut *be, &prompt, &stream, &want);
+    }
+}
 
-    let mut be = backend(&weights, 1);
+fn slot_rules(be: &mut dyn ComputeBackend, prompt: &[u32], stream: &[u32], want: &[f32]) {
     let mut driver = Driver::new(16, SLOTS);
     // Another sequence in the slot first: starting at 0 again clears it.
     let mut other = seq(0);
-    run(&mut be, &mut driver, &mut other, &tokens(13, 9), 64, &[]);
+    run(be, &mut driver, &mut other, &tokens(13, 9), 64, &[]);
 
     let mut s = seq(0);
     let (body, last) = prompt.split_at(prompt.len() - 1);
     driver.run(
-        &mut be,
+        be,
         &mut [Work {
             seq: &mut s,
             tokens: body,
@@ -380,7 +433,7 @@ fn state_slot_rules_are_enforced() {
     );
 
     let mut out = ExecutionResult::with_capacity(4);
-    let mut refused = |batch: &ExecutionBatch, be: &mut CpuBackend, what: &str| {
+    let mut refused = |batch: &ExecutionBatch, be: &mut dyn ComputeBackend, what: &str| {
         let err = be.execute_batch_into(batch, &mut out).expect_err(what);
         assert!(matches!(err, EngineError::Protocol(_)), "{what}: {err}");
         err.to_string()
@@ -400,27 +453,27 @@ fn state_slot_rules_are_enforced() {
     let mut batch = ExecutionBatch::with_capacity(8, 4, 64);
     // Out of step: the slot is at `p`, not `p - 3` (a draft cannot be wound back).
     row(&mut batch, &s, p - 3, 1, Some(0));
-    let text = refused(&batch, &mut be, "a row behind its slot");
+    let text = refused(&batch, be, "a row behind its slot");
     assert!(text.contains("cannot be wound back"), "{text}");
     // A slot that was never started.
     batch.clear();
     row(&mut batch, &s, p - 1, 1, Some(1));
-    let text = refused(&batch, &mut be, "a slot with no state");
+    let text = refused(&batch, be, "a slot with no state");
     assert!(text.contains("no state to continue"), "{text}");
     // A slot the backend does not have.
     batch.clear();
     row(&mut batch, &s, 0, 1, Some(2));
-    refused(&batch, &mut be, "a slot past the backend's");
+    refused(&batch, be, "a slot past the backend's");
     // No slot at all.
     batch.clear();
     row(&mut batch, &s, p, 1, None);
-    let text = refused(&batch, &mut be, "a row without a slot");
+    let text = refused(&batch, be, "a row without a slot");
     assert!(text.contains("needs a state slot"), "{text}");
     // A slot restarted after an earlier row of the same batch used it.
     batch.clear();
     row(&mut batch, &s, p, 1, Some(0));
     row(&mut batch, &s, 0, 1, Some(0));
-    let text = refused(&batch, &mut be, "a restart mid-batch");
+    let text = refused(&batch, be, "a restart mid-batch");
     assert!(
         text.contains("an earlier row of the batch uses it"),
         "{text}"
@@ -429,7 +482,7 @@ fn state_slot_rules_are_enforced() {
     // None of that changed the slot: the sequence goes on as if it had not happened.
     let mut got = Vec::new();
     driver.run(
-        &mut be,
+        be,
         &mut [Work {
             seq: &mut s,
             tokens: last,
@@ -437,9 +490,9 @@ fn state_slot_rules_are_enforced() {
         }],
     );
     got.extend_from_slice(be.logits(0).unwrap());
-    for t in &stream {
+    for t in stream {
         driver.run(
-            &mut be,
+            be,
             &mut [Work {
                 seq: &mut s,
                 tokens: std::slice::from_ref(t),

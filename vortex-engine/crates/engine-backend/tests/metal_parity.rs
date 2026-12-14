@@ -213,3 +213,58 @@ fn the_pool_is_host_memory() {
     let store = be.kv_store().unwrap();
     assert_eq!(store.host_ptr(3), Some(be.kv_pool().unwrap().slot_ptr(3)));
 }
+
+/// Qwen4's blocks on Metal (stage 7 part D): hyper-connections, the gated delta net with its
+/// state slots, the n-gram embeddings, gated attention with partial rotation, and experts with
+/// a shared one. Both tiny layouts (joined and split tensors) against llama.cpp's logits
+/// committed in `tests/fixtures/qwen4-llamacpp.f32`, as the CPU is in `tests/qwen4.rs`, and
+/// against the CPU itself.
+#[test]
+fn qwen4_blocks_match_the_llama_cpp_fixture_and_the_cpu() {
+    use common::qwen4::*;
+    use engine_backend::cpu::CpuBackend;
+    use engine_backend::{BackendOptions, ComputeBackend, KvDtype};
+    use std::sync::Arc;
+    let bytes = std::fs::read(fixture_path()).expect("the committed fixture");
+    let want: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let per_model = FIXTURE_ROWS * VOCAB as usize;
+    assert_eq!(want.len(), 2 * per_model);
+    let opts = BackendOptions {
+        block_tokens: 16,
+        kv_dtype: KvDtype::F32,
+        max_batch_tokens: 64,
+        max_batch_rows: 4,
+        max_context: TOP_K as usize,
+        state_slots: 2,
+    };
+    for (m, spec) in [Qwen4Spec::joined(), Qwen4Spec::split()].iter().enumerate() {
+        let weights = Arc::new(write_qwen4(spec).open());
+        let mut metal = MetalBackend::new(weights.clone(), opts).expect("Metal runs Qwen4");
+        let bytes = metal.kv_layout().block_bytes();
+        metal.alloc_kv_pool(8, bytes).unwrap();
+        let got = fixture_engine(&mut metal);
+        let mut cpu = CpuBackend::new(weights.clone(), opts).unwrap();
+        cpu.alloc_kv_pool(8, bytes).unwrap();
+        let reference = fixture_engine(&mut cpu);
+        assert_eq!(got.len(), per_model);
+        let worst = |other: &[f32]| {
+            got.iter()
+                .zip(other)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max)
+        };
+        let (vs_llama, vs_cpu) = (
+            worst(&want[m * per_model..][..per_model]),
+            worst(&reference),
+        );
+        println!(
+            "Metal Qwen4 {}: largest logit difference {vs_llama:.2e} from llama.cpp, \
+             {vs_cpu:.2e} from the CPU",
+            if spec.joined { "joined" } else { "split" }
+        );
+        assert!(vs_llama <= 1e-4 && vs_cpu <= 1e-4, "{spec:?}");
+    }
+}

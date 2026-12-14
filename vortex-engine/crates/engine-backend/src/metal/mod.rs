@@ -56,11 +56,12 @@ use crate::batch::{check_batch, check_slot};
 use crate::dequant::dequantize_row;
 use crate::kv::{HostKvStore, KvDtype, KvLayout, SharedPool};
 use crate::model::{
-    Connect, FeedForward, Head, Matrix, Mixer, ModelWeights, MoeBlock, Residual, RopePairing,
-    SwiGluBlock,
+    Connect, DeltaNetBlock, FeedForward, Head, HyperMix, Inject, Matrix, Mixer, ModelWeights,
+    MoeBlock, Pair, PleBlock, Residual, RopePairing, SwiGluBlock,
 };
 use crate::rope::{imrope_text_table, rope_table};
 use crate::segments::{PARTIAL_SLOTS_PER_TOKEN, SEGMENT, attention_call};
+use crate::state_slots::SlotBook;
 use crate::{BackendOptions, BufferHandle, ComputeBackend, FenceId, argmax};
 use engine_core::{EngineError, Result};
 use engine_proto::{ExecutionBatch, ExecutionResult};
@@ -150,6 +151,57 @@ struct NormParams {
     weight_offset: u32,
     eps: f32,
     groups: u32,
+    /// Rows of weights, used in turn (row `r` takes row `r % weight_rows`): 1, or Qwen4's
+    /// streams.
+    weight_rows: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HcParams {
+    hidden: u32,
+    streams: u32,
+    tokens: u32,
+    width: u32,
+    rank: u32,
+    _pad: [u32; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DeltaParams {
+    k_heads: u32,
+    v_heads: u32,
+    head_dim: u32,
+    taps: u32,
+    channels: u32,
+    tokens: u32,
+    slot_len: u32,
+    layer_base: u32,
+    conv_len: u32,
+    conv_offset: u32,
+    dt_offset: u32,
+    a_offset: u32,
+    norm_offset: u32,
+    eps: f32,
+    groups: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct PleParams {
+    hidden: u32,
+    streams: u32,
+    tokens: u32,
+    taps: u32,
+    dilation: u32,
+    slot_len: u32,
+    hist_base: u32,
+    conv_offset: u32,
+    groups: u32,
+    threads: u32,
+    _pad: [u32; 2],
 }
 
 #[repr(C)]
@@ -231,7 +283,10 @@ struct KvStoreParams {
     _pad: u32,
 }
 
-const _: () = assert!(size_of::<NormParams>() == 32);
+const _: () = assert!(size_of::<NormParams>() == 36);
+const _: () = assert!(size_of::<HcParams>() == 32);
+const _: () = assert!(size_of::<DeltaParams>() == 64);
+const _: () = assert!(size_of::<PleParams>() == 48);
 const _: () = assert!(size_of::<RopeParams>() == 32);
 const _: () = assert!(size_of::<GemvParams>() == 56);
 const _: () = assert!(size_of::<MoeParams>() == 32);
@@ -275,14 +330,27 @@ fn gemm_kernel(dtype: Dtype) -> Result<Kernel> {
 
 /// Where each layer's vectors are in the vectors buffer, in floats, block by block.
 struct LayerVectors {
+    ple: Option<PleVectors>,
     mixer_in: ConnectVectors,
     mixer: MixerVectors,
     ffn_in: ConnectVectors,
     ffn: FfnVectors,
 }
 
+/// Where a connection's weights are in the vectors buffer: an RMS norm's, or a
+/// hyper-connection mix's norms (a row per stream).
+#[derive(Clone, Copy)]
 enum ConnectVectors {
     Norm(u32),
+    Hyper(u32),
+}
+
+/// The n-gram embeddings' norms (a row per stream each) and convolution taps.
+struct PleVectors {
+    norm_key: u32,
+    norm_query: u32,
+    norm_conv: u32,
+    conv: u32,
 }
 
 enum MixerVectors {
@@ -295,6 +363,83 @@ enum MixerVectors {
         q_norm: Option<u32>,
         k_norm: Option<u32>,
     },
+    /// The delta net's convolution taps, `dt_bias`, `A` and output norm.
+    DeltaNet {
+        conv: u32,
+        dt_bias: u32,
+        a: u32,
+        norm: u32,
+    },
+}
+
+/// Qwen4's sizes, for its buffers and kernels.
+#[derive(Clone, Copy)]
+struct Qwen4Dims {
+    streams: usize,
+    k_heads: usize,
+    v_heads: usize,
+    /// Width of the delta net's heads, and the side of each head's state.
+    ssm_dim: usize,
+    conv_kernel: usize,
+    /// The convolution's channels: queries, keys and values.
+    channels: usize,
+    /// Floats of one delta-net layer's state in a slot: convolution, then the heads' states.
+    layer_len: usize,
+    conv_len: usize,
+    /// Floats of one slot.
+    slot_len: usize,
+    /// Floats from a slot's start to the n-gram embeddings' convolution history.
+    ple_hist_base: usize,
+    /// The n-gram embeddings' heads, their width and the n-gram size (0, 0, 0 without).
+    ple_heads: usize,
+    ple_head_dim: usize,
+    ngram: usize,
+}
+
+impl Qwen4Dims {
+    fn new(q: &engine_core::qwen4::Qwen4Config) -> Qwen4Dims {
+        let d = &q.delta_net;
+        let (k_heads, v_heads, ssm_dim) = (
+            d.num_k_heads as usize,
+            d.num_v_heads as usize,
+            d.head_dim as usize,
+        );
+        let conv_kernel = d.conv_kernel as usize;
+        let channels = (2 * k_heads + v_heads) * ssm_dim;
+        let conv_len = (conv_kernel - 1) * channels;
+        let layer_len = conv_len + v_heads * ssm_dim * ssm_dim;
+        let streams = q.hc_streams as usize;
+        let delta_layers = q.trunk_mixers().0 as usize;
+        let ple_hist_base = delta_layers * layer_len;
+        let (ple_heads, ple_head_dim, ngram, ple_len) = match &q.ple {
+            Some(p) => {
+                let ngram = p.ngram_size as usize;
+                let history = (p.conv_kernel as usize - 1) * ngram;
+                (
+                    p.num_heads() as usize,
+                    p.head_dim as usize,
+                    ngram,
+                    history * streams * q.hidden_size as usize,
+                )
+            }
+            None => (0, 0, 0, 0),
+        };
+        Qwen4Dims {
+            streams,
+            k_heads,
+            v_heads,
+            ssm_dim,
+            conv_kernel,
+            channels,
+            layer_len,
+            conv_len,
+            slot_len: ple_hist_base + ple_len,
+            ple_hist_base,
+            ple_heads,
+            ple_head_dim,
+            ngram,
+        }
+    }
 }
 
 enum FfnVectors {
@@ -342,7 +487,8 @@ fn expert_stride(m: &MoeBlock, pick: impl Fn(&SwiGluBlock) -> &Matrix) -> Result
 
 /// The buffers of the forward pass, all made when the backend is built.
 struct Buffers {
-    /// The residual stream: one row of `hidden` per token.
+    /// The residual stream: one row of `hidden` per token, or with hyper-connections one per
+    /// stream of each token.
     x: Buf,
     /// Normalised input of the current sub-layer.
     n: Buf,
@@ -384,6 +530,35 @@ struct Buffers {
     rope: Buf,
     /// Norm weights and biases, as `f32`.
     vectors: Buf,
+    // Qwen4 (one float each for any other model).
+    /// A hyper-connection mix: the streams normalised, the `down` product, a separate inject
+    /// product, the low-rank values, the injects (a row of `streams` per token), and the gate.
+    xn: Buf,
+    down: Buf,
+    inject_raw: Buf,
+    lo: Buf,
+    inject: Buf,
+    hc_gate: Buf,
+    /// The delta net: a joined product, the convolution's input, `z`, `beta`, `alpha`, the
+    /// convolution's output and the heads' output.
+    joined: Buf,
+    qkv: Buf,
+    z: Buf,
+    beta: Buf,
+    alpha: Buf,
+    conv_out: Buf,
+    dn_out: Buf,
+    /// Every state slot (`slot_len` floats each), and each token's slot.
+    state: Buf,
+    token_slot: Buf,
+    /// The n-gram embeddings: the gathered rows, the key, the value, the normalised streams,
+    /// `value * gate` and its norm.
+    emb: Buf,
+    ple_key: Buf,
+    ple_value: Buf,
+    ple_query: Buf,
+    gated: Buf,
+    normalized: Buf,
 }
 
 pub struct MetalBackend {
@@ -397,7 +572,12 @@ pub struct MetalBackend {
     opts: BackendOptions,
     layout: KvLayout,
     layer_vectors: Vec<LayerVectors>,
-    final_norm: u32,
+    /// What the output projection reads: the final norm, or a hyper-connection mix.
+    head_vectors: ConnectVectors,
+    /// Qwen4's sizes, its state slots' bookkeeping, and each token's n-gram embedding rows.
+    qwen4: Option<Qwen4Dims>,
+    book: Option<SlotBook>,
+    ple_rows: Vec<u32>,
     /// Entries `block_tables` has room for.
     table_capacity: usize,
     /// (token, segment) pairs `bufs.partial` has room for.
@@ -437,7 +617,47 @@ impl MetalBackend {
         }
         opts.validate(cfg.max_position_embeddings)?;
         let layout = KvLayout::for_model(cfg, opts.block_tokens, opts.kv_dtype)?;
-        for m in weights.matrices() {
+        let hyper = matches!(weights.residual(), Residual::Hyper { .. });
+        for layer in weights.layers() {
+            if [&layer.mixer_in, &layer.ffn_in]
+                .iter()
+                .any(|c| matches!(c, Connect::Hyper(_)) != hyper)
+                || (layer.ple.is_some() && !hyper)
+            {
+                return Err(EngineError::Unsupported(
+                    "a model that mixes hyper-connections with a single residual stream".to_owned(),
+                ));
+            }
+            // Up to the indexer's budget every position is chosen, in order: the dense
+            // attention of the same weights, to the bit (tests/qwen4.rs). Past it the choice
+            // is stage 7's sparse attention kernels.
+            if let Mixer::Attention(a) = &layer.mixer
+                && let Some(x) = &a.indexer
+                && opts.max_context / x.pool > x.top_k / x.pool
+            {
+                return Err(EngineError::Unsupported(format!(
+                    "sparse attention past the indexer's budget ({} positions, a context of {} \
+                     was asked for), which the Metal backend does not run yet",
+                    x.top_k, opts.max_context
+                )));
+            }
+        }
+        if weights.layers().iter().filter(|l| l.ple.is_some()).count() > 1 {
+            return Err(EngineError::Unsupported(
+                "n-gram embeddings in more than one layer; the Metal backend gathers one \
+                 layer's rows"
+                    .to_owned(),
+            ));
+        }
+        // The n-gram embedding tables are read on the host, like the token embeddings.
+        let host_table = |m: &Matrix| {
+            weights
+                .layers()
+                .iter()
+                .filter_map(|l| l.ple.as_ref())
+                .any(|p| (p.table.part, p.table.offset) == (m.part, m.offset))
+        };
+        for m in weights.matrices().filter(|m| !host_table(m)) {
             gemm_kernel(m.dtype)?;
             if gemv_shape(m.cols, 32, GEMV_THREADS).0 == 0 {
                 return Err(EngineError::Unsupported(format!(
@@ -449,7 +669,7 @@ impl MetalBackend {
             }
         }
         let gpu = Gpu::new()?;
-        for m in weights.matrices() {
+        for m in weights.matrices().filter(|m| !host_table(m)) {
             let most = gpu.max_group(gemm_kernel(m.dtype)?);
             if most < TILE_THREADS {
                 return Err(EngineError::Unsupported(format!(
@@ -502,6 +722,10 @@ impl MetalBackend {
         let kv_dim = layout.token_elems();
         let t = opts.max_batch_tokens;
         let rows = opts.max_batch_rows;
+        let book = SlotBook::for_model(&weights, &opts)?;
+        let qwen4 = cfg.qwen4.as_ref().map(Qwen4Dims::new);
+        let streams = qwen4.map_or(1, |q| q.streams);
+        let wide = streams * hidden;
         let table_capacity = rows * opts.max_context.div_ceil(opts.block_tokens as usize);
         let partial_slots =
             (t * PARTIAL_SLOTS_PER_TOKEN).max(opts.max_context.div_ceil(SEGMENT as usize));
@@ -520,25 +744,22 @@ impl MetalBackend {
                 b.as_deref().map(put).transpose()
             };
             // The two norms first, then the biases: the order the buffer has always had.
-            let mixer_in = match &layer.mixer_in {
-                Connect::Norm(w) => ConnectVectors::Norm(put(w)?),
-                // Refused above (`cpu_only`); named again here, never reached.
-                Connect::Hyper(_) => {
-                    return Err(EngineError::Unsupported(format!(
-                        "{}, which the Metal backend does not run yet",
-                        weights.cpu_only().unwrap_or("this model")
-                    )));
-                }
+            let mut connect = |c: &Connect| -> Result<ConnectVectors> {
+                Ok(match c {
+                    Connect::Norm(w) => ConnectVectors::Norm(put(w)?),
+                    Connect::Hyper(h) => ConnectVectors::Hyper(put(&h.norm)?),
+                })
             };
-            let ffn_in = match &layer.ffn_in {
-                Connect::Norm(w) => ConnectVectors::Norm(put(w)?),
-                // Refused above (`cpu_only`); named again here, never reached.
-                Connect::Hyper(_) => {
-                    return Err(EngineError::Unsupported(format!(
-                        "{}, which the Metal backend does not run yet",
-                        weights.cpu_only().unwrap_or("this model")
-                    )));
-                }
+            let mixer_in = connect(&layer.mixer_in)?;
+            let ffn_in = connect(&layer.ffn_in)?;
+            let ple = match &layer.ple {
+                Some(p) => Some(PleVectors {
+                    norm_key: put(&p.norm_key)?,
+                    norm_query: put(&p.norm_query)?,
+                    norm_conv: put(&p.norm_conv)?,
+                    conv: put(&p.conv)?,
+                }),
+                None => None,
             };
             let mixer = match &layer.mixer {
                 Mixer::Attention(a) => {
@@ -557,12 +778,12 @@ impl MetalBackend {
                         k_norm: bias(&mut put, &a.k_norm)?,
                     }
                 }
-                Mixer::DeltaNet(_) => {
-                    return Err(EngineError::Unsupported(format!(
-                        "{}, which the Metal backend does not run yet",
-                        weights.metal_refusal().unwrap_or("this model")
-                    )));
-                }
+                Mixer::DeltaNet(d) => MixerVectors::DeltaNet {
+                    conv: put(&d.conv)?,
+                    dt_bias: put(&d.dt_bias)?,
+                    a: put(&d.a)?,
+                    norm: put(&d.norm)?,
+                },
             };
             let ffn = match &layer.ffn {
                 FeedForward::SwiGlu(_) => FfnVectors::SwiGlu,
@@ -576,20 +797,16 @@ impl MetalBackend {
                 },
             };
             layer_vectors.push(LayerVectors {
+                ple,
                 mixer_in,
                 mixer,
                 ffn_in,
                 ffn,
             });
         }
-        let final_norm = match weights.head() {
-            Head::Norm(w) => put(w)?,
-            Head::Hyper(_) => {
-                return Err(EngineError::Unsupported(format!(
-                    "{}, which the Metal backend does not run yet",
-                    weights.cpu_only().unwrap_or("this model")
-                )));
-            }
+        let head_vectors = match weights.head() {
+            Head::Norm(w) => ConnectVectors::Norm(put(w)?),
+            Head::Hyper(h) => ConnectVectors::Hyper(put(&h.norm)?),
         };
         // The CPU's table: `rope_dims` floats a position, the head dimension except for Qwen4,
         // which turns part of each head with IMRoPE (a plain rotation for text).
@@ -609,6 +826,32 @@ impl MetalBackend {
             .any(|l| matches!(&l.mixer, Mixer::Attention(a) if a.output_gate));
 
         let floats = |count: usize| gpu.alloc(count * 4);
+        // Qwen4's sizes (0 for any other model, whose buffers are then one float).
+        let q4 = |count: usize| count.max(1);
+        let hc_rank = std::iter::once(weights.head())
+            .filter_map(|h| match h {
+                Head::Hyper(h) => Some(h.rank),
+                Head::Norm(_) => None,
+            })
+            .chain(weights.layers().iter().flat_map(|l| {
+                [&l.mixer_in, &l.ffn_in]
+                    .into_iter()
+                    .filter_map(|c| match c {
+                        Connect::Hyper(h) => Some(h.rank),
+                        Connect::Norm(_) => None,
+                    })
+            }))
+            .max()
+            .unwrap_or(0);
+        let (dn_channels, dn_value, dn_heads, slot_len) = match &qwen4 {
+            Some(q) => (q.channels, q.v_heads * q.ssm_dim, q.v_heads, q.slot_len),
+            None => (0, 0, 0, 0),
+        };
+        let (ple_width, ple_wide) = match &qwen4 {
+            Some(q) if q.ple_heads > 0 => (hidden, wide),
+            _ => (0, 0),
+        };
+        let ple_rows = vec![0u32; t * qwen4.map_or(0, |q| q.ple_heads)];
         let filled = |values: &[f32]| -> Result<Buf> {
             let buf = gpu.alloc(values.len() * 4)?;
             // SAFETY: a new buffer nothing else refers to; no kernel is running.
@@ -616,7 +859,7 @@ impl MetalBackend {
             Ok(buf)
         };
         let bufs = Buffers {
-            x: floats(t * hidden)?,
+            x: floats(t * wide)?,
             n: floats(t * hidden)?,
             q: floats(t * q_dim)?,
             k: floats(t * kv_dim)?,
@@ -643,6 +886,27 @@ impl MetalBackend {
             block_tables: gpu.alloc(table_capacity * 4)?,
             rope: filled(&rope)?,
             vectors: filled(&vectors)?,
+            xn: floats(q4(t * wide))?,
+            down: floats(q4(t * (hc_rank + streams)))?,
+            inject_raw: floats(q4(t * streams))?,
+            lo: floats(q4(t * hc_rank))?,
+            inject: floats(q4(t * streams))?,
+            hc_gate: floats(q4(t * wide))?,
+            joined: floats(q4(t * (dn_channels + dn_value).max(2 * dn_heads)))?,
+            qkv: floats(q4(t * dn_channels))?,
+            z: floats(q4(t * dn_value))?,
+            beta: floats(q4(t * dn_heads))?,
+            alpha: floats(q4(t * dn_heads))?,
+            conv_out: floats(q4(t * dn_channels))?,
+            dn_out: floats(q4(t * dn_value))?,
+            state: floats(q4(opts.state_slots * slot_len))?,
+            token_slot: gpu.alloc(t * 4)?,
+            emb: floats(q4(t * ple_width))?,
+            ple_key: floats(q4(t * ple_wide))?,
+            ple_value: floats(q4(t * ple_width))?,
+            ple_query: floats(q4(t * ple_wide))?,
+            gated: floats(q4(t * ple_wide))?,
+            normalized: floats(q4(t * ple_wide))?,
         };
         Ok(MetalBackend {
             pool_buf: None,
@@ -654,7 +918,10 @@ impl MetalBackend {
             opts,
             layout,
             layer_vectors,
-            final_norm,
+            head_vectors,
+            qwen4,
+            book,
+            ple_rows,
             table_capacity,
             partial_slots,
             gemv_threads: most_threads,
@@ -815,6 +1082,400 @@ impl MetalBackend {
     }
 
     /// Encodes the whole forward pass of a checked batch whose host-side inputs are in place.
+    fn qwen4_dims(&self) -> Result<Qwen4Dims> {
+        self.qwen4
+            .ok_or_else(|| fault("a Qwen4 block in a model without Qwen4's sizes".into()))
+    }
+
+    /// RMS norms of `rows` rows of `hidden`, from row `first` of `src` into `dst`, row `r`
+    /// with the weights at `weight` plus `(r % weight_rows) * hidden` (Qwen4's norms, a row of
+    /// weights per stream). `src` and `dst` may be the same buffer.
+    #[allow(clippy::too_many_arguments)]
+    fn norm_rows(
+        &self,
+        pass: &Pass<'_>,
+        src: &Buf,
+        first: usize,
+        dst: &Buf,
+        rows: usize,
+        weight: u32,
+        weight_rows: usize,
+    ) {
+        let cfg = self.weights.config();
+        let hidden = cfg.hidden_size as usize;
+        let width = self.gpu.width(Kernel::Norm);
+        let groups = norm_groups_for(hidden, width, self.gpu.max_group(Kernel::Norm));
+        let params = NormParams {
+            hidden: hidden as u32,
+            src_first: first as u32,
+            dst_first: 0,
+            has_delta: 0,
+            threads: (groups * width) as u32,
+            weight_offset: weight,
+            eps: cfg.rms_norm_eps,
+            groups: groups as u32,
+            weight_rows: weight_rows as u32,
+        };
+        pass.run(
+            Kernel::Norm,
+            &params,
+            &[(src, 0), (src, 0), (dst, 0), (&self.bufs.vectors, 0)],
+            Grid::Sized(groups * width, rows, 1, 1),
+        );
+    }
+
+    /// A hyper-connection mix of the streams of tokens `first..first + count` (cpu/hyper.rs),
+    /// into rows `0..count` of `n`, and (unless the mix has none) their injects into `inject`.
+    /// `norm` is where the mix's norms are in the vectors buffer.
+    fn hyper_mix(
+        &self,
+        pass: &Pass<'_>,
+        h: &HyperMix,
+        norm: u32,
+        first: usize,
+        count: usize,
+    ) -> Result<()> {
+        let q = self.qwen4_dims()?;
+        let b = &self.bufs;
+        let hidden = self.weights.config().hidden_size as usize;
+        let streams = q.streams;
+        self.norm_rows(
+            pass,
+            &b.x,
+            first * streams,
+            &b.xn,
+            count * streams,
+            norm,
+            streams,
+        );
+        self.gemv(pass, &h.down, &b.xn, &b.down, None, count)?;
+        let finish = |src: &Buf, width: usize, rank: usize| {
+            let params = HcParams {
+                hidden: hidden as u32,
+                streams: streams as u32,
+                tokens: count as u32,
+                width: width as u32,
+                rank: rank as u32,
+                _pad: [0; 3],
+            };
+            pass.run(
+                Kernel::HcDownFinish,
+                &params,
+                &[(src, 0), (&b.lo, 0), (&b.inject, 0)],
+                Grid::Threads(width, count, 1),
+            );
+        };
+        match &h.inject {
+            Inject::InDown => finish(&b.down, h.rank + streams, h.rank),
+            Inject::None => finish(&b.down, h.rank, h.rank),
+            Inject::Separate(m) => {
+                finish(&b.down, h.rank, h.rank);
+                self.gemv(pass, m, &b.xn, &b.inject_raw, None, count)?;
+                finish(&b.inject_raw, streams, 0);
+            }
+        }
+        self.gemv(pass, &h.up, &b.lo, &b.hc_gate, None, count)?;
+        let params = HcParams {
+            hidden: hidden as u32,
+            streams: streams as u32,
+            tokens: count as u32,
+            width: 0,
+            rank: 0,
+            _pad: [0; 3],
+        };
+        pass.run(
+            Kernel::HcMixed,
+            &params,
+            &[(&b.xn, 0), (&b.hc_gate, 0), (&b.n, 0)],
+            Grid::Threads(hidden, count, 1),
+        );
+        Ok(())
+    }
+
+    /// Every stream of every token gains the block's output, in `proj`, weighted by the
+    /// inject of the mix that fed the block.
+    fn hyper_combine(&self, pass: &Pass<'_>, t: usize) -> Result<()> {
+        let q = self.qwen4_dims()?;
+        let b = &self.bufs;
+        let hidden = self.weights.config().hidden_size as usize;
+        let params = HcParams {
+            hidden: hidden as u32,
+            streams: q.streams as u32,
+            tokens: t as u32,
+            width: 0,
+            rank: 0,
+            _pad: [0; 3],
+        };
+        pass.run(
+            Kernel::HcCombine,
+            &params,
+            &[(&b.x, 0), (&b.proj, 0), (&b.inject, 0)],
+            Grid::Threads(q.streams * hidden, t, 1),
+        );
+        Ok(())
+    }
+
+    /// A pair of products of `n`: one joined matrix, split by columns into `a` (the first
+    /// `a_width`) and `b`, or two matrices.
+    #[allow(clippy::too_many_arguments)]
+    fn pair(
+        &self,
+        pass: &Pass<'_>,
+        pair: &Pair,
+        a: &Buf,
+        a_width: usize,
+        b_out: &Buf,
+        b_width: usize,
+        t: usize,
+    ) -> Result<()> {
+        let b = &self.bufs;
+        match pair {
+            Pair::Joined(m) => {
+                self.gemv(pass, m, &b.n, &b.joined, None, t)?;
+                let width = a_width + b_width;
+                pass.run(
+                    Kernel::SplitColumns,
+                    &[width as u32, a_width as u32, t as u32],
+                    &[(&b.joined, 0), (a, 0), (b_out, 0)],
+                    Grid::Threads(width, t, 1),
+                );
+            }
+            Pair::Split(ma, mb) => {
+                self.gemv(pass, ma, &b.n, a, None, t)?;
+                self.gemv(pass, mb, &b.n, b_out, None, t)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The gated delta net (cpu/delta_net.rs) on the tokens' slots; the output projection
+    /// lands in `proj`.
+    #[allow(clippy::too_many_arguments)]
+    fn delta_net(
+        &self,
+        pass: &Pass<'_>,
+        d: &DeltaNetBlock,
+        conv: u32,
+        dt_bias: u32,
+        a: u32,
+        norm: u32,
+        t: usize,
+    ) -> Result<()> {
+        let q = self.qwen4_dims()?;
+        let b = &self.bufs;
+        let value_dim = q.v_heads * q.ssm_dim;
+        self.pair(pass, &d.qkvz, &b.qkv, q.channels, &b.z, value_dim, t)?;
+        self.pair(
+            pass,
+            &d.beta_alpha,
+            &b.beta,
+            q.v_heads,
+            &b.alpha,
+            q.v_heads,
+            t,
+        )?;
+        let width = self.gpu.width(Kernel::DeltaRule);
+        let threads = q.ssm_dim.div_ceil(width) * width;
+        let params = DeltaParams {
+            k_heads: q.k_heads as u32,
+            v_heads: q.v_heads as u32,
+            head_dim: q.ssm_dim as u32,
+            taps: q.conv_kernel as u32,
+            channels: q.channels as u32,
+            tokens: t as u32,
+            slot_len: q.slot_len as u32,
+            layer_base: (d.state as usize * q.layer_len) as u32,
+            conv_len: q.conv_len as u32,
+            conv_offset: conv,
+            dt_offset: dt_bias,
+            a_offset: a,
+            norm_offset: norm,
+            eps: self.weights.config().rms_norm_eps,
+            groups: (threads / width) as u32,
+            _pad: 0,
+        };
+        pass.run(
+            Kernel::DeltaConv,
+            &params,
+            &[
+                (&b.qkv, 0),
+                (&b.state, 0),
+                (&b.token_slot, 0),
+                (&b.vectors, 0),
+                (&b.conv_out, 0),
+            ],
+            Grid::Threads(q.channels, 1, 1),
+        );
+        pass.run(
+            Kernel::DeltaL2,
+            &params,
+            &[(&b.conv_out, 0)],
+            Grid::Threads(2 * q.k_heads, t, 1),
+        );
+        pass.run(
+            Kernel::DeltaRule,
+            &params,
+            &[
+                (&b.conv_out, 0),
+                (&b.z, 0),
+                (&b.beta, 0),
+                (&b.alpha, 0),
+                (&b.state, 0),
+                (&b.token_slot, 0),
+                (&b.vectors, 0),
+                (&b.dn_out, 0),
+            ],
+            Grid::Sized(threads, q.v_heads, 1, 1),
+        );
+        self.gemv(pass, &d.out, &b.dn_out, &b.proj, None, t)
+    }
+
+    /// The n-gram embeddings (cpu/ple.rs), added to the residual streams. The rows were
+    /// gathered into `emb` on the host.
+    fn ple(&self, pass: &Pass<'_>, p: &PleBlock, v: &PleVectors, t: usize) -> Result<()> {
+        let q = self.qwen4_dims()?;
+        let b = &self.bufs;
+        let hidden = self.weights.config().hidden_size as usize;
+        let streams = q.streams;
+        self.gemv(pass, &p.key, &b.emb, &b.ple_key, None, t)?;
+        self.gemv(pass, &p.value, &b.emb, &b.ple_value, None, t)?;
+        let rows = t * streams;
+        self.norm_rows(pass, &b.ple_key, 0, &b.ple_key, rows, v.norm_key, streams);
+        self.norm_rows(pass, &b.x, 0, &b.ple_query, rows, v.norm_query, streams);
+        let width = self.gpu.width(Kernel::PleGate);
+        let groups = norm_groups_for(hidden, width, self.gpu.max_group(Kernel::PleGate));
+        let params = PleParams {
+            hidden: hidden as u32,
+            streams: streams as u32,
+            tokens: t as u32,
+            taps: (p.conv.len() / (streams * hidden)) as u32,
+            dilation: q.ngram as u32,
+            slot_len: q.slot_len as u32,
+            hist_base: q.ple_hist_base as u32,
+            conv_offset: v.conv,
+            groups: groups as u32,
+            threads: (groups * width) as u32,
+            _pad: [0; 2],
+        };
+        pass.run(
+            Kernel::PleGate,
+            &params,
+            &[
+                (&b.ple_key, 0),
+                (&b.ple_query, 0),
+                (&b.ple_value, 0),
+                (&b.gated, 0),
+            ],
+            Grid::Sized(groups * width, streams, t, 1),
+        );
+        self.norm_rows(pass, &b.gated, 0, &b.normalized, rows, v.norm_conv, streams);
+        pass.run(
+            Kernel::PleConv,
+            &params,
+            &[
+                (&b.normalized, 0),
+                (&b.gated, 0),
+                (&b.x, 0),
+                (&b.state, 0),
+                (&b.token_slot, 0),
+                (&b.vectors, 0),
+            ],
+            Grid::Threads(streams * hidden, 1, 1),
+        );
+        Ok(())
+    }
+
+    /// Writes the batch's index arrays, embeddings and (Qwen4) slots where the kernels read
+    /// them, then encodes and runs the pass. The batch has been checked.
+    fn run_batch(&mut self, batch: &ExecutionBatch) -> Result<()> {
+        let cfg = self.weights.config();
+        let t = batch.num_tokens();
+        let hidden = cfg.hidden_size as usize;
+        let streams = self.qwen4.map_or(1, |q| q.streams);
+        let wide = streams * hidden;
+        if let (Some(book), Some(q)) = (self.book.as_mut(), self.qwen4) {
+            let len = q.slot_len;
+            // SAFETY: no kernel is running, since the previous batch was waited for, and this
+            // is the buffer's one view, alive only inside this block.
+            let state = unsafe { self.bufs.state.view_mut::<f32>(self.opts.state_slots * len) };
+            book.start(batch, |s| state[s * len..(s + 1) * len].fill(0.0));
+            if let Some(qc) = &cfg.qwen4 {
+                book.hash_ple(qc, batch, &mut self.ple_rows);
+            }
+            // SAFETY: as above.
+            unsafe { self.bufs.token_slot.view_mut::<u32>(t) }
+                .copy_from_slice(&book.token_slot()[..t]);
+        }
+        let b = &self.bufs;
+        // SAFETY: all the views below: no kernel is running, since the previous batch was
+        // waited for, and each buffer has exactly one view, alive only inside this block.
+        unsafe {
+            b.positions
+                .view_mut::<u32>(t)
+                .copy_from_slice(&batch.positions);
+            b.slot_mapping
+                .view_mut::<u32>(t)
+                .copy_from_slice(&batch.slot_mapping);
+            b.block_tables
+                .view_mut::<u32>(batch.block_tables.len())
+                .copy_from_slice(&batch.block_tables);
+            let offsets = b.table_offsets.view_mut::<u32>(t);
+            for (r, row) in batch.rows().enumerate() {
+                offsets[row.tokens].fill(batch.block_table_offsets[r]);
+            }
+            // The token embeddings; with hyper-connections, a copy in every stream.
+            let x = b.x.view_mut::<f32>(t * wide);
+            let embed = self.weights.embed();
+            for (i, &id) in batch.token_ids.iter().enumerate() {
+                let row = &mut x[i * wide..(i + 1) * wide];
+                dequantize_row(
+                    embed.dtype,
+                    self.weights.row_bytes(embed, id as usize),
+                    &mut row[..hidden],
+                )?;
+                for s in 1..streams {
+                    row.copy_within(..hidden, s * hidden);
+                }
+            }
+            // The n-gram embeddings' rows, head after head (one layer has them).
+            if let (Some(p), Some(q)) = (
+                self.weights.layers().iter().find_map(|l| l.ple.as_ref()),
+                self.qwen4,
+            ) {
+                let (heads, hd) = (q.ple_heads, q.ple_head_dim);
+                let emb = b.emb.view_mut::<f32>(t * hidden);
+                for i in 0..t {
+                    for h in 0..heads {
+                        let row = self.ple_rows[i * heads + h] as usize;
+                        if row >= p.table.rows {
+                            return Err(fault(format!(
+                                "n-gram row {row} is past the table's {} rows",
+                                p.table.rows
+                            )));
+                        }
+                        let out = &mut emb[i * hidden + h * hd..i * hidden + (h + 1) * hd];
+                        dequantize_row(p.table.dtype, self.weights.row_bytes(&p.table, row), out)?;
+                        if p.table_scale != 1.0 {
+                            out.iter_mut().for_each(|v| *v *= p.table_scale);
+                        }
+                    }
+                }
+            }
+        }
+
+        let pool_buf = self
+            .pool_buf
+            .as_ref()
+            .ok_or_else(|| fault("the KV pool has not been allocated".to_owned()))?;
+        // The pool releases the temporary objects Metal makes while a command buffer is built.
+        objc2::rc::autoreleasepool(|_| -> Result<()> {
+            let pass = self.gpu.pass()?;
+            self.encode(&pass, batch, pool_buf)?;
+            pass.finish()?;
+            Ok(())
+        })
+    }
+
     fn encode(&self, pass: &Pass<'_>, batch: &ExecutionBatch, pool_buf: &Buf) -> Result<()> {
         let cfg = self.weights.config();
         let b = &self.bufs;
@@ -845,6 +1506,7 @@ impl MetalBackend {
                 weight_offset: weight,
                 eps: cfg.rms_norm_eps,
                 groups: norm_groups as u32,
+                weight_rows: 1,
             };
             pass.run(
                 Kernel::Norm,
@@ -888,6 +1550,7 @@ impl MetalBackend {
                 weight_offset: weight,
                 eps: cfg.rms_norm_eps,
                 groups: head_groups as u32,
+                weight_rows: 1,
             };
             pass.run(
                 Kernel::Norm,
@@ -901,25 +1564,46 @@ impl MetalBackend {
         // One residual stream: a block leaves its output in `proj`, and the next norm (the
         // next block's connection, or the final norm) adds it to `x` before normalising. The
         // first block has nothing to add.
-        match self.weights.residual() {
-            Residual::Single => {}
-            Residual::Hyper { .. } => {
-                return Err(EngineError::Unsupported(
-                    "hyper-connections, which the Metal backend does not run yet".to_owned(),
-                ));
-            }
-        }
+        //
+        // Hyper-connections (Qwen4): a block reads a mix of the streams, and its output goes
+        // back to every stream (`hyper_combine`) as soon as it is computed.
         let mut pending = false;
-        for (layer, lv) in self.weights.layers().iter().zip(&self.layer_vectors) {
-            match &lv.mixer_in {
-                ConnectVectors::Norm(w) => norm(0, t, 0, pending, *w),
+        let connect_in = |c: &Connect, v: ConnectVectors, pending: bool| -> Result<()> {
+            match (c, v) {
+                (Connect::Norm(_), ConnectVectors::Norm(w)) => norm(0, t, 0, pending, w),
+                (Connect::Hyper(h), ConnectVectors::Hyper(w)) => {
+                    self.hyper_mix(pass, h, w, 0, t)?
+                }
+                _ => return Err(fault("a connection does not match its vectors".into())),
             }
+            Ok(())
+        };
+        // After a block: whether its output is still to be added by the next norm.
+        let connect_out = |v: ConnectVectors| -> Result<bool> {
+            match v {
+                ConnectVectors::Norm(_) => Ok(true),
+                ConnectVectors::Hyper(_) => self.hyper_combine(pass, t).map(|()| false),
+            }
+        };
+        for (layer, lv) in self.weights.layers().iter().zip(&self.layer_vectors) {
+            match (&layer.ple, &lv.ple) {
+                (Some(p), Some(v)) => self.ple(pass, p, v, t)?,
+                (None, None) => {}
+                _ => return Err(fault("n-gram embeddings without their vectors".into())),
+            }
+            connect_in(&layer.mixer_in, lv.mixer_in, pending)?;
             match (&layer.mixer, &lv.mixer) {
-                (Mixer::DeltaNet(_), _) => {
-                    return Err(EngineError::Unsupported(
-                        "gated delta-net layers, which the Metal backend does not run yet"
-                            .to_owned(),
-                    ));
+                (
+                    Mixer::DeltaNet(d),
+                    MixerVectors::DeltaNet {
+                        conv,
+                        dt_bias,
+                        a,
+                        norm,
+                    },
+                ) => self.delta_net(pass, d, *conv, *dt_bias, *a, *norm, t)?,
+                (Mixer::DeltaNet(_), _) | (Mixer::Attention(_), MixerVectors::DeltaNet { .. }) => {
+                    return Err(fault("a layer's mixer does not match its vectors".into()));
                 }
                 (
                     Mixer::Attention(lw),
@@ -1040,10 +1724,8 @@ impl MetalBackend {
                     self.gemv(pass, &lw.o, &b.attn, &b.proj, *o_bias, t)?;
                 }
             }
-            pending = true;
-            match &lv.ffn_in {
-                ConnectVectors::Norm(w) => norm(0, t, 0, pending, *w),
-            }
+            pending = connect_out(lv.mixer_in)?;
+            connect_in(&layer.ffn_in, lv.ffn_in, pending)?;
             match (&layer.ffn, &lv.ffn) {
                 (
                     FeedForward::Moe(m),
@@ -1140,7 +1822,7 @@ impl MetalBackend {
                     self.gemv(pass, &lw.down, &b.gate, &b.proj, None, t)?;
                 }
             }
-            pending = true;
+            pending = connect_out(lv.ffn_in)?;
         }
 
         // Logits, for decode rows: their tokens are the batch's last ones, one per row. The
@@ -1148,7 +1830,14 @@ impl MetalBackend {
         // and values are already in the pool, which is all a prefill token is for).
         let decode = batch.num_decode_seqs as usize;
         if decode > 0 {
-            norm(t - decode, decode, 0, pending, self.final_norm);
+            match (self.weights.head(), self.head_vectors) {
+                (Head::Norm(_), ConnectVectors::Norm(w)) => norm(t - decode, decode, 0, pending, w),
+                // The head of a hyper-connected model is a mix of the decode tokens' streams.
+                (Head::Hyper(h), ConnectVectors::Hyper(w)) => {
+                    self.hyper_mix(pass, h, w, t - decode, decode)?;
+                }
+                _ => return Err(fault("the head does not match its vectors".into())),
+            }
             self.gemv(pass, self.weights.output(), &b.n, &b.logits, None, decode)?;
         }
         Ok(())
@@ -1230,13 +1919,9 @@ impl ComputeBackend for MetalBackend {
         out.batch_id = batch.batch_id;
         self.last_rows = 0;
         self.last_decode = 0;
-        let pool = self.pool()?;
-        let pool_buf = self
-            .pool_buf
-            .as_ref()
-            .ok_or_else(|| fault("the KV pool has not been allocated".to_owned()))?;
+        let slots = self.pool()?.slots();
         let cfg = self.weights.config();
-        check_batch(batch, &self.opts, cfg.vocab_size, pool.slots())?;
+        check_batch(batch, &self.opts, cfg.vocab_size, slots)?;
         if batch.block_tables.len() > self.table_capacity {
             return Err(EngineError::Protocol(format!(
                 "execution batch: block tables of {} entries, the backend was built for {}",
@@ -1245,48 +1930,23 @@ impl ComputeBackend for MetalBackend {
             )));
         }
 
-        // The batch's index arrays and the token embeddings, written where the kernels read.
-        let t = batch.num_tokens();
-        let hidden = cfg.hidden_size as usize;
-        let b = &self.bufs;
-        // SAFETY: all five views: no kernel is running, since the previous batch was waited
-        // for, and each buffer has exactly one view, alive only inside this block.
-        unsafe {
-            b.positions
-                .view_mut::<u32>(t)
-                .copy_from_slice(&batch.positions);
-            b.slot_mapping
-                .view_mut::<u32>(t)
-                .copy_from_slice(&batch.slot_mapping);
-            b.block_tables
-                .view_mut::<u32>(batch.block_tables.len())
-                .copy_from_slice(&batch.block_tables);
-            let offsets = b.table_offsets.view_mut::<u32>(t);
-            for (r, row) in batch.rows().enumerate() {
-                offsets[row.tokens].fill(batch.block_table_offsets[r]);
-            }
-            let x = b.x.view_mut::<f32>(t * hidden);
-            let embed = self.weights.embed();
-            for (i, &id) in batch.token_ids.iter().enumerate() {
-                dequantize_row(
-                    embed.dtype,
-                    self.weights.row_bytes(embed, id as usize),
-                    &mut x[i * hidden..(i + 1) * hidden],
-                )?;
+        // Qwen4: the rows' state slots are checked before anything changes. A batch that fails
+        // after that leaves its slots unusable.
+        if let Some(book) = self.book.as_mut() {
+            book.check(batch)?;
+        }
+        let result = self.run_batch(batch);
+        if let Some(book) = self.book.as_mut() {
+            match &result {
+                Ok(()) => book.finish(),
+                Err(_) => book.abandon(batch),
             }
         }
-
-        // The pool releases the temporary objects Metal makes while a command buffer is built.
-        objc2::rc::autoreleasepool(|_| -> Result<()> {
-            let pass = self.gpu.pass()?;
-            self.encode(&pass, batch, pool_buf)?;
-            pass.finish()?;
-            Ok(())
-        })?;
+        result?;
 
         let decode = batch.num_decode_seqs as usize;
         let rows = batch.num_rows();
-        let vocab = cfg.vocab_size as usize;
+        let vocab = self.weights.config().vocab_size as usize;
         // SAFETY: the pass has finished, and nothing else views the logits.
         let logits = unsafe { self.bufs.logits.view::<f32>(decode * vocab) };
         self.last_rows = rows;

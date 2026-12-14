@@ -45,7 +45,7 @@ mod delta_net;
 mod gated_attention;
 mod hyper;
 mod ops;
-mod ple;
+pub(crate) mod ple;
 mod qwen4;
 mod sparse;
 mod workers;
