@@ -5,22 +5,30 @@
 //!
 //! Not run by default: it maps the whole model (36 GB), which needs the owner's word.
 //!
+//! Either list of ids may be `@<file>`, a file of comma-separated ids (a long prompt).
+//!
 //! ```text
 //! VORTEX_QWEN4_MODEL=<first file of the set> VORTEX_REAL_PROMPT=<ids, comma-separated> \
-//! VORTEX_REAL_FOLLOW=<ids> cargo test --release -p engine-backend --test real_logits \
+//! VORTEX_REAL_FOLLOW=<ids> [VORTEX_REAL_CONTEXT=<tokens, default 2048>] \
+//!     cargo test --release -p engine-backend --test real_logits \
 //!     -- --ignored --nocapture
 //! ```
 
 mod common;
 
 use common::{Driver, Seq};
-use engine_backend::cpu::{CpuBackend, SimdLevel};
+use engine_backend::cpu::CpuBackend;
 use engine_backend::{BackendOptions, ComputeBackend, KvDtype, ModelWeights};
 use std::sync::Arc;
 
+/// Token ids from `var`, or from the file it names when it starts with `@`.
 fn ids(var: &str) -> Vec<u32> {
-    std::env::var(var)
-        .unwrap_or_else(|_| panic!("set {var}"))
+    let value = std::env::var(var).unwrap_or_else(|_| panic!("set {var}"));
+    let value = match value.strip_prefix('@') {
+        Some(file) => std::fs::read_to_string(file).expect("read the ids file"),
+        None => value,
+    };
+    value
         .split(',')
         .map(|s| s.trim().parse().expect("a token id"))
         .collect()
@@ -51,24 +59,41 @@ fn log_probabilities_of_the_real_qwen4() {
     let prompt = ids("VORTEX_REAL_PROMPT");
     let follow = ids("VORTEX_REAL_FOLLOW");
     let weights = Arc::new(ModelWeights::open(std::path::Path::new(&model)).unwrap());
+    // Past 2,048 tokens attention is sparse (stage 6): VORTEX_REAL_CONTEXT raises the limit.
+    let context: usize = std::env::var("VORTEX_REAL_CONTEXT").map_or(2048, |c| c.parse().unwrap());
+    assert!(
+        prompt.len() + follow.len() <= context,
+        "raise VORTEX_REAL_CONTEXT"
+    );
     // As `launch` runs it: half-float keys and values, one state slot.
     let opts = BackendOptions {
         block_tokens: 16,
         kv_dtype: KvDtype::F16,
-        max_batch_tokens: 64,
+        max_batch_tokens: 256,
         max_batch_rows: 4,
-        max_context: 2048,
+        max_context: context,
         state_slots: 1,
     };
-    let mut be = CpuBackend::with_simd(weights, opts, SimdLevel::best()).unwrap();
+    // Every thread, as `launch` gives it (threads change no bit: tests/qwen4.rs).
+    let mut be = CpuBackend::new(weights, opts).unwrap();
     let bytes = be.kv_layout().block_bytes();
-    be.alloc_kv_pool(8, bytes).unwrap();
-    let mut driver = Driver::new(16, 8);
+    let blocks = context.div_ceil(16) as u32 + 2;
+    be.alloc_kv_pool(blocks as usize, bytes).unwrap();
+    let mut driver = Driver::new(16, blocks);
     let mut seq = Seq {
         state_slot: Some(0),
         ..Seq::default()
     };
-    driver.prompt_into(&mut be, &mut seq, &prompt);
+    let started = std::time::Instant::now();
+    for chunk in prompt.chunks(256) {
+        driver.prompt_into(&mut be, &mut seq, chunk);
+    }
+    let (choices, ties) = be.sparse_choices();
+    eprintln!(
+        "prompt of {} tokens in {:.1} s; sparse choices {choices}, decided by ties {ties}",
+        prompt.len(),
+        started.elapsed().as_secs_f64()
+    );
     let mut step = 0;
     loop {
         let [a, b] = top_two(be.logits(0).unwrap());
@@ -87,4 +112,6 @@ fn log_probabilities_of_the_real_qwen4() {
         driver.decode(&mut be, &mut seq, next);
         step += 1;
     }
+    let (choices, ties) = be.sparse_choices();
+    eprintln!("in all: sparse choices {choices}, decided by ties {ties}");
 }

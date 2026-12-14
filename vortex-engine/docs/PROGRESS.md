@@ -10,6 +10,23 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-14, stage 6 part E run (owner: "Yes, run part E"), committed locally, not pushed.**
+  - The real Qwen4 past 2,048 tokens on the CPU, against llama.cpp `--no-repack`:
+    - 2,000 tokens: 32 of 32 greedy tokens the same;
+    - 2,100 tokens: 23 of 32, then a near-tie;
+    - 7,957 tokens: 23 of 38. Vortex found the fact hidden at the start and answered "4719".
+  - Following llama.cpp's tokens, chosen-token log-probabilities differ by 0.02 to 0.07 on
+    average and 0.24 at most.
+  - **Open, for the owner:** at step 23 of the 7,957-token prompt two candidates move by
+    0.5 to 0.7. Drift or a selection fault is not established. Settling it needs a run with
+    attention forced dense, behind a switch that does not exist yet.
+  - Details are in MODEL_SUPPORT_PLAN.md, "Stage 6 part E".
+  - **How to resume part E:**
+    1. `python3 -I scripts/long-prompts-qwen4.py <p.jsonl>`;
+    2. `real_qwen4.rs` with `VORTEX_REAL_PROMPTS=<p.jsonl> VORTEX_REAL_CONTEXT=8192`;
+    3. `llama-server ... --device none -ngl 0 --no-repack -c 8192`, then
+       `scripts/compare-long-qwen4.py llama`, `ids` and `steps`;
+    4. `real_logits.rs` with `VORTEX_REAL_PROMPT=@<ids> VORTEX_REAL_FOLLOW=@<follow>`.
 - **2026-12-14, stage 6 parts A to D done and committed locally, not pushed.**
   - Branch `claude/vortex-stage6-sparse`, made from 17e2eaf: de6bee2 (A), e8adf1f (B and C),
     268a90a (D) and this record commit. Nothing is uncommitted.
@@ -19,8 +36,7 @@ existing engine under `crates/engine/`; two files were ported from it by copying
     - the stage 2 logits recording matches in all 160 cases.
     Details are in MODEL_SUPPORT_PLAN.md, "Stage 6 parts A to D: done".
   - **Waiting for the owner:**
-    1. Part E: the real Qwen4 past 2,048 tokens (2,000, 2,100 and 8,000), against llama.cpp
-       with `--no-repack`. Each run needs a memory and swap check first.
+    1. Part E: done, see the entry above.
     2. Pushing stage 5's record commit (17e2eaf) and stage 6 is not approved. Both local CI
        scripts must pass on the head first.
   - To re-record the sparse fixture, build `scripts/llamacpp-logits.c` (its header says

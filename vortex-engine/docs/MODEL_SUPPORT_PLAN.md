@@ -889,6 +889,63 @@ the owner's word.
 - **Workspace:** 414 passed, 0 failed, 46 ignored. fmt and clippy are clean.
 - **Not done: part E** (the real Qwen4 past 2,048 tokens). It needs the owner's word.
 
+#### Stage 6 part E: the real Qwen4 past 2,048 tokens (2026-12-14, owner: "Yes, run part E")
+
+- **How it was run.** Each run was preceded by a memory and swap check and is in
+  docs/OPS_LOG.md. Swap stayed at about 17.9 GB used through every run, llama.cpp's included.
+  - **Prompts:** `scripts/long-prompts-qwen4.py` makes them from MODEL_SUPPORT_PLAN.md at
+    ce19dee:
+    - 2,000 tokens of plain text (dense, the control);
+    - 2,100 tokens (sparse from position 2,052 on);
+    - a chat of 7,957 tokens: one fact ("the access code for the north gate is 4719"), 7,900
+      tokens of the document, then the question.
+  - **Vortex, the engine:** `real_qwen4.rs` now takes these prompts (`VORTEX_REAL_PROMPTS`) and
+    a context (`VORTEX_REAL_CONTEXT`, 8,192 here). It runs through `launch` on the CPU, greedy.
+  - **llama.cpp:** `llama-server` b13132, CPU only, `--no-repack`, `-c 8192`, fed the same ids
+    by `scripts/compare-long-qwen4.py llama`, greedy for as many tokens, with its top five
+    log-probabilities.
+  - **Vortex, step by step:** `real_logits.rs` follows llama.cpp's tokens, so both are
+    compared on the same text at every step (`compare-long-qwen4.py steps`). It now takes
+    long prompts from a file (`@<file>`) and the context, and feeds the prompt in chunks of
+    256.
+- **Results:**
+
+  | Prompt | Greedy tokens the same | Top choice the same, following llama.cpp | Chosen token's log-probability, mean / max difference | Sparse choices (decided by ties) |
+  |---|---|---|---|---|
+  | 2,000 (dense) | 32 of 32 | 32 of 32 | 0.031 / 0.237 | 0 |
+  | 2,100 | 23 of 32 | 31 of 32 | 0.066 / 0.207 | 810 (1) |
+  | 7,957 (the fact) | 23 of 38 | 36 of 38 | 0.019 / 0.216 | 59,440 (4) |
+
+  - The sparse choice counts are as expected: 49 positions past the budget × 10 layers = 490
+    during the 2,100-token prompt, then 10 per decode step.
+  - **2,100, step 23:** a near-tie in both engines. llama.cpp has " \n" ahead of " per" by
+    0.097; vortex has " per" ahead of " \n" by 0.014.
+  - **7,957, the fact:** vortex's thinking ends after 38 tokens and it answers "4719", then
+    stops on its own. llama.cpp was given the same 38 tokens; after the split it was still
+    thinking, so it had not answered.
+  - **7,957, step 23 (open):** llama.cpp has " past" −0.882, " asked" −1.446, " ask" −1.590.
+    Vortex has " ask" −0.870, " asked" −1.341, and " past" below that. Two candidates move by
+    about 0.5 to 0.7. That is more than at any matched step (at most 0.216), and close to the
+    swing between llama.cpp's own repacked and unrepacked kernels in stage 5 (0.46).
+  - **7,957, step 28:** llama.cpp has " and" −1.109 just ahead of "." −1.214; vortex has "."
+    at −0.672.
+  - **Not yet established:** whether step 23 is the expected drift or a fault of selection. It
+    could come from rounding, or from a choice that a tie of scores decided (4 in vortex;
+    llama.cpp breaks ties its own way). What would settle it: the same prompt through vortex
+    with attention forced dense, to see whether step 23 moves. That needs a switch that does
+    not exist, so it waits for the owner's word.
+- **Speed** (for stage 8):
+
+  | Prompt | Vortex, time to first token | llama.cpp, prompt |
+  |---|---|---|
+  | 2,000 | 74.0 s | 15.9 s |
+  | 2,100 | 54.4 s | 12.5 s |
+  | 7,957 | 215.1 s | 60.4 s |
+
+- **Found and fixed:** `real_logits.rs` ran on one thread (`with_simd`). The 7,957-token
+  prompt took 1,754 s there against 215 s through the engine. It now uses every thread, as
+  `launch` does. Threads change no bit, so the numbers above stand.
+
 ### Stage 7: the new blocks on Metal, then Vulkan
 
 - **One kernel set per block,** for every block above that the GPUs lack, and Q5_K and IQ4_NL

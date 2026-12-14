@@ -10,6 +10,12 @@
 //! VORTEX_QWEN4_MODEL=<first file of the set> VORTEX_REAL_OUT=<out.jsonl> \
 //!     cargo test --release -p engine-server --test real_qwen4 -- --ignored --nocapture
 //! ```
+//!
+//! Stage 6 part E runs long prompts instead: `VORTEX_REAL_PROMPTS=<prompts.jsonl>` (made by
+//! `scripts/long-prompts-qwen4.py`) and `VORTEX_REAL_CONTEXT=<tokens>` (default 2048). Each line
+//! is `{"name", "kind", "text", "tokens", "steps"}`: kind `text` continues the first `tokens`
+//! tokens of `text`; kind `needle` is a chat whose user message is `fact`, then the first
+//! `tokens` tokens of `text`, then `question`.
 
 use engine_core::{EngineConfig, Tokenizer};
 use engine_scheduler::{
@@ -55,6 +61,44 @@ fn prompts() -> Vec<(&'static str, String)> {
     ]
 }
 
+/// A prompt's token ids and how many tokens to choose.
+fn prompt_ids(tokenizer: &Tokenizer) -> Vec<(String, Vec<u32>, u32)> {
+    let encode = |text: &str| tokenizer.encode(text, true).expect("tokenize");
+    let Ok(file) = std::env::var("VORTEX_REAL_PROMPTS") else {
+        return prompts()
+            .into_iter()
+            .map(|(name, text)| (name.to_owned(), encode(&text), STEPS))
+            .collect();
+    };
+    let text = std::fs::read_to_string(&file).expect("read the prompts file");
+    text.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|line| {
+            let p: serde_json::Value = serde_json::from_str(line).expect("a JSON line");
+            let field = |k: &str| p[k].as_str().unwrap_or_else(|| panic!("no `{k}`"));
+            let tokens = p["tokens"].as_u64().expect("`tokens`") as usize;
+            let steps = p["steps"].as_u64().expect("`steps`") as u32;
+            let mut ids = encode(field("text"));
+            assert!(
+                ids.len() >= tokens,
+                "the text has only {} tokens",
+                ids.len()
+            );
+            ids.truncate(tokens);
+            let ids = match field("kind") {
+                "text" => ids,
+                "needle" => {
+                    let filler = tokenizer.decode(&ids, false).expect("decode");
+                    let content = format!("{}\n\n{filler}\n\n{}", field("fact"), field("question"));
+                    encode(&ChatTemplate::Qwen4.render(&[message("user", &content)]))
+                }
+                other => panic!("unknown kind `{other}`"),
+            };
+            (field("name").to_owned(), ids, steps)
+        })
+        .collect()
+}
+
 #[test]
 #[ignore = "maps the real Qwen4 (36 GB): needs VORTEX_QWEN4_MODEL and VORTEX_REAL_OUT"]
 fn greedy_output_of_the_real_qwen4() {
@@ -65,9 +109,9 @@ fn greedy_output_of_the_real_qwen4() {
         let file = engine_weights::GgufFile::open(model).expect("open the model's header");
         Tokenizer::from_gguf(&file).expect("the model's vocabulary")
     };
+    let context = std::env::var("VORTEX_REAL_CONTEXT").map_or(2048, |c| c.parse().unwrap());
     let cfg = EngineConfig {
-        // The longest context Qwen4 runs before stage 6.
-        max_context: 2048,
+        max_context: context,
         max_running: 1,
         admission_lookahead: 0,
         max_queued: 4,
@@ -86,10 +130,9 @@ fn greedy_output_of_the_real_qwen4() {
         launched.info.state_bytes >> 20
     );
     let mut out = std::fs::File::create(&out_path).expect("create the output file");
-    for (name, text) in prompts() {
-        let ids = tokenizer.encode(&text, true).expect("tokenize");
+    for (name, ids, steps) in prompt_ids(&tokenizer) {
         let (request, mut stream) =
-            GenerationRequest::new(ids.clone(), STEPS, Sampling::GREEDY).unwrap();
+            GenerationRequest::new(ids.clone(), steps, Sampling::GREEDY).unwrap();
         let t0 = Instant::now();
         launched.engine.submit(request).expect("submit");
         let mut tokens = Vec::new();
