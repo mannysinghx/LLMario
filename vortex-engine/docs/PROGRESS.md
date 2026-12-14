@@ -10,6 +10,15 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-13 23:00, stage 3 part B: outline written, no code yet (owner: "start next",
+  in the forked worktree `kind-easley-68624b`, branch `claude/kind-easley-68624b` at 01924fc,
+  whose `vortex-engine/target` links into `/Volumes/LLMarioBuild/kind-easley-68624b`).**
+  llama.cpp b13132's code for IMRoPE, the gated delta net, hyper-connections and PLE has been
+  read (`src/models/qwen4exp.cpp`, `delta-net-base.cpp`, ggml-cpu `ops.cpp`); the outline
+  is in the conversation and waits for the owner's OK. Real Qwen4 values from `vortex inspect`:
+  IMRoPE on 64 of 256 dimensions, sections [11, 11, 10, 0]; 16 key / 32 value delta-net heads
+  of 128; 4 streams, rank 256; PLE in layer 1, 16 heads of 128, n-grams up to 3, conv 4.
+  Next: build part B only after the owner approves the outline.
 - **2026-12-13, model support stage 3 part A done, committed locally, not pushed (branch
   `claude/vortex-stage3-blocks`, made from d862b3a on the owner's word "create another branch
   to start the next part").** What it adds, with proof, is in MODEL_SUPPORT_PLAN.md under
