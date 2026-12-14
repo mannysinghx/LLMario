@@ -929,11 +929,22 @@ the owner's word.
     swing between llama.cpp's own repacked and unrepacked kernels in stage 5 (0.46).
   - **7,957, step 28:** llama.cpp has " and" −1.109 just ahead of "." −1.214; vortex has "."
     at −0.672.
-  - **Not yet established:** whether step 23 is the expected drift or a fault of selection. It
-    could come from rounding, or from a choice that a tie of scores decided (4 in vortex;
-    llama.cpp breaks ties its own way). What would settle it: the same prompt through vortex
-    with attention forced dense, to see whether step 23 moves. That needs a switch that does
-    not exist, so it waits for the owner's word.
+  - **Settled (owner: "Yes, settle step 23"): not a fault of selection.**
+    - A test-only switch, `CpuBackend::with_dense_attention`, attends to every position and
+      does not run the indexer. On the tiny model it gives the dense twin's logits to the
+      bit, past the budget too (`dense_attention_by_request_is_the_dense_twin`; mutation 294
+      is caught). `real_logits.rs` uses it when `VORTEX_REAL_DENSE=1`.
+    - With attention dense, vortex still chooses " ask" at step 23 (−1.005, ahead of " asked"
+      −1.372) and "." at step 28. The split with llama.cpp does not come from the positions
+      vortex chose.
+    - **Sparse vortex is the closer to llama.cpp.**
+      - Sparse: 36 of 38 top choices the same, mean difference 0.019.
+      - Dense: 35 of 38, mean 0.039, max 0.644. It also splits at step 6, where llama.cpp's
+        top two are 0.003 apart.
+      - So vortex's selection moves it toward llama.cpp's, which is also sparse.
+    - Sparse and dense vortex agree with each other at 38 of 39 steps (mean 0.034, max 0.687).
+      The split at step 23 is drift between the engines' arithmetic, as at step 22 of stage 5.
+      The dense run took 290 s for the prompt on every thread.
 - **Speed** (for stage 8):
 
   | Prompt | Vortex, time to first token | llama.cpp, prompt |

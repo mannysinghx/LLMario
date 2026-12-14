@@ -113,7 +113,8 @@ struct Scratch {
     /// Most positions one token attends to: `max_context`, or less when every attention layer
     /// is indexed.
     att_cap: usize,
-    /// The sparse-attention indexer's buffers; `None` for a model without one.
+    /// The sparse-attention indexer's buffers; `None` for a model without one, or when
+    /// attention is dense by request ([`CpuBackend::with_dense_attention`]).
     index: Option<IndexScratch>,
     /// Where each token's row has its block table in the batch: first and one past the last.
     tables: Vec<(u32, u32)>,
@@ -251,6 +252,30 @@ impl CpuBackend {
         level: SimdLevel,
         threads: usize,
     ) -> Result<CpuBackend> {
+        Self::build(weights, opts, level, threads, false)
+    }
+
+    /// For checks only: as [`CpuBackend::with_threads`], but every attention layer attends to
+    /// all earlier positions and a sparse-attention indexer (Qwen4) is not run. Past the
+    /// indexer's budget that is not the model as trained; it shows how much a difference owes
+    /// to the positions chosen. Up to the budget the results are the same to the bit.
+    pub fn with_dense_attention(
+        weights: Arc<ModelWeights>,
+        opts: BackendOptions,
+        level: SimdLevel,
+        threads: usize,
+    ) -> Result<CpuBackend> {
+        tracing::warn!("dense attention by request: the sparse-attention indexer is not run");
+        Self::build(weights, opts, level, threads, true)
+    }
+
+    fn build(
+        weights: Arc<ModelWeights>,
+        opts: BackendOptions,
+        level: SimdLevel,
+        threads: usize,
+        dense: bool,
+    ) -> Result<CpuBackend> {
         let ops = Ops::for_level(level).ok_or_else(|| {
             EngineError::Unsupported(format!(
                 "the {} kernels are not available in this build",
@@ -296,7 +321,11 @@ impl CpuBackend {
                 }
             }
         };
-        let index = IndexScratch::for_model(&weights, &opts, &layout, threads);
+        let index = if dense {
+            None
+        } else {
+            IndexScratch::for_model(&weights, &opts, &layout, threads)
+        };
         // Positions one token attends to: all of its context, unless every attention layer
         // chooses at most `cap` of them.
         let every_attention_indexed = weights.layers().iter().all(|l| match &l.mixer {
@@ -694,8 +723,10 @@ impl Pass<'_> {
             pool.write(slot, layout.value_offset(l, tok), &s.kv_bytes);
         }
 
-        // The indexer, if the block has one, chooses each token's positions (`sparse.rs`).
-        if let Some(x) = &a.indexer {
+        // The indexer, if the block has one, chooses each token's positions (`sparse.rs`);
+        // not when attention is dense by request.
+        let indexer = a.indexer.as_ref().filter(|_| self.s.index.is_some());
+        if let Some(x) = indexer {
             self.index_select(a, x)?;
         }
         let (workers, s) = (&mut *self.workers, &mut *self.s);
@@ -708,10 +739,9 @@ impl Pass<'_> {
         {
             let q = &s.q[..t * q_dim];
             let tables = &s.tables[..t];
-            let chosen = match (&a.indexer, &s.index) {
-                (None, _) => None,
+            let chosen = match (indexer, &s.index) {
                 (Some(_), Some(ix)) => Some((&ix.cells[..], &ix.lens[..], ix.cap)),
-                (Some(_), None) => return Err(fault("an indexer without its buffers".to_owned())),
+                _ => None,
             };
             let attn = Parted::new(&mut s.attn[..t * q_dim]);
             let kv_heads_buf = Parted::new(&mut s.kv_head[..]);

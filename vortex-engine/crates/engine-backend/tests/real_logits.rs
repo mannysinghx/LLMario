@@ -6,6 +6,7 @@
 //! Not run by default: it maps the whole model (36 GB), which needs the owner's word.
 //!
 //! Either list of ids may be `@<file>`, a file of comma-separated ids (a long prompt).
+//! `VORTEX_REAL_DENSE=1` turns sparse attention off (`CpuBackend::with_dense_attention`).
 //!
 //! ```text
 //! VORTEX_QWEN4_MODEL=<first file of the set> VORTEX_REAL_PROMPT=<ids, comma-separated> \
@@ -17,7 +18,7 @@
 mod common;
 
 use common::{Driver, Seq};
-use engine_backend::cpu::CpuBackend;
+use engine_backend::cpu::{CpuBackend, SimdLevel, default_threads};
 use engine_backend::{BackendOptions, ComputeBackend, KvDtype, ModelWeights};
 use std::sync::Arc;
 
@@ -75,7 +76,15 @@ fn log_probabilities_of_the_real_qwen4() {
         state_slots: 1,
     };
     // Every thread, as `launch` gives it (threads change no bit: tests/qwen4.rs).
-    let mut be = CpuBackend::new(weights, opts).unwrap();
+    // VORTEX_REAL_DENSE=1: every attention layer attends to every position (a check of how
+    // much a difference owes to the positions sparse attention chose).
+    let mut be = if std::env::var("VORTEX_REAL_DENSE").is_ok_and(|v| v == "1") {
+        eprintln!("dense attention by request");
+        CpuBackend::with_dense_attention(weights, opts, SimdLevel::best(), default_threads())
+            .unwrap()
+    } else {
+        CpuBackend::new(weights, opts).unwrap()
+    };
     let bytes = be.kv_layout().block_bytes();
     let blocks = context.div_ceil(16) as u32 + 2;
     be.alloc_kv_pool(blocks as usize, bytes).unwrap();

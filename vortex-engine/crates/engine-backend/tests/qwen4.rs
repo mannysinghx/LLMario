@@ -540,6 +540,22 @@ fn below_the_budget_sparse_attention_is_dense_to_the_bit() {
     }
 }
 
+/// Dense attention by request (`with_dense_attention`, for checks on the real model) is the
+/// dense twin's to the bit, past the budget too, and makes no sparse choice.
+#[test]
+fn dense_attention_by_request_is_the_dense_twin() {
+    let weights = Arc::new(write_qwen4(&Qwen4Spec::sparse()).open());
+    let mut be =
+        CpuBackend::with_dense_attention(weights, sparse_options(), SimdLevel::best(), 4).unwrap();
+    let bytes = be.kv_layout().block_bytes();
+    be.alloc_kv_pool(SLOTS as usize, bytes).unwrap();
+    let forced = sparse_engine(&mut be);
+    assert_eq!(be.sparse_choices(), (0, 0));
+    let twin = Arc::new(write_qwen4(&Qwen4Spec::sparse().dense()).open());
+    let dense = sparse_engine(&mut sparse_backend(&twin, SimdLevel::best(), 1));
+    assert!(forced == dense, "dense by request is not the dense twin");
+}
+
 /// Past the budget, chunks of the prompt and threads still change no bit.
 #[test]
 fn sparse_chunks_and_threads_change_no_bit() {

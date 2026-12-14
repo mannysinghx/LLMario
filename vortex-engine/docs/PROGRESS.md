@@ -17,9 +17,13 @@ existing engine under `crates/engine/`; two files were ported from it by copying
     - 7,957 tokens: 23 of 38. Vortex found the fact hidden at the start and answered "4719".
   - Following llama.cpp's tokens, chosen-token log-probabilities differ by 0.02 to 0.07 on
     average and 0.24 at most.
-  - **Open, for the owner:** at step 23 of the 7,957-token prompt two candidates move by
-    0.5 to 0.7. Drift or a selection fault is not established. Settling it needs a run with
-    attention forced dense, behind a switch that does not exist yet.
+  - **Settled:** step 23 of the 7,957-token prompt (two candidates moved by 0.5 to 0.7) is
+    not a fault of selection. With attention forced dense (`CpuBackend::with_dense_attention`,
+    test-only, `VORTEX_REAL_DENSE=1`), vortex makes the same choice. Sparse vortex is closer
+    to llama.cpp than dense vortex: a mean difference of 0.019 against 0.039.
+  - Workspace: 415 passed, 0 failed, 46 ignored; fmt and clippy clean; mutation 294 caught.
+  - **Next, for the owner:** pushing stage 6. Both local CI scripts must pass on the head
+    first. Stage 5's record commit 17e2eaf is unpushed too.
   - Details are in MODEL_SUPPORT_PLAN.md, "Stage 6 part E".
   - **How to resume part E:**
     1. `python3 -I scripts/long-prompts-qwen4.py <p.jsonl>`;

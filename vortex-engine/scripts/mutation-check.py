@@ -665,6 +665,8 @@ M = [
   '                    layout.index_raw_offset(il, first % b + m),', '                    layout.index_raw_offset(il, first % b + 0 * m),'),
  ('sparse: pooled keys overwrite the first raw keys of the block', "engine-backend", BK+'kv.rs',
   '        self.index_raw_offset(layer, self.block_tokens as usize) + group * self.index_key_bytes()', '        self.index_raw_offset(layer, 0) + group * self.index_key_bytes()'),
+ ('sparse: dense attention by request still runs the indexer', "engine-backend", BK+'cpu/mod.rs',
+  '        let index = if dense {', '        let index = if dense && false {'),
 ]
 only = set(sys.argv[1:])
 originals = {}
