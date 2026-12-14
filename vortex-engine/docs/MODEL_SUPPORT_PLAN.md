@@ -271,6 +271,39 @@ The engine CI script runs before any push, and the push is proposed once, for ap
     binary (Qwen2.5-0.5B, 12 alternating pairs, same output digest): CPU 1.014 (two identical
     binaries spread 0.897 to 1.072 on the busy machine), Metal 0.998, Vulkan 1.002.
 
+- **Part B done 2026-12-13** (owner: "start next", outline approved with "Yes, build it";
+  branch `claude/vortex-stage3-part-b`). Qwen4's blocks as CPU functions of one token, each
+  tested against plain `f64` code written from llama.cpp b13132's graph and ggml's CPU kernels:
+  - **Rotation:** `rope::imrope_text_table` (IMRoPE for text: llama.cpp gives a text token the
+    positions `[p, p, p, 0]`, so pairs on the extra axis do not turn) and `rotate_partial`
+    (only the first `rope_dims` of a head turn, half-split). With Qwen4-35B-A3B's sections
+    [11, 11, 10, 0] on 64 of 256 dimensions it is exactly plain rotation; tested against
+    ggml's loop for four section layouts.
+  - **Gated attention** (`cpu/gated_attention.rs`): the packed `[q_h | gate_h]` query split,
+    and the output times `sigmoid(gate)`.
+  - **Gated delta net** (`cpu/delta_net.rs`): convolution step with history, `silu`, L2 norms,
+    `sigmoid` beta, `softplus(a + dt) * A` decay, the delta rule on a transposed state,
+    `1/sqrt(head_dim)`, the gated RMS norm (`sigmoid`, not `silu`). Value head `h` reads key
+    head `h % num_k_heads`, as ggml does. Chunked runs equal one-shot runs bit for bit.
+  - **Hyper-connections** (`cpu/hyper.rs`): grouped norm, down (with the combined or the
+    separate inject matrix: same result), up, the gated stream mean, `2 * sigmoid` combine,
+    and the copies of the embedding the streams start from. The head mix is the final norm.
+  - **PLE** (`cpu/ple.rs`): the n-gram hash (hand-worked values for each EOS rule; 64-bit
+    wrapping), the gate `sigmoid(sign(d) sqrt(max(|d|, 1e-6)))`, the dilated causal
+    convolution with history, and the residual add.
+  - **Changed from the outline, with the owner's OK:** `Connect::Hyper`/`Head::Hyper` and the
+    wiring into the forward pass move to stage 4 (nothing would reach them before), and no
+    separate llama.cpp check of single blocks: stage 4's parity test on a tiny `qwen4exp` is
+    the independent check. **Changed without asking (small):** the matrix products stay with
+    the caller, so the functions take projection outputs; the IMRoPE table sits in `rope.rs`
+    beside `rope_table` (the GPU backends will upload it), not in a `cpu/rotary.rs`.
+  - **Not tested, on purpose:** the delta net's `1/sqrt(head_dim)` output scale, because the
+    RMS norm right after it cancels it (up to its epsilon); it is kept to match llama.cpp.
+  - **Proofs:** 23 new unit tests (each module allocates nothing, measured by a per-thread
+    counting allocator in the crate's unit tests); 18 new mutations (252 to 269) all caught;
+    the 160-case logits recording matches stage 2 bit for bit (nothing on the forward pass
+    changed).
+
 ### Stage 4: the Qwen4 recipe
 
 - **The recipe.** `qwen4exp` is put together from the stage 3 blocks. The MTP block is not run.

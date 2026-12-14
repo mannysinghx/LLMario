@@ -29,6 +29,8 @@
 //!
 //! [`logits`](ComputeBackend::logits) is also new, for tests and for samplers other than greedy.
 
+#[cfg(test)]
+mod alloc_count;
 mod batch;
 pub mod cpu;
 pub mod dequant;

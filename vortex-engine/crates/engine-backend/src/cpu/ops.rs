@@ -210,6 +210,36 @@ pub(crate) fn softmax(scores: &mut [f32]) {
     }
 }
 
+/// `1 / (1 + e^-x)`, as ggml computes it.
+#[inline]
+#[cfg_attr(not(test), allow(dead_code))] // Qwen4's blocks, wired in stage 4
+pub(crate) fn sigmoid(x: f32) -> f32 {
+    1.0 / (1.0 + (-x).exp())
+}
+
+/// `x * sigmoid(x)`, as ggml computes it.
+#[inline]
+#[cfg_attr(not(test), allow(dead_code))] // Qwen4's blocks, wired in stage 4
+pub(crate) fn silu(x: f32) -> f32 {
+    x / (1.0 + (-x).exp())
+}
+
+/// `ln(1 + e^x)`, and `x` itself above 20, as ggml computes it.
+#[inline]
+#[cfg_attr(not(test), allow(dead_code))] // Qwen4's blocks, wired in stage 4
+pub(crate) fn softplus(x: f32) -> f32 {
+    if x > 20.0 { x } else { x.exp().ln_1p() }
+}
+
+/// `x = x / sqrt(mean(x^2) + eps) * weight`, in place.
+#[cfg_attr(not(test), allow(dead_code))] // Qwen4's blocks, wired in stage 4
+pub(crate) fn rms_norm_in_place(ops: &Ops, x: &mut [f32], weight: &[f32], eps: f32) {
+    let scale = 1.0 / ((ops.sum_squares)(x) / x.len() as f32 + eps).sqrt();
+    for (xi, wi) in x.iter_mut().zip(weight) {
+        *xi = *xi * scale * wi;
+    }
+}
+
 /// `gate[i] = silu(gate[i]) * up[i]`, the SwiGLU activation.
 pub(crate) fn swiglu(gate: &mut [f32], up: &[f32]) {
     for (g, u) in gate.iter_mut().zip(up) {

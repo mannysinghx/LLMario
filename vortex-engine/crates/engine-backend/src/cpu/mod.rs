@@ -33,7 +33,17 @@
 //! Step 3 for the whole batch precedes step 4, so a prefill row's later tokens find its earlier
 //! ones in the pool.
 
+// Qwen4's blocks (stage 3 part B of docs/MODEL_SUPPORT_PLAN.md): tested here, wired into the
+// forward pass with Qwen4's recipe in stage 4, so nothing outside their tests calls them yet.
+#[cfg_attr(not(test), allow(dead_code))]
+mod delta_net;
+#[cfg_attr(not(test), allow(dead_code))]
+mod gated_attention;
+#[cfg_attr(not(test), allow(dead_code))]
+mod hyper;
 mod ops;
+#[cfg_attr(not(test), allow(dead_code))]
+mod ple;
 mod workers;
 
 pub use ops::SimdLevel;

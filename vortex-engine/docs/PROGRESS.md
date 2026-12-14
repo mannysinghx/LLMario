@@ -10,15 +10,25 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
-- **2026-12-13 23:00, stage 3 part B: outline written, no code yet (owner: "start next",
-  in the forked worktree `kind-easley-68624b`, branch `claude/kind-easley-68624b` at 01924fc,
+- **2026-12-13, model support stage 3 part B done, committed locally, not pushed (branch
+  `claude/vortex-stage3-part-b`, made from ca0540c in the worktree `kind-easley-68624b`,
   whose `vortex-engine/target` links into `/Volumes/LLMarioBuild/kind-easley-68624b`).**
-  llama.cpp b13132's code for IMRoPE, the gated delta net, hyper-connections and PLE has been
-  read (`src/models/qwen4exp.cpp`, `delta-net-base.cpp`, ggml-cpu `ops.cpp`); the outline
-  is in the conversation and waits for the owner's OK. Real Qwen4 values from `vortex inspect`:
-  IMRoPE on 64 of 256 dimensions, sections [11, 11, 10, 0]; 16 key / 32 value delta-net heads
-  of 128; 4 streams, rank 256; PLE in layer 1, 16 heads of 128, n-grams up to 3, conv 4.
-  Next: build part B only after the owner approves the outline.
+  Owner: "start next", then "Yes, build it" to the outline. What it adds is in
+  MODEL_SUPPORT_PLAN.md under stage 3 ("Part B done"): IMRoPE and partial rotation, gated
+  attention, the gated delta net, hyper-connections and PLE as tested CPU functions, not yet
+  called by the forward pass (stage 4 wires them).
+  - Checks on the working tree: fmt and clippy `-D warnings` clean; `cargo test --workspace`
+    373 passed, 0 failed, 37 ignored; mutations 252 to 269 (`scripts/mutation-check.py
+    $(seq 252 269)`) all caught, sources restored (checksums match); the logits recording
+    matches stage 2 in all 160 cases (60,104,576 logits, CPU, Metal, Vulkan).
+  - Real Qwen4 values from `vortex inspect` (header only): IMRoPE on 64 of 256 dimensions,
+    sections [11, 11, 10, 0]; delta net 16 key / 32 value heads of 128; 4 streams, rank 256;
+    PLE in layer 1, 16 heads of 128, n-grams up to 3, convolution 4.
+  - The stage 2 logits recording is in the old session's scratchpad
+    (`/private/tmp/claude-501/s/862382061661/scratchpad/logits-56e960c`); if it is gone,
+    record on ae31230 and check here.
+  - Next: local CI on this branch and a push, only on the owner's word; stage 4 (the Qwen4
+    recipe) only when asked.
 - **2026-12-13, model support stage 3 part A done, committed locally, not pushed (branch
   `claude/vortex-stage3-blocks`, made from d862b3a on the owner's word "create another branch
   to start the next part").** What it adds, with proof, is in MODEL_SUPPORT_PLAN.md under
