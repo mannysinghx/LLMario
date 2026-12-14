@@ -10,6 +10,20 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-14, stage 7 outline written, waiting for the owner's approval (no code).**
+  - Branch `claude/vortex-stage7-gpu`, made from f25907a. The outline is
+    MODEL_SUPPORT_PLAN.md, "Stage 7 outline": the new blocks on Metal first, then Vulkan.
+    - A: Q5_K, and IQ4_NL if the owner wants it now.
+    - B: attention blocks.
+    - C: experts.
+    - D: Qwen4's own blocks and split sets.
+    - E: the real Qwen4 on Metal, on the owner's word.
+    - F: the same kernels on Vulkan, on tiny models only.
+  - **Decisions for the owner:**
+    - approve A to D on Metal;
+    - IQ4_NL now or later;
+    - whether the real file on Vulkan waits for stage 8.
+  - Nothing is built before the answer.
 - **2026-12-14, stage 6 part E run (owner: "Yes, run part E"), committed locally, not pushed.**
   - The real Qwen4 past 2,048 tokens on the CPU, against llama.cpp `--no-repack`:
     - 2,000 tokens: 32 of 32 greedy tokens the same;

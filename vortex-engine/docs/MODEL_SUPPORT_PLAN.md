@@ -964,6 +964,152 @@ the owner's word.
 - **Recipes come along for free.** Each recipe runs on a GPU as soon as its blocks do.
 - **Parity.** Against the CPU reference, at the Gate 3 bar.
 
+#### Stage 7 outline (2026-12-14, for the owner's approval; no code yet)
+
+Owner: "Write the stage 7 outline". Branch `claude/vortex-stage7-gpu`, made from f25907a (the
+stage 6 push record).
+
+**Where the GPUs stand.**
+- `ModelWeights::cpu_only` (`model.rs`) refuses, by name, on both Metal and Vulkan:
+  - matrices in a later file of a split set;
+  - hyper-connections, PLE, gated delta-net layers;
+  - gated attention, partial rotation, query and key head norms;
+  - a query width other than the hidden size;
+  - mixtures of experts.
+- Today the GPUs run `llama` and `qwen2` only. Their kernels are:
+  - norm, the matrix products (gemv for up to 24 tokens, gemm for more), rotation, KV store,
+    paged attention (in segments, then combined) and SwiGLU;
+  - for Q4_0, Q5_0, Q8_0, Q4_K, Q6_K, F16 and F32.
+- **Both backends promise that a token's logits do not depend, in any bit, on the rest of the
+  batch.** Every new kernel must keep that promise.
+
+**What the real Qwen4 needs** (read from the file with `vortex inspect --tensors`, header only):
+- **Q5_K matrices:** 65 tensors, 9.4 GB. These are the attention projections, the shared
+  expert, the hyper-connection matrices, and the experts of 17 of the 41 layers. Today only
+  the CPU reads Q5_K.
+- **IQ4_NL:** 2 tensors, 11.8 GB, both of them tables that are looked up, not multiplied:
+  `token_embd` and the PLE table `per_layer_token_embd`. Both backends already look up
+  embeddings on the host, so the GPUs need no IQ4_NL kernel for this file.
+- **Everything else** is Q4_K, Q6_K, Q8_0, F32, F16 or BF16. BF16 covers 24 small tensors and
+  needs checking in part A.
+- **Metal can map the whole file.** This Mac's M4 Max allows a single buffer of 41.7 GB
+  (`maxBufferLength`), and the larger of the two files is 24.7 GB. So each file of the set
+  can be shared with the GPU as it is, with no copy, as the first file is today.
+- **Vulkan copies every weight into device memory.** For this model that means 36 GB of
+  memory the program allocates, on a 64 GB Mac. That is the same kind of load that filled
+  swap when llama.cpp repacked the model in stage 5.
+
+**Recommended order: Metal first, through the real model; then Vulkan on tiny models.**
+Metal shares the model file and is the GPU this Mac has. Each part below is written in MSL,
+then the same kernels in GLSL in part F.
+
+**A. Weight formats (general).**
+- Q5_K in the gemv and gemm kernels: Metal now, Vulkan in part F.
+- IQ4_NL in the matrix kernels too. This file does not need it, but other GGUF files use it
+  for matrices; it is cheap next to Q5_K. **The owner decides** whether it comes now or later.
+- BF16, if any of the 24 tensors is a matrix the GPU multiplies; to be confirmed when the
+  recipe is read.
+- **Tests:**
+  - each format's decoder against the CPU's `dequantize_row`, bit for bit, on random blocks;
+  - gemv and gemm against the CPU within the Gate 3 bar;
+  - the two kernel families give the same bits as each other;
+  - a `qwen2` tiny model stored in the new format, GPU against CPU.
+
+**B. Attention blocks (general: `qwen3`, and Qwen4's attention layers).**
+- Query and key head norms: one RMS norm per head, before rotation.
+- Partial rotation, and IMRoPE from the table the CPU builds (`rope::imrope_text_table`,
+  uploaded once).
+- Gated attention: the packed `[q_h | gate_h]` split, and the output times `sigmoid(gate)`.
+- A query width other than the hidden size: only the buffer sizes change.
+- **Done when:** the tiny `qwen3` runs on Metal within the Gate 3 bar of the CPU, at every
+  prefill and decode step of the parity schedule, and is bit-identical whatever the batch.
+
+**C. Mixtures of experts (general: `qwen3moe`, and Qwen4's experts).**
+- **Routing:** the router's product, then the softmax and the top-k on the GPU, so the GPU
+  never waits on the host in the middle of a layer.
+  - The CPU's tie rule is kept.
+  - Rows are grouped by expert in a fixed order, so the grouping depends on the batch but a
+    token's sums do not.
+- **Expert products:** from slices of the 3-D expert tensors, read in place.
+- **Combining:** each token adds its experts in the order the router chose them.
+- **The shared expert,** with its `sigmoid` gate.
+- **Done when:** the tiny `qwen3moe` runs on Metal within the Gate 3 bar, every row of a batch
+  equals that row run alone, and nothing is allocated per batch.
+
+**D. Qwen4's own blocks on Metal.**
+- **Gated delta net:**
+  - the convolution step with its history;
+  - the norms, beta and decay;
+  - the delta rule on the state;
+  - the gated norm.
+  The state slots (63.1 MiB each on the real model) are buffers shared with the host, with the
+  CPU's rules for when a slot is cleared. One kernel walks a sequence's tokens in order; a
+  chunked prefill equals a one-shot prefill bit for bit, as on the CPU.
+- **Hyper-connections:** a stream buffer of 4 × hidden per token, with the grouped norm, down,
+  up and combine kernels, and the head mix.
+- **PLE:** the table is looked up on the host, as embeddings are, into a buffer shared with
+  the GPU. The gate, the dilated convolution and the residual add run as kernels.
+- **Sparse attention:**
+  - raw and pooled indexer keys written into the KV blocks (stage 6's layout);
+  - a scoring kernel over the visible groups;
+  - a selection kernel that takes the top groups with the earlier group winning ties, and
+    counts the ties as the CPU does;
+  - paged attention over the chosen cells, reusing the segment kernels with a list of cells.
+- **Split sets:** each file of the set is shared with the GPU whole, and every matrix is read
+  from its own file. The `cpu_only` refusal of later files goes for Metal.
+- **Done when:**
+  - every tiny Qwen4 fixture runs on Metal within the Gate 3 bar of the CPU: the joined and
+    split layouts, and stage 6's sparse model past its budget, with no tie;
+  - chunks and batch make no difference to a token's bits;
+  - the scheduler tests for recurrent models also pass on Metal.
+
+**E. The real Qwen4 on Metal (needs the owner's word, as in stages 5 and 6).**
+- **Prompts:** stage 5's three short prompts, and stage 6's of 2,000, 2,100 and 7,957 tokens.
+- **Compared with:**
+  - vortex on the CPU, per step (the CPU is the reference);
+  - llama.cpp b13132 on Metal. Its build has Metal on, and kernels for the gated delta net
+    and top-k. Whether it runs `qwen4exp` end to end is **unverified**; if it does not, the
+    comparison is with the CPU only.
+- **Reported:** the memory footprint (`/usr/bin/footprint`, with the weights mapped), time to
+  first token and decode speed against llama.cpp. These are measured for T1 but are not a
+  goal of this stage.
+- **Cost:** a memory and swap check before each run. Nothing is copied, so swap should not
+  move; if it does, the run stops.
+
+**F. The same kernels on Vulkan.**
+- The GLSL kernels for parts A to D, built to SPIR-V by `scripts/build-shaders.sh`, under
+  Vulkan's rules: no subgroup operations, `precise` where a fused multiply-add is not exact.
+- **Done when** every tiny fixture above runs on Vulkan (MoltenVK here) within the Gate 3 bar
+  of the CPU. The engine CI's Linux leg runs them too.
+- **The real file on Vulkan is not run on this Mac.** It would copy 36 GB into memory the
+  program allocates. I recommend it waits for stage 8, where experts stay resident by use, or
+  for a Linux machine with a GPU. `cpu_only` keeps refusing split sets on Vulkan until then,
+  by name. **The owner decides.**
+
+**Checks for every part:**
+- fmt, clippy (with CI's Rust, 1.100.1) and the workspace tests;
+- the 160-case logits recording, bit for bit on CPU, Metal and Vulkan, so the old families
+  are untouched;
+- the zero-allocation tests, extended to the GPU paths the new blocks take;
+- mutations for each new kernel (a wrong tie rule, a norm left out, a wrong rotation width, a
+  state not carried, the earlier group losing a tie);
+- the speed of Qwen2.5-0.5B on Metal and Vulkan against the stage 6 binary, to show nothing
+  regressed, as in stage 3.
+
+**Out of scope:**
+- speed work on the new kernels beyond not regressing (stage 8);
+- prefix sharing for recurrent models (stage 8);
+- the next-token-prediction layer (speculation, later);
+- the dropped `</think>` (stage 10).
+
+**Order and approval.** This is the largest stage so far. I suggest approving it in three
+steps:
+1. A to D on Metal, ending with the tiny fixtures (local commits);
+2. E, the real model on Metal, on its own word;
+3. F, Vulkan.
+
+Nothing is pushed without both local CI scripts and the owner's word.
+
 ### Stage 8: memory and speed
 
 - **Memory.** Experts are kept resident by use, with the rest read from NVMe, toward the
