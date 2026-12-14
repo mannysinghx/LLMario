@@ -693,6 +693,140 @@ a03c34e (C), 4f1e0c4 (D), then the check record. Part E waits for the owner (see
   restricted to them.
 - **Parity.** The harness is rerun at contexts of 2,000, 2,100 and 8,000 tokens.
 
+#### Stage 6 outline (2026-12-14, for the owner's approval; no code yet)
+
+Owner: "Write the stage 6 outline". Branch `claude/vortex-stage6-sparse`, made from 17e2eaf.
+
+**What is general and what is Qwen4's own.** The selection itself is Qwen4's (llama.cpp calls it
+QSA). It is written so that another model with a pooled-key indexer (llama.cpp's glm5-next and
+hy-v4-flash use the same k-pool scheme) needs only its recipe. The KV layout change is general:
+any model can carry extra per-token data in its blocks.
+
+**The rule, as llama.cpp b13132 applies it** (`src/models/qwen4exp.cpp` `build_qsa_sel`,
+`src/llama-memory-hybrid-idx.cpp` `set_input_kpool`, read for this outline). Each indexed
+attention layer has its own indexer; for a token at position `p` of its sequence:
+
+1. **Keys.** Every token writes a raw indexer key: `index_k_proj · x`, 128 values, with no norm
+   and no rotation. llama.cpp stores it in the KV cache's element type (f16 by default).
+2. **Pools.** Cells are grouped in fours by position (0–3, 4–7, …). When a group is complete,
+   its pooled key is the mean of its four raw keys, RMS-normed with `index_k_norm`, then rotated
+   to the position of the group's first cell. It is computed once and kept.
+3. **Query.** `index_q_proj · x` gives 4 heads of 128, each RMS-normed with `index_q_norm` and
+   rotated to `p`.
+4. **Scores.** A pool's score is the sum over the 4 heads of `max(q_h · k_pool, 0)`, times
+   `1/sqrt(128)`. The token can see a pool only if all four of its cells are at or before `p`
+   (`(p + 1) / 4` pools).
+5. **Selection.** The token attends to the cells of its top `min(visible, top_k / 4)` pools
+   (512 in the real model), plus the cells of its own incomplete group: `(p + 1) % 4` cells,
+   itself included. Attention over the chosen cells is the plain softmax of stage 4; all
+   heads of the token share one selection.
+
+**Three findings from reading the code for this outline.**
+
+1. **Dense attention holds up to 2,051 tokens, not 2,048.** Every cell is chosen while
+   `(p + 1) / 4 ≤ 512`. The stage 4 check refuses contexts above 2,048, which is safe; stage 6
+   removes it.
+2. **A token can drop its own cell.** When `p` completes a group, that group is a pool like any
+   other and competes in the top 512; there is no tail. Past the budget, a token's own key is
+   used only if its pool scores high enough. This is copied as it is, not "fixed".
+3. **llama.cpp breaks ties arbitrarily.** Its CPU `top_k` uses `std::partial_sort`, which does
+   not say which of two equal scores wins. Scores tie at exactly 0 whenever all four heads are
+   negative for two pools at the boundary. Vortex takes the pool that comes first in position,
+   and the parity checks below report any tie at a boundary instead of hiding it.
+
+**A. Indexer keys in the KV blocks (general layout, Qwen4 data).**
+
+- `engine-backend/src/kv.rs`: `KvLayout` gains `index_layers` and `index_dim` (0 for every
+  model without an indexer, so their blocks are byte-for-byte as today). Each block then also
+  holds, for each indexed layer, a raw key per token and a pooled key per group of four.
+  Offsets: `index_raw_offset(layer, token)` and `index_pool_offset(layer, group)`.
+  - **Cost on the real model:** (128 + 32) half-floats per token per layer, 10 layers: 3.1 KiB
+    per token on top of today's 20 KiB (+16%). `vortex inspect` and `vortex serve` say so.
+  - The keys move with their block through every tier, the cache file included, with no new
+    code. Prefix sharing stays off for Qwen4 (stage 5), so no hashing changes.
+  - **Refused by name:** a pool size that does not divide the block size (16 or 32).
+- **Why in the blocks, not a buffer per state slot:** a buffer per slot would be simpler, but
+  it would be sized for the longest context in every slot. In the blocks, memory grows with
+  the tokens actually held, the memory ledger counts it, and stage 7's GPUs read one pool.
+- `recipe.rs`: reads `indexer.{q_proj,k_proj,q_norm,k_norm}` of each indexed layer (named
+  errors if missing). The next-token-prediction layer's indexer stays unread.
+
+**B. Selection and sparse attention on the CPU (Qwen4).**
+
+- `engine-backend/src/cpu/sparse.rs` (new), with unit tests:
+  - `pool_keys`: for each group this batch completes (an earlier chunk may hold the rest), read
+    the four raw keys back from the cache (so they carry its rounding, as llama.cpp's do), then
+    mean, norm and rotate, and write the pooled key.
+  - `score_and_select`: the scores of rule 4, then the top pools in place with
+    `select_nth_unstable_by` (ties to the earlier pool), then sorted by position, then the tail.
+    The output is a list of cells in position order.
+- `cpu/mod.rs` `attention()`: for an indexed layer, the order is: write the batch's keys,
+  values and raw indexer keys; pool the completed groups; select per token (one pass over
+  the batch's tokens); attend over the selected cells. That keeps the order of llama.cpp's
+  graph, so a token sees the groups that earlier tokens of the same batch completed. Dense
+  layers are unchanged.
+- **The same bits below the budget.** Cells are visited in position order. When every cell is
+  chosen, the selected list is `0..=p` and the sums are taken in today's order, so outputs
+  below 2,052 tokens stay bit for bit what they are today. A test checks this against
+  today's dense path.
+- **No allocation per token.** Every buffer is sized when the backend is built: per thread,
+  scores for `max_context / 4` pools; per batch token, up to `top_k + 3` chosen cells. The
+  attention scratch shrinks from `max_context` to `top_k + 3` scores per head for indexed
+  layers. The zero-allocation tests cover a run past the budget.
+- `qwen4.rs` `check_context`: the refusal above `top_k` is removed. Contexts up to the file's
+  trained length (1,048,576) are accepted; the memory for them is the KV budget's concern, as
+  for any model.
+- **Unverified, to confirm in llama.cpp's `build_rope` before the code:** that the indexer's
+  queries and pooled keys use the same rotation as attention (IMRoPE on 64 of their
+  dimensions, base 1e7). Part C would catch it, but I check it first.
+
+**C. Parity with llama.cpp at small scale (no real model).**
+
+- A second tiny Qwen4 fixture with `top_k` 16 and pools of 4, so selection starts at 20
+  tokens. llama.cpp runs it with `scripts/llamacpp-logits.c`, as for stage 4, and its logits
+  are committed (`tests/fixtures/qwen4-sparse-llamacpp.f32`) so CI needs no llama.cpp.
+- The schedule covers:
+  - prompts of 19, 20, 21 and 200 tokens (the edges, and well past them);
+  - the same 200 tokens prefilled in one batch, in chunks of 7 and of 64, and token by token;
+  - two sequences in one batch.
+- **Done when:**
+  - every logit is within the tolerance stage 4 used;
+  - the harness reports no tie at a selection boundary, and the fixture's seed is chosen so
+    that there is none (a tie would make llama.cpp's choice, not ours, the question);
+  - the existing tiny fixture (`top_k` 128) and the 160-case logits recording still match bit
+    for bit.
+- **Mutations** (the usual script): the tail length, the visibility of the token's own pool,
+  the ReLU, the scale, the pool's rotation position, the tie rule, and the norm before the mean.
+  Each must fail a test.
+
+**D. Serving long contexts (general, small).**
+
+- `vortex serve` with Qwen4 accepts `--context` above 2,048. Its default of 4,096 now works
+  without `--context 2048`.
+- A scheduler test runs a recurrent-state model past the budget through preemption and
+  recompute. A preempted sequence restarts from position 0, so its pools are rebuilt.
+- `/metrics` and `vortex serve`'s description show the indexer bytes in the KV figures.
+
+**E. The real Qwen4 on the CPU, past the budget (needs the owner's word, as in stage 5).**
+
+- llama.cpp with `--no-repack` (stage 5 part E found that repacking filled swap) and vortex,
+  greedy, on prompts of about 2,000 tokens (dense, the control), 2,100 (just past the budget)
+  and 8,000 tokens. The text is the repository's own docs, so nothing outside it is needed.
+- **Per-step log-probabilities**, compared as in stage 5 (`scripts/steps-real-qwen4.py`): the
+  token chosen and the drift at each step. The 8,000-token prompt also hides one fact near
+  its start and asks for it at the end, to show that selection finds it.
+- **Cost:** a memory and swap check before each run. Prefill speed on the CPU at these lengths
+  has not been measured; I time the 2,000-token prompt first and report before the longer
+  runs.
+
+**Out of scope.** The GPUs (stage 7, refusing Qwen4 by name as now); speed beyond not
+regressing dense models (stage 8); the dropped `</think>` (stage 10).
+
+**Order and gates.** A, then B with C's fixture built alongside, then D. Each part ends with
+fmt, clippy and the workspace tests; B and C also with the logits recording and the mutation
+script. Then E, only on the owner's word. Nothing is pushed without both local CI scripts and
+the owner's word.
+
 ### Stage 7: the new blocks on Metal, then Vulkan
 
 - **One kernel set per block,** for every block above that the GPUs lack, and Q5_K and IQ4_NL

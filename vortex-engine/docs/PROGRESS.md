@@ -10,6 +10,14 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-14, stage 6 outline written, waiting for the owner's approval (no code).**
+  - Branch `claude/vortex-stage6-sparse`, made from 17e2eaf (the stage 5 branch plus its
+    unpushed push-record commit). The outline is MODEL_SUPPORT_PLAN.md, "Stage 6 outline":
+    parts A (indexer keys in the KV blocks), B (selection and sparse attention on the CPU),
+    C (parity with llama.cpp on a tiny model with `top_k` 16), D (serving long contexts) and E
+    (the real Qwen4 past 2,048 tokens, which needs the owner's word).
+  - Next: the owner's answer on the outline. Nothing is built before it.
+
 - **2026-12-14, model support stage 5 parts A to D done and committed locally, not pushed.**
   - Branch `claude/vortex-stage5-serve` in the worktree `kind-easley-68624b`: 5a9e489 (A,
     Q5_K and IQ4_NL on the CPU), 7809280 (B, the tokenizer from the GGUF's vocabulary),
