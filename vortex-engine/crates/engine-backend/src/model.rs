@@ -13,10 +13,15 @@
 //! blocks that exist, and a new kind of block is a new variant here that every backend must
 //! then handle or refuse by name (the compiler sees to that).
 //!
-//! Two sources are understood: a GGUF file (llama.cpp's tensor names) and a single safetensors
-//! file with its `config.json` (Hugging Face's names). Matrices stay in the memory-mapped file
-//! and are described by [`Matrix`]; the small one-dimensional tensors (norm weights and biases)
-//! are decoded into `f32` vectors when the model is opened.
+//! Two sources are understood: a GGUF file or split set of files (llama.cpp's tensor names)
+//! and a single safetensors file with its `config.json` (Hugging Face's names). Matrices stay
+//! in the memory-mapped files and are described by [`Matrix`], which names the file of a split
+//! set it is in; the small one-dimensional tensors (norm weights and biases) are decoded into
+//! `f32` vectors when the model is opened.
+//!
+//! A matrix outside the first file of a split set is read by the CPU backend. The GPU backends
+//! address weights in the first file and refuse such a model by name
+//! ([`cpu_only`](ModelWeights::cpu_only); stage 7 of docs/MODEL_SUPPORT_PLAN.md).
 //!
 //! # What is refused, by name
 //!
@@ -28,7 +33,7 @@
 //!   `rope_freqs.weight` (Llama-3.1 frequency factors), a `rope.scaling.type` other than `none`,
 //!   or a `rope.dimension_count` that is not the head dimension (Qwen4 excepted: it turns part
 //!   of each head, by design).
-//! - A model split over several safetensors files, or a split GGUF set.
+//! - A model split over several safetensors files.
 //! - Qwen4: a safetensors file (its recipe reads GGUF names), or the converters' merged
 //!   `ffn_gate_up_exps` (not read yet). Its multi-token-prediction layers are not run. Which
 //!   contexts a backend accepts for it, and that it needs state slots, is the backend's to
@@ -64,7 +69,9 @@ pub struct Matrix {
     pub dtype: Dtype,
     pub rows: usize,
     pub cols: usize,
-    /// Absolute offset of the first byte in the file.
+    /// Which file of a split GGUF set holds it, from 0; 0 for a model in one file.
+    pub part: u32,
+    /// Absolute offset of the first byte in that file.
     pub offset: usize,
     /// Bytes one row occupies.
     pub row_bytes: usize,
@@ -360,11 +367,16 @@ impl Source {
         }
     }
 
-    fn bytes(&self) -> &[u8] {
-        match self {
-            Source::Gguf(f) => f.as_bytes(),
-            Source::Safetensors(f) => f.as_bytes(),
-        }
+    /// The mapped file `part` of the model: of a split GGUF set, or 0 for one file.
+    ///
+    /// # Panics
+    /// If there is no such file. Every [`Matrix`] names one of the model's own.
+    fn part_bytes(&self, part: u32) -> &[u8] {
+        let bytes = match self {
+            Source::Gguf(f) => f.part_bytes(part as usize),
+            Source::Safetensors(f) => (part == 0).then(|| f.as_bytes()),
+        };
+        bytes.unwrap_or_else(|| panic!("the model has no file {part}"))
     }
 
     pub(crate) fn format(&self) -> &'static str {
@@ -417,17 +429,6 @@ impl ModelWeights {
     pub fn from_gguf(file: GgufFile) -> Result<ModelWeights> {
         let config = ModelConfig::from_gguf(&file)?;
         let arch = config.arch.id();
-        // Every backend addresses a matrix as an offset into one mapped file
-        // (`Matrix::offset`, `file_bytes`), so a model whose tensors are spread over several
-        // files is refused here rather than read from the wrong file.
-        if file.part_count() > 1 {
-            return Err(EngineError::Unsupported(format!(
-                "{} is a split GGUF set of {} files; the reader opens it, but the backends \
-                 address weights in one file and do not run split sets yet",
-                file.path().display(),
-                file.part_count()
-            )));
-        }
         if file.has_tensor("rope_freqs.weight") {
             return Err(EngineError::Unsupported(
                 "the model has `rope_freqs.weight` (rotary frequency factors, as Llama-3.1 \
@@ -564,14 +565,15 @@ impl ModelWeights {
         &self.output
     }
 
-    /// The whole memory-mapped file. [`Matrix::offset`] indexes it.
+    /// The whole memory-mapped first file (the only one, unless the model is a split GGUF
+    /// set). [`Matrix::offset`] indexes it for a matrix whose [`part`](Matrix::part) is 0.
     pub fn file_bytes(&self) -> &[u8] {
-        self.source.bytes()
+        self.source.part_bytes(0)
     }
 
-    /// The bytes of a matrix.
+    /// The bytes of a matrix, from whichever file holds it.
     pub fn matrix_bytes(&self, m: &Matrix) -> &[u8] {
-        &self.source.bytes()[m.offset..m.offset + m.len_bytes()]
+        &self.source.part_bytes(m.part)[m.offset..m.offset + m.len_bytes()]
     }
 
     /// The bytes of one row of a matrix.
@@ -581,12 +583,16 @@ impl ModelWeights {
     pub fn row_bytes(&self, m: &Matrix, row: usize) -> &[u8] {
         assert!(row < m.rows, "row {row} of a matrix with {} rows", m.rows);
         let start = m.offset + row * m.row_bytes;
-        &self.source.bytes()[start..start + m.row_bytes]
+        &self.source.part_bytes(m.part)[start..start + m.row_bytes]
     }
 
     /// What about this model only the CPU backend runs so far, if anything. The GPU backends
     /// refuse such a model with this reason (docs/MODEL_SUPPORT_PLAN.md, stage 7).
     pub fn cpu_only(&self) -> Option<&'static str> {
+        // The GPU backends wrap or upload weights from the first file only.
+        if self.matrices().any(|m| m.part > 0) {
+            return Some("matrices in a later file of a split GGUF set");
+        }
         if let Residual::Hyper { .. } = self.residual {
             return Some("hyper-connections");
         }
@@ -672,6 +678,7 @@ pub(crate) fn matrix(source: &Source, name: &str, rows: usize, cols: usize) -> R
         dtype: t.dtype,
         rows,
         cols,
+        part: t.part,
         offset: t.file_offset as usize,
         row_bytes,
     })
@@ -699,6 +706,7 @@ pub(crate) fn matrices(
             dtype: t.dtype,
             rows,
             cols,
+            part: t.part,
             offset: t.file_offset as usize + e * rows * row_bytes,
             row_bytes,
         })

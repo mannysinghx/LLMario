@@ -627,12 +627,12 @@ fn inspect_a_split_qwen4_set() {
         "n-gram embeddings (PLE) in layer 1: 4 heads of 8",
         "per_layer_token_embd.weight",
         "part 2 at byte ",
-        // The configuration is now run, but not yet from a split set (stage 5).
-        "runs: no: unsupported: ",
-        "is a split GGUF set of 2 files",
+        // Split sets are run (stage 5); this one is a sketch without every tensor.
+        "runs: no: invalid GGUF file: tensor `token_embd.weight` is missing",
     ] {
         assert!(stdout.contains(want), "no `{want}` in:\n{stdout}");
     }
+    assert!(!stdout.contains("split GGUF set"), "{stdout}");
 
     // The second part alone is refused, naming the first.
     let second = dir.path().join("Tiny-Qwen4-00002-of-00002.gguf");

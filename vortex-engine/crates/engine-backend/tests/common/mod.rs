@@ -1461,3 +1461,147 @@ pub fn fresh_logits(
         .expect("logits")
         .to_vec()
 }
+
+// ---------------------------------------------------------------------------------------------
+// Split sets
+// ---------------------------------------------------------------------------------------------
+
+/// A GGUF file cut into a split set the way `llama-gguf-split` lays one out: the first part
+/// keeps the whole metadata, and every part has `split.no` and `split.count` (`u16`) and
+/// `split.tensors.count` (`i32`). Tensor `i` (in the file's order) goes to part
+/// `part_of(i, name)`. The parts are `model-0000k-of-0000n.gguf` in a temporary directory.
+pub struct SplitSet {
+    pub first: PathBuf,
+    pub parts: usize,
+    _dir: TempDir,
+}
+
+fn read_u32(b: &[u8], at: &mut usize) -> u32 {
+    let v = u32::from_le_bytes(b[*at..*at + 4].try_into().unwrap());
+    *at += 4;
+    v
+}
+
+fn read_u64(b: &[u8], at: &mut usize) -> u64 {
+    let v = u64::from_le_bytes(b[*at..*at + 8].try_into().unwrap());
+    *at += 8;
+    v
+}
+
+fn skip_str(b: &[u8], at: &mut usize) -> String {
+    let n = read_u64(b, at) as usize;
+    let s = String::from_utf8(b[*at..*at + n].to_vec()).unwrap();
+    *at += n;
+    s
+}
+
+/// Skips one GGUF metadata value of type `kind`.
+fn skip_value(b: &[u8], at: &mut usize, kind: u32) {
+    match kind {
+        0 | 1 | 7 => *at += 1,
+        2 | 3 => *at += 2,
+        4..=6 => *at += 4,
+        10..=12 => *at += 8,
+        8 => {
+            skip_str(b, at);
+        }
+        9 => {
+            let inner = read_u32(b, at);
+            for _ in 0..read_u64(b, at) {
+                skip_value(b, at, inner);
+            }
+        }
+        _ => panic!("GGUF value type {kind}"),
+    }
+}
+
+pub fn split_gguf(path: &Path, parts: usize, part_of: impl Fn(usize, &str) -> usize) -> SplitSet {
+    let bytes = std::fs::read(path).expect("read the model");
+    let file = engine_weights::GgufFile::open(path).expect("open the model");
+    let mut at = 8;
+    let n_tensors = read_u64(&bytes, &mut at) as usize;
+    let n_kv = read_u64(&bytes, &mut at);
+    let kv_start = at;
+    let mut alignment = 32u64;
+    for _ in 0..n_kv {
+        let key = skip_str(&bytes, &mut at);
+        let kind = read_u32(&bytes, &mut at);
+        if key == "general.alignment" {
+            alignment = u64::from(read_u32(&bytes, &mut { at }));
+        }
+        assert!(!key.starts_with("split."), "the model is already split");
+        skip_value(&bytes, &mut at, kind);
+    }
+    let kv = &bytes[kv_start..at];
+    // Each tensor's information as it is written (name, dimensions, type), less its offset.
+    let mut infos: Vec<(String, Vec<u8>)> = Vec::with_capacity(n_tensors);
+    for _ in 0..n_tensors {
+        let start = at;
+        let name = skip_str(&bytes, &mut at);
+        let dims = read_u32(&bytes, &mut at);
+        at += 8 * dims as usize + 4;
+        infos.push((name, bytes[start..at].to_vec()));
+        at += 8;
+    }
+    let dir = tempfile::tempdir().expect("create a temporary directory");
+    let name = |k: usize| {
+        dir.path()
+            .join(format!("model-{:05}-of-{parts:05}.gguf", k + 1))
+    };
+    let split_kv = |out: &mut Vec<u8>, k: usize| {
+        for (key, kind, value) in [
+            ("split.no", 2u32, (k as u64).to_le_bytes()[..2].to_vec()),
+            ("split.count", 2, (parts as u64).to_le_bytes()[..2].to_vec()),
+            (
+                "split.tensors.count",
+                5,
+                (n_tensors as u64).to_le_bytes()[..4].to_vec(),
+            ),
+        ] {
+            put_str(out, key);
+            out.extend_from_slice(&kind.to_le_bytes());
+            out.extend_from_slice(&value);
+        }
+    };
+    for k in 0..parts {
+        let mine: Vec<&(String, Vec<u8>)> = infos
+            .iter()
+            .enumerate()
+            .filter(|(i, (name, _))| part_of(*i, name) == k)
+            .map(|(_, t)| t)
+            .collect();
+        // Later parts carry no `general.alignment`, so they use the default.
+        let align = if k == 0 { alignment } else { 32 } as usize;
+        let mut out = b"GGUF".to_vec();
+        out.extend_from_slice(&3u32.to_le_bytes());
+        out.extend_from_slice(&(mine.len() as u64).to_le_bytes());
+        let kvs = if k == 0 { n_kv + 3 } else { 3 };
+        out.extend_from_slice(&kvs.to_le_bytes());
+        if k == 0 {
+            out.extend_from_slice(kv);
+        }
+        split_kv(&mut out, k);
+        let mut next = 0usize;
+        let mut placed = Vec::with_capacity(mine.len());
+        for (name, info) in &mine {
+            let data = file.tensor(name).expect("a tensor of the model").data;
+            let offset = next.next_multiple_of(align);
+            next = offset + data.len();
+            out.extend_from_slice(info);
+            out.extend_from_slice(&(offset as u64).to_le_bytes());
+            placed.push((offset, data));
+        }
+        let data_start = out.len().next_multiple_of(align);
+        out.resize(data_start, 0);
+        for (offset, data) in placed {
+            out.resize(data_start + offset, 0);
+            out.extend_from_slice(data);
+        }
+        std::fs::write(name(k), out).expect("write a part");
+    }
+    SplitSet {
+        first: name(0),
+        parts,
+        _dir: dir,
+    }
+}
