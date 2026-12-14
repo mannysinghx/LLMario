@@ -358,10 +358,17 @@ The engine CI script runs before any push, and the push is proposed once, for ap
     nothing (`zero_alloc.rs`, 1 and 4 threads). 15 new mutations (270 to 284) all caught. The
     160-case logits recording matches stage 2 bit for bit, and speed on Qwen2.5 is unchanged
     (paired runs, stage 4 over stage 2 median time: CPU 1.002, Metal 0.998).
-- **Found for stage 5 (owner decides):** the real file's 65 Q5_K and 2 IQ4_NL tensors are
+- **Found for stage 5:** the real file's 65 Q5_K and 2 IQ4_NL tensors are
   decoded since stage 1 but are not matrix formats on the CPU (`SUPPORTED_WEIGHT_DTYPES` in
   `dequant.rs`; `vortex inspect` says "no backend runs it as a matrix"). Stage 5's real-model
   run needs them in the CPU matrix kernels; the plan lists them for the GPUs only (stage 7).
+  The Q5_K tensors (9.4 GB) are multiplied: attention, shared expert, hyper-connection
+  matrices and all experts of 17 layers. The IQ4_NL tensors (11.8 GB) are the two embedding
+  tables (`token_embd`, `per_layer_token_embd`), which are only looked up, never multiplied.
+  **Decided (owner, 2026-12-14, "Yes, option 1"):** both are added to the CPU in stage 5 (see
+  "CPU formats" there). Rejected: waiting for stage 7 (no real-model run until then),
+  converting Q5_K at load (about 5 GB more resident memory, against the ≤16 GB goal), and a
+  different download of the model.
 
 ### Stage 5: serve it (most of this is general)
 
@@ -374,6 +381,11 @@ The engine CI script runs before any push, and the push is proposed once, for ap
   It is checked against `llama-tokenize` on a fixed text set: code, CJK, emoji and special
   tokens.
 - **Chat template.** Qwen4's is added as a built-in template (see decision 3).
+- **CPU formats (owner's decision, end of stage 4).** Q5_K joins the CPU matrix kernels
+  (scalar, NEON and AVX, checked against hand-built blocks and llama.cpp like Q4_K and Q6_K).
+  Tables that are only looked up (`token_embd`, `per_layer_token_embd`) accept any format
+  `dequantize_row` decodes, IQ4_NL included, instead of the matrix check. The format check
+  becomes per backend: Metal and Vulkan keep refusing Q5_K by name until stage 7.
 - **The real Qwen4, on the CPU.** Greedy output is compared with `llama-completion` on a few
   fixed prompts. This maps 36 GB on the 64 GB Mac, so I ask before each run and check memory
   and swap first.

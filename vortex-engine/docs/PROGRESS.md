@@ -24,13 +24,15 @@ existing engine under `crates/engine/`; two files were ported from it by copying
     `VORTEX_LLAMACPP_LOGITS=<binary> cargo test --release -p engine-backend --test
     llamacpp_parity -- --ignored --nocapture`; add `VORTEX_QWEN4_FIXTURE=write` to rewrite
     `tests/fixtures/qwen4-llamacpp.f32` (only after a deliberate change to the tiny model).
-  - Open for the owner: the real Qwen4's Q5_K and IQ4_NL tensors are not CPU matrix formats
-    yet, and stage 5 needs them (MODEL_SUPPORT_PLAN.md, end of stage 4).
+  - The real Qwen4's Q5_K and IQ4_NL tensors are not CPU formats yet. Decided by the owner
+    on 2026-12-14 ("Yes, option 1"): stage 5 adds Q5_K to the CPU matrix kernels and lets
+    the IQ4_NL embedding tables load for lookups (MODEL_SUPPORT_PLAN.md, stage 5,
+    "CPU formats").
   - Both local CI scripts passed on 44cd841 on 2026-12-14 (engine: macOS 416 and Linux 391
     passed, 0 failed, Vulkan tests run; repository: all six jobs). Pushed on the owner's word
     ("Yes, CI then push") as the new branch `claude/vortex-stage4-qwen4`, with this record
     commit (3540e34, the record of the stage 3 part B push, goes out with it).
-  - Next: stage 5 only when asked, after the owner decides on the Q5_K and IQ4_NL finding.
+  - Next: stage 5 (with the CPU formats) only when asked, starting with an outline.
 - **2026-12-13, model support stage 3 part B done and pushed (branch
   `claude/vortex-stage3-part-b`, made from ca0540c in the worktree `kind-easley-68624b`,
   whose `vortex-engine/target` links into `/Volumes/LLMarioBuild/kind-easley-68624b`).**
