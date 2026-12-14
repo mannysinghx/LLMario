@@ -39,6 +39,9 @@ pub(super) enum Kernel {
     DeltaRule,
     PleGate,
     PleConv,
+    IndexStoreRaw,
+    IndexPoolKeys,
+    IndexSelect,
     /// What the GPU does with half floats: run once when the kernels are compiled, and by
     /// this module's test.
     HalfSelftest,
@@ -62,7 +65,7 @@ pub(super) enum Kernel {
     GemmQ6K,
 }
 
-const KERNEL_NAMES: [&str; 39] = [
+const KERNEL_NAMES: [&str; 42] = [
     "fused_rmsnorm_residual",
     "rope_inplace",
     "kv_store",
@@ -83,6 +86,9 @@ const KERNEL_NAMES: [&str; 39] = [
     "delta_rule",
     "ple_gate",
     "ple_conv",
+    "index_store_raw",
+    "index_pool_keys",
+    "index_select",
     "half_selftest",
     "fused_dequant_gemv_f32",
     "fused_dequant_gemv_f16",
@@ -119,6 +125,7 @@ pub(super) const SHADER_SOURCE: &str = concat!(
     include_str!("../../../../shaders/metal/misc.metal"),
     include_str!("../../../../shaders/metal/moe.metal"),
     include_str!("../../../../shaders/metal/qwen4.metal"),
+    include_str!("../../../../shaders/metal/sparse.metal"),
 );
 
 pub(super) fn fault(reason: String) -> EngineError {

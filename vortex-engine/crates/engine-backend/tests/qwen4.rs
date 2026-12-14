@@ -278,22 +278,17 @@ fn backends_refuse_what_they_cannot_run() {
         .unwrap();
     assert!(matches!(err, EngineError::Config(_)), "{err}");
 
-    // Metal runs Qwen4's blocks (stage 7 part D), and dense attention up to the indexer's
-    // budget; past it, sparse attention is named. Vulkan names what it does not run.
+    // Metal runs Qwen4's blocks (stage 7 part D), within the indexer's budget and past it.
+    // Vulkan names what it does not run.
     #[cfg(target_os = "macos")]
     {
         use engine_backend::metal::MetalBackend;
         assert!(MetalBackend::new(weights.clone(), options()).is_ok());
-        let err = MetalBackend::new(
-            weights.clone(),
-            BackendOptions {
-                max_context: TOP_K as usize + POOL as usize,
-                ..options()
-            },
-        )
-        .err()
-        .expect("Metal refuses");
-        assert!(err.to_string().contains("sparse attention"), "{err}");
+        let past = BackendOptions {
+            max_context: TOP_K as usize + POOL as usize,
+            ..options()
+        };
+        assert!(MetalBackend::new(weights.clone(), past).is_ok());
     }
     if std::env::var_os("VORTEX_VULKAN_LOADER").is_some() || cfg!(target_os = "linux") {
         let err = engine_backend::vulkan::VulkanBackend::new(weights.clone(), options())
@@ -625,5 +620,71 @@ fn sparse_chunks_and_threads_change_no_bit() {
     assert!(results[0].iter().all(|x| x.is_finite()));
     for (i, r) in results.iter().enumerate().skip(1) {
         assert!(r == &results[0], "run {i} differs");
+    }
+}
+
+/// Sparse attention on Metal (stage 7 part D3): the sparse fixture against llama.cpp's logits
+/// and the CPU's, with f32 keys; the same choices (200, none decided by a tie); with f16 keys
+/// against the CPU's; and chunks of a prompt past the budget change no bit.
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_sparse_attention_matches_llama_cpp_and_the_cpu() {
+    use engine_backend::metal::MetalBackend;
+    let bytes = std::fs::read(sparse_fixture_path()).expect("the committed fixture");
+    let want: Vec<f32> = bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let weights = Arc::new(write_qwen4(&Qwen4Spec::sparse()).open());
+    let metal = |opts: BackendOptions| {
+        let mut be = MetalBackend::new(weights.clone(), opts).unwrap();
+        let bytes = be.kv_layout().block_bytes();
+        be.alloc_kv_pool(SLOTS as usize, bytes).unwrap();
+        be
+    };
+    let worst = |a: &[f32], b: &[f32]| {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(x, y)| (x - y).abs())
+            .fold(0.0f32, f32::max)
+    };
+    for kv in [KvDtype::F32, KvDtype::F16] {
+        let opts = BackendOptions {
+            kv_dtype: kv,
+            ..sparse_options()
+        };
+        let mut be = metal(opts);
+        let got = sparse_engine(&mut be);
+        let mut cpu =
+            CpuBackend::with_threads(weights.clone(), opts, SimdLevel::best(), 4).unwrap();
+        let bytes = cpu.kv_layout().block_bytes();
+        cpu.alloc_kv_pool(SLOTS as usize, bytes).unwrap();
+        let reference = sparse_engine(&mut cpu);
+        let (vs_llama, vs_cpu) = (worst(&got, &want), worst(&got, &reference));
+        println!(
+            "Metal sparse, {kv:?} keys: largest logit difference {vs_llama:.2e} from llama.cpp, \
+             {vs_cpu:.2e} from the CPU; choices {:?}",
+            be.sparse_choices()
+        );
+        assert_eq!(be.sparse_choices(), cpu.sparse_choices());
+        assert_eq!(be.sparse_choices(), (200, 0));
+        assert!(vs_cpu <= 1e-4, "{kv:?}: {vs_cpu:e} from the CPU");
+        if kv == KvDtype::F32 {
+            assert!(vs_llama <= 1e-4, "{vs_llama:e} from llama.cpp");
+        }
+    }
+    let prompt = tokens(8, 150);
+    let stream = tokens(9, 12);
+    let mut results = Vec::new();
+    for chunk in [64, 7, 1, 13] {
+        let mut be = metal(sparse_options());
+        let mut driver = Driver::new(16, SLOTS);
+        let mut s = seq(1);
+        results.push(run(&mut be, &mut driver, &mut s, &prompt, chunk, &stream));
+    }
+    assert!(results[0].iter().all(|x| x.is_finite()));
+    for (i, r) in results.iter().enumerate().skip(1) {
+        assert!(r == &results[0], "chunking {i} differs");
     }
 }

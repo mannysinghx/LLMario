@@ -38,8 +38,41 @@ struct AttnParams {
     uint segs;          // segments a token has room for in `partial`
     uint combine_threads;  // paged_attention_combine: threads of one threadgroup
     uint combine_width;    // paged_attention_combine: threads of one SIMD group
+    uint sparse;           // 1: each token attends to the positions `lens` and `cells` name
+    uint cap;              // entries of a token's row of `cells`
     uint _pad;
 };
+
+// A token's positions, as sparse.metal lists them: with the top bit of its length set, every
+// position from 0; else the first entries of its row of `cells`.
+#define EVERY_POSITION 0x80000000u
+
+struct Context {
+    uint len;
+    bool every;
+    device const uint *cells;
+};
+
+static inline Context token_context(
+    constant AttnParams &p, uint token, device const uint *positions,
+    device const uint *cells, device const uint *lens)
+{
+    Context c;
+    if (p.sparse != 0u) {
+        uint len = lens[token];
+        c.every = (len & EVERY_POSITION) != 0u;
+        c.len = len & ~EVERY_POSITION;
+    } else {
+        c.every = true;
+        c.len = positions[token] + 1u;
+    }
+    c.cells = cells + ulong(token) * p.cap;
+    return c;
+}
+
+static inline uint cell_at(Context c, uint j) {
+    return c.every ? j : c.cells[j];
+}
 
 // q . key over `n` elements, four at a time. The pool's elements are aligned for their type,
 // and so is every head: offsets in a block are multiples of the element size.
@@ -90,13 +123,16 @@ kernel void paged_attention_v2(
     device const uint *positions [[buffer(4)]],
     device const uint *table_offsets [[buffer(5)]],
     device const uint *block_tables [[buffer(6)]],
+    device const uint *cells [[buffer(7)]],
+    device const uint *lens [[buffer(8)]],
     uint3 group [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]])
 {
     uint seg = group.x;
     uint head = group.y;
     uint token = p.first_token + group.z;
-    uint context = positions[token] + 1u;
+    Context ctx = token_context(p, token, positions, cells, lens);
+    uint context = ctx.len;
     uint first = seg * SEGMENT;
     if (first >= context) {
         // Nothing of this token's context is in the segment; the combine step does not read it.
@@ -114,8 +150,9 @@ kernel void paged_attention_v2(
     // 1. Scores, and the largest of them.
     float m = -INFINITY;
     for (uint j = first + lane; j < last; j += p.width) {
-        ulong at = ulong(table[j / p.block_tokens]) * p.slot_bytes
-            + ulong(j % p.block_tokens) * p.token_bytes + head_offset;
+        uint c = cell_at(ctx, j);
+        ulong at = ulong(table[c / p.block_tokens]) * p.slot_bytes
+            + ulong(c % p.block_tokens) * p.token_bytes + head_offset;
         float score = dot_key(qh, pool + at + p.key_base, p.head_dim, p.f16) * p.scale;
         weights[j - first] = score;
         m = max(m, score);
@@ -138,7 +175,22 @@ kernel void paged_attention_v2(
         dst[0] = m;
         dst[1] = s;
     }
-    // 3. Values, a block of the pool at a time.
+    // 3. Values, a block of the pool at a time; for chosen positions, one at a time.
+    if (!ctx.every) {
+        for (uint d = lane; d < p.head_dim; d += p.width) {
+            float acc = 0.0f;
+            for (uint j = first; j < last; j++) {
+                uint c = cell_at(ctx, j);
+                ulong at = ulong(table[c / p.block_tokens]) * p.slot_bytes
+                    + ulong(c % p.block_tokens) * p.token_bytes + head_offset + p.value_base;
+                float v = p.f16 != 0u ? float(((device const half *)(pool + at))[d])
+                                      : ((device const float *)(pool + at))[d];
+                acc += weights[j - first] * v;
+            }
+            dst[2u + d] = acc;
+        }
+        return;
+    }
     for (uint d = lane; d < p.head_dim; d += p.width) {
         float acc = 0.0f;
         for (uint j = first; j < last;) {
@@ -196,6 +248,8 @@ kernel void paged_attention_combine(
     device const float *partial [[buffer(1)]],
     device float *out [[buffer(2)]],
     device const uint *positions [[buffer(3)]],
+    device const uint *cells [[buffer(4)]],
+    device const uint *lens [[buffer(5)]],
     uint3 group [[threadgroup_position_in_grid]],
     ushort thread_id [[thread_index_in_threadgroup]],
     ushort lane [[thread_index_in_simdgroup]])
@@ -203,7 +257,7 @@ kernel void paged_attention_combine(
     threadgroup float worth[COMBINE_STRIP];
     uint head = group.x;
     uint token = p.first_token + group.y;
-    uint context = positions[token] + 1u;
+    uint context = token_context(p, token, positions, cells, lens).len;
     uint segs = (context + SEGMENT - 1u) / SEGMENT;
     uint stride = p.head_dim + 2u;
     device const float *base = partial + (ulong(group.y) * p.heads + head) * p.segs * stride;

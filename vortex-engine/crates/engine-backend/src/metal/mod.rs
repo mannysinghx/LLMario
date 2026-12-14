@@ -56,8 +56,8 @@ use crate::batch::{check_batch, check_slot};
 use crate::dequant::dequantize_row;
 use crate::kv::{HostKvStore, KvDtype, KvLayout, SharedPool};
 use crate::model::{
-    Connect, DeltaNetBlock, FeedForward, Head, HyperMix, Inject, Matrix, Mixer, ModelWeights,
-    MoeBlock, Pair, PleBlock, Residual, RopePairing, SwiGluBlock,
+    Connect, DeltaNetBlock, FeedForward, Head, HyperMix, IndexerBlock, Inject, Matrix, Mixer,
+    ModelWeights, MoeBlock, Pair, PleBlock, Residual, RopePairing, SwiGluBlock,
 };
 use crate::rope::{imrope_text_table, rope_table};
 use crate::segments::{PARTIAL_SLOTS_PER_TOKEN, SEGMENT, attention_call};
@@ -266,6 +266,33 @@ struct AttnParams {
     segs: u32,
     combine_threads: u32,
     combine_width: u32,
+    /// 1: each token attends to the positions its indexer chose (`cells` and `lens`).
+    sparse: u32,
+    cap: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct IndexParams {
+    slot_bytes: u64,
+    raw_base: u64,
+    pool_base: u64,
+    key_bytes: u32,
+    dim: u32,
+    heads: u32,
+    pool: u32,
+    best: u32,
+    block_tokens: u32,
+    f16: u32,
+    tokens: u32,
+    rope_dims: u32,
+    cap: u32,
+    max_groups: u32,
+    threads: u32,
+    eps: f32,
+    scale: f32,
+    k_norm_offset: u32,
     _pad: u32,
 }
 
@@ -290,7 +317,8 @@ const _: () = assert!(size_of::<PleParams>() == 48);
 const _: () = assert!(size_of::<RopeParams>() == 32);
 const _: () = assert!(size_of::<GemvParams>() == 56);
 const _: () = assert!(size_of::<MoeParams>() == 32);
-const _: () = assert!(size_of::<AttnParams>() == 80);
+const _: () = assert!(size_of::<AttnParams>() == 88);
+const _: () = assert!(size_of::<IndexParams>() == 88);
 const _: () = assert!(size_of::<KvStoreParams>() == 48);
 
 fn gemv_kernel(dtype: Dtype) -> Result<Kernel> {
@@ -362,6 +390,8 @@ enum MixerVectors {
         /// Per-head norm weights of the queries and keys, if the block has them.
         q_norm: Option<u32>,
         k_norm: Option<u32>,
+        /// The indexer's query and key norm weights, if the block has one.
+        index: Option<(u32, u32)>,
     },
     /// The delta net's convolution taps, `dt_bias`, `A` and output norm.
     DeltaNet {
@@ -559,6 +589,17 @@ struct Buffers {
     ple_query: Buf,
     gated: Buf,
     normalized: Buf,
+    /// Sparse attention (one float each without it): the indexer's queries and keys, a pooled
+    /// key being made, each token's group scores and choices, its chosen positions and their
+    /// count, and two counters (choices made, and those a tie decided).
+    idx_q: Buf,
+    idx_k: Buf,
+    idx_scratch: Buf,
+    scores: Buf,
+    chosen: Buf,
+    cells: Buf,
+    lens: Buf,
+    counters: Buf,
 }
 
 pub struct MetalBackend {
@@ -579,6 +620,11 @@ pub struct MetalBackend {
     qwen4: Option<Qwen4Dims>,
     book: Option<SlotBook>,
     ple_rows: Vec<u32>,
+    /// Whether the indexer chooses (a context past its budget), the entries of a token's row
+    /// of chosen positions, and of its row of group scores.
+    sparse: bool,
+    index_cap: usize,
+    max_groups: usize,
     /// Entries `block_tables` has room for.
     table_capacity: usize,
     /// (token, segment) pairs `bufs.partial` has room for.
@@ -629,20 +675,31 @@ impl MetalBackend {
                     "a model that mixes hyper-connections with a single residual stream".to_owned(),
                 ));
             }
-            // Up to the indexer's budget every position is chosen, in order: the dense
-            // attention of the same weights, to the bit (tests/qwen4.rs). Past it the choice
-            // is stage 7's sparse attention kernels.
-            if let Mixer::Attention(a) = &layer.mixer
-                && let Some(x) = &a.indexer
-                && opts.max_context / x.pool > x.top_k / x.pool
-            {
-                return Err(EngineError::Unsupported(format!(
-                    "sparse attention past the indexer's budget ({} positions, a context of {} \
-                     was asked for), which the Metal backend does not run yet",
-                    x.top_k, opts.max_context
-                )));
-            }
         }
+        // Up to the indexer's budget every position is chosen, in order: the dense attention
+        // of the same weights, to the bit (tests/qwen4.rs), which is what runs. Past it, the
+        // indexer's kernels choose (`sparse.metal`).
+        let indexers = || {
+            weights.layers().iter().filter_map(|l| match &l.mixer {
+                Mixer::Attention(a) => a.indexer.as_ref(),
+                Mixer::DeltaNet(_) => None,
+            })
+        };
+        let sparse = indexers().any(|x| opts.max_context / x.pool > x.top_k / x.pool);
+        // Each token's chosen positions, at most; the groups it can see, at most; the widest
+        // indexer query.
+        let (index_cap, max_groups, index_q, index_dim) = if sparse {
+            indexers().fold((1, 1, 1, 1), |(c, g, q, d), x| {
+                (
+                    c.max(opts.max_context.min(x.top_k + x.pool - 1)),
+                    g.max(opts.max_context / x.pool),
+                    q.max(x.heads * x.head_dim),
+                    d.max(x.head_dim),
+                )
+            })
+        } else {
+            (1, 1, 1, 1)
+        };
         if weights.layers().iter().filter(|l| l.ple.is_some()).count() > 1 {
             return Err(EngineError::Unsupported(
                 "n-gram embeddings in more than one layer; the Metal backend gathers one \
@@ -780,6 +837,10 @@ impl MetalBackend {
                         o_bias: bias(&mut put, &a.o_bias)?,
                         q_norm: bias(&mut put, &a.q_norm)?,
                         k_norm: bias(&mut put, &a.k_norm)?,
+                        index: match &a.indexer {
+                            Some(x) => Some((put(&x.q_norm)?, put(&x.k_norm)?)),
+                            None => None,
+                        },
                     }
                 }
                 Mixer::DeltaNet(d) => MixerVectors::DeltaNet {
@@ -911,7 +972,17 @@ impl MetalBackend {
             ple_query: floats(q4(t * ple_wide))?,
             gated: floats(q4(t * ple_wide))?,
             normalized: floats(q4(t * ple_wide))?,
+            idx_q: floats(t * index_q)?,
+            idx_k: floats(t * index_dim)?,
+            idx_scratch: floats(t * index_dim)?,
+            scores: floats(t * max_groups)?,
+            chosen: gpu.alloc(t * max_groups * 4)?,
+            cells: gpu.alloc(t * index_cap * 4)?,
+            lens: gpu.alloc(t * 4)?,
+            counters: gpu.alloc(8)?,
         };
+        // SAFETY: a new buffer nothing else refers to; no kernel is running.
+        unsafe { bufs.counters.view_mut::<u32>(2) }.fill(0);
         Ok(MetalBackend {
             pool_buf: None,
             weights_bufs,
@@ -926,6 +997,9 @@ impl MetalBackend {
             qwen4,
             book,
             ple_rows,
+            sparse,
+            index_cap,
+            max_groups,
             table_capacity,
             partial_slots,
             gemv_threads: most_threads,
@@ -1086,6 +1160,133 @@ impl MetalBackend {
     }
 
     /// Encodes the whole forward pass of a checked batch whose host-side inputs are in place.
+    /// Sparse attention's choice for every token of the batch (cpu/sparse.rs, steps 1 to 5):
+    /// the raw keys and the pooled keys of the groups the batch completes go into the pool,
+    /// and each token's chosen positions into `cells` and `lens`.
+    #[allow(clippy::too_many_arguments)]
+    fn index_select(
+        &self,
+        pass: &Pass<'_>,
+        x: &IndexerBlock,
+        rope_dims: usize,
+        q_norm: u32,
+        k_norm: u32,
+        t: usize,
+        pool_buf: &Buf,
+    ) -> Result<()> {
+        let b = &self.bufs;
+        let layout = &self.layout;
+        let il = x.index_layer as usize;
+        let threads = self.gpu.max_group(Kernel::IndexSelect).min(256);
+        let params = IndexParams {
+            slot_bytes: self.pool()?.slot_bytes() as u64,
+            raw_base: layout.index_raw_offset(il, 0) as u64,
+            pool_base: layout.index_pool_offset(il, 0) as u64,
+            key_bytes: layout.index_key_bytes() as u32,
+            dim: x.head_dim as u32,
+            heads: x.heads as u32,
+            pool: x.pool as u32,
+            best: (x.top_k / x.pool) as u32,
+            block_tokens: layout.block_tokens,
+            f16: u32::from(layout.dtype == KvDtype::F16),
+            tokens: t as u32,
+            rope_dims: rope_dims as u32,
+            cap: self.index_cap as u32,
+            max_groups: self.max_groups as u32,
+            threads: threads as u32,
+            eps: self.weights.config().rms_norm_eps,
+            scale: 1.0 / (x.head_dim as f32).sqrt(),
+            k_norm_offset: k_norm,
+            _pad: 0,
+        };
+        self.gemv(pass, &x.k, &b.n, &b.idx_k, None, t)?;
+        self.gemv(pass, &x.q, &b.n, &b.idx_q, None, t)?;
+        // 1. Raw keys, as they are.
+        pass.run(
+            Kernel::IndexStoreRaw,
+            &params,
+            &[(&b.idx_k, 0), (pool_buf, 0), (&b.slot_mapping, 0)],
+            Grid::Threads(x.head_dim, t, 1),
+        );
+        // 3. Queries, normed and turned (half-split, the first `rope_dims` dimensions).
+        let width = self.gpu.width(Kernel::Norm);
+        let groups = norm_groups_for(x.head_dim, width, self.gpu.max_group(Kernel::Norm));
+        let norm = NormParams {
+            hidden: x.head_dim as u32,
+            src_first: 0,
+            dst_first: 0,
+            has_delta: 0,
+            threads: (groups * width) as u32,
+            weight_offset: q_norm,
+            eps: self.weights.config().rms_norm_eps,
+            groups: groups as u32,
+            weight_rows: 1,
+        };
+        pass.run(
+            Kernel::Norm,
+            &norm,
+            &[(&b.idx_q, 0), (&b.idx_q, 0), (&b.idx_q, 0), (&b.vectors, 0)],
+            Grid::Sized(groups * width, t * x.heads, 1, 1),
+        );
+        let rope = RopeParams {
+            heads: x.heads as u32,
+            head_dim: x.head_dim as u32,
+            half_split: 1,
+            tokens: t as u32,
+            rope_dims: rope_dims as u32,
+            _pad: [0; 3],
+        };
+        pass.run(
+            Kernel::Rope,
+            &rope,
+            &[(&b.idx_q, 0), (&b.rope, 0), (&b.positions, 0)],
+            Grid::Threads(rope_dims / 2, x.heads, t),
+        );
+        // 2. The pooled keys of the groups the batch completes.
+        pass.run(
+            Kernel::IndexPoolKeys,
+            &params,
+            &[
+                (pool_buf, 0),
+                (&b.positions, 0),
+                (&b.table_offsets, 0),
+                (&b.block_tables, 0),
+                (&b.rope, 0),
+                (&b.vectors, 0),
+                (&b.idx_scratch, 0),
+            ],
+            Grid::Threads(t, 1, 1),
+        );
+        // 4 and 5. Scores and choices.
+        pass.run(
+            Kernel::IndexSelect,
+            &params,
+            &[
+                (&b.idx_q, 0),
+                (pool_buf, 0),
+                (&b.positions, 0),
+                (&b.table_offsets, 0),
+                (&b.block_tables, 0),
+                (&b.scores, 0),
+                (&b.chosen, 0),
+                (&b.cells, 0),
+                (&b.lens, 0),
+                (&b.counters, 0),
+            ],
+            Grid::Sized(threads, t, 1, 1),
+        );
+        Ok(())
+    }
+
+    /// How many choices sparse attention has made, and how many of them a tie decided (equal
+    /// scores on both sides of the budget, which llama.cpp breaks its own way), since the
+    /// backend was built.
+    pub fn sparse_choices(&self) -> (u64, u64) {
+        // SAFETY: no kernel is running between batches, and nothing else views the counters.
+        let c = unsafe { self.bufs.counters.view::<u32>(2) };
+        (u64::from(c[0]), u64::from(c[1]))
+    }
+
     /// The buffer of the file that holds `m`.
     fn weights_buf(&self, m: &Matrix) -> Result<&Buf> {
         self.weights_bufs
@@ -1625,6 +1826,7 @@ impl MetalBackend {
                         o_bias,
                         q_norm,
                         k_norm,
+                        index,
                     },
                 ) => {
                     let l = lw.kv_layer as usize;
@@ -1650,6 +1852,22 @@ impl MetalBackend {
                     rope(&b.q, heads, lw.rope_dims as u32);
                     rope(&b.k, kv_heads, lw.rope_dims as u32);
 
+                    // Sparse attention: the indexer chooses each token's positions.
+                    let sparse = match (&lw.indexer, index) {
+                        (Some(x), Some((q_norm, k_norm))) if self.sparse => {
+                            self.index_select(
+                                pass,
+                                x,
+                                lw.rope_dims,
+                                *q_norm,
+                                *k_norm,
+                                t,
+                                pool_buf,
+                            )?;
+                            true
+                        }
+                        _ => false,
+                    };
                     let (key_base, value_base) = (
                         layout.key_offset(l, 0) as u64,
                         layout.value_offset(l, 0) as u64,
@@ -1699,6 +1917,8 @@ impl MetalBackend {
                             segs,
                             combine_threads: self.combine_threads as u32,
                             combine_width: self.gpu.width(Kernel::AttentionCombine) as u32,
+                            sparse: u32::from(sparse),
+                            cap: self.index_cap as u32,
                             _pad: 0,
                         };
                         pass.run(
@@ -1711,13 +1931,21 @@ impl MetalBackend {
                                 (&b.positions, 0),
                                 (&b.table_offsets, 0),
                                 (&b.block_tables, 0),
+                                (&b.cells, 0),
+                                (&b.lens, 0),
                             ],
                             Grid::Groups(segs as usize, heads as usize, count),
                         );
                         pass.run(
                             Kernel::AttentionCombine,
                             &attention,
-                            &[(&b.partial, 0), (&b.attn, 0), (&b.positions, 0)],
+                            &[
+                                (&b.partial, 0),
+                                (&b.attn, 0),
+                                (&b.positions, 0),
+                                (&b.cells, 0),
+                                (&b.lens, 0),
+                            ],
                             Grid::Sized(self.combine_threads, heads as usize, count, 1),
                         );
                         first += count;
