@@ -10,6 +10,28 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-13, model support stage 3 part A done, committed locally, not pushed (branch
+  `claude/vortex-stage3-blocks`, made from d862b3a on the owner's word "create another branch
+  to start the next part").** What it adds, with proof, is in MODEL_SUPPORT_PLAN.md under
+  stage 3: the llama.cpp parity harness for any recipe, the norm moved out of the blocks
+  (`Connect`, `Head`), query and key norms, wider query heads, mixtures of experts on the CPU,
+  and the `qwen3`/`qwen3moe` recipes (GGUF only; Metal and Vulkan refuse them by name).
+  - Checks on the working tree: fmt and clippy `-D warnings` clean; `cargo test --workspace`
+    350 passed, 0 failed, 37 ignored; the logits recording matches stage 2 in all 160 cases;
+    the harness passes for llama, qwen2, qwen2-tied, qwen3 and qwen3moe (largest difference
+    3.6e-6); 12 new mutations (240 to 251) all caught; speed unchanged.
+  - The shared expert of the outline was left out (untestable until Qwen4's recipe, stage 4).
+  - How to rerun the harness: build `scripts/llamacpp-logits.c` as its header says, against
+    `/Volumes/ARGUS5/AIPROJECTS/llama.cpp-b13132` (its `build/` has the static libraries), then
+    `VORTEX_LLAMACPP_LOGITS=<binary> cargo test --release -p engine-backend --test
+    llamacpp_parity -- --ignored --nocapture`.
+  - The stage 2 logits recording used for the bit-identical check lives only in the session
+    scratchpad (229 MB); to redo the check, record on ae31230 and check on this branch
+    (`tests/logits_record.rs` says how).
+  - Not pushed: d862b3a (the stage 2 push record) and this commit. Both local CI scripts must
+    run on this commit before any push, which needs the owner's word.
+  - Next: stage 3 part B (partial rotation and IMRoPE, gated attention, the delta net,
+    hyper-connections, PLE), only when asked.
 - **2026-12-13, model support stage 2 done (branch `claude/vortex-model-support`).** Both
   local CI scripts passed on c426b5a (engine: macOS 376 and Linux 351 passed, 0 failed, Vulkan
   tests run; repository: all six jobs). Pushed on the owner's word ("Yes, CI then push") with

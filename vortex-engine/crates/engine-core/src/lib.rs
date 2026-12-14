@@ -11,7 +11,7 @@ pub mod qwen4;
 pub mod tokenizer;
 
 pub use align::{DIRECT_IO_ALIGN, align_down, align_up, ensure_direct_io_aligned, is_aligned};
-pub use arch::{GgufMetadata, ModelArch, ModelConfig};
+pub use arch::{GgufMetadata, ModelArch, ModelConfig, MoeConfig};
 pub use config::{EngineConfig, SpeculationConfig, Watermarks};
 pub use error::{EngineError, Result};
 pub use qwen4::{Qwen4Config, Qwen4Mixer};

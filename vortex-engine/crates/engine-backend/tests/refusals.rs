@@ -136,6 +136,81 @@ fn batch(rows: &[(u32, &[u32], &[u32], bool)]) -> ExecutionBatch {
 }
 
 #[test]
+fn qwen3_tensors_are_checked_by_name() {
+    let moe = TinySpec::small(ModelArch::Qwen3Moe, Dtype::F32);
+    // A missing expert tensor, a missing router and a missing head norm.
+    for name in [
+        "blk.1.ffn_down_exps.weight",
+        "blk.0.ffn_gate_inp.weight",
+        "blk.1.attn_k_norm.weight",
+    ] {
+        let text = open_error(
+            &moe,
+            GgufExtras {
+                omit: vec![name.into()],
+                ..GgufExtras::default()
+            },
+        );
+        assert!(text.contains(name) && text.contains("missing"), "{text}");
+    }
+    // An expert tensor of the wrong shape (one expert too few).
+    let text = open_error(
+        &moe,
+        GgufExtras {
+            omit: vec!["blk.0.ffn_up_exps.weight".into()],
+            tensors: vec![("blk.0.ffn_up_exps.weight".into(), vec![5, 32, 64])],
+            ..GgufExtras::default()
+        },
+    );
+    assert!(
+        text.contains("blk.0.ffn_up_exps.weight") && text.contains("[6, 32, 64]"),
+        "{text}"
+    );
+}
+
+/// Metal and Vulkan do not run Qwen 3's blocks yet, and say which and why rather than
+/// computing something else.
+#[test]
+fn gpu_backends_refuse_qwen3_blocks_by_name() {
+    let opts = options();
+    for (arch, what) in [
+        (ModelArch::Qwen3, "query heads whose total width"),
+        (ModelArch::Qwen3Moe, "query heads whose total width"),
+    ] {
+        let model = write_gguf(&TinySpec::small(arch, Dtype::F32));
+        let weights = Arc::new(model.open());
+        assert_eq!(weights.cpu_only().map(|w| &w[..what.len()]), Some(what));
+        #[cfg(target_os = "macos")]
+        {
+            let err = engine_backend::metal::MetalBackend::new(weights.clone(), opts)
+                .err()
+                .expect("Metal refuses");
+            assert!(
+                err.to_string().contains(what) && err.to_string().contains("stage 7"),
+                "{err}"
+            );
+        }
+        if std::env::var_os("VORTEX_VULKAN_LOADER").is_some() || cfg!(target_os = "linux") {
+            let err = engine_backend::vulkan::VulkanBackend::new(weights.clone(), opts)
+                .err()
+                .expect("Vulkan refuses");
+            assert!(err.to_string().contains(what), "{err}");
+        }
+        // The CPU runs them.
+        assert!(CpuBackend::with_simd(weights, opts, SimdLevel::Scalar).is_ok());
+    }
+    // With heads as wide as the hidden size over the head count, the head norms are named.
+    for arch in [ModelArch::Qwen3, ModelArch::Qwen3Moe] {
+        let spec = TinySpec {
+            head_width: Some(16),
+            ..TinySpec::small(arch, Dtype::F32)
+        };
+        let weights = write_gguf(&spec).open();
+        assert_eq!(weights.cpu_only(), Some("query and key head norms"));
+    }
+}
+
+#[test]
 fn backends_refuse_what_they_were_not_built_for() {
     let model = write_gguf(&small());
     let weights = Arc::new(model.open());

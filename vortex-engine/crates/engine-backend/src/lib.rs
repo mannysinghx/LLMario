@@ -44,8 +44,8 @@ pub mod vulkan;
 
 pub use kv::{HostKvStore, KvDtype, KvLayout, SharedPool};
 pub use model::{
-    AttentionBlock, FeedForward, Layer, Matrix, Mixer, ModelWeights, Residual, RopePairing,
-    SwiGluBlock,
+    AttentionBlock, Connect, FeedForward, Head, Layer, Matrix, Mixer, ModelWeights, MoeBlock,
+    Residual, RopePairing, SwiGluBlock,
 };
 
 use engine_core::{EngineError, Result};

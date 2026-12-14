@@ -238,6 +238,38 @@ The engine CI script runs before any push, and the push is proposed once, for ap
   - `qwen3moe`: experts as well.
 
   Both pass the parity harness on tiny random models. No real files are needed for them.
+- **Part A done 2026-12-13** (owner: "Yes, start stage 3", then "create another branch to
+  start the next part"; branch `claude/vortex-stage3-blocks`). Done in two parts; part A is
+  the harness, the norm moved out of the blocks, query and key norms, mixtures of experts,
+  and the `qwen3` and `qwen3moe` recipes. Part B (partial rotation and IMRoPE, gated
+  attention, the delta net, hyper-connections, PLE) is next, only when asked.
+  - **Harness:** `scripts/llamacpp-logits.c` (built by hand against llama.cpp b13132, which
+    runs on its CPU with keys and values in `f32`) and `tests/llamacpp_parity.rs` (ignored;
+    `VORTEX_LLAMACPP_LOGITS=<tool>`). It writes tiny f32 GGUFs with `tokenizer.ggml.model =
+    no_vocab`, runs one schedule (two prompts together, a prompt beside decode rows, a draft
+    of three, decode steps of three sequences) and compares all 24 decode rows. Largest
+    differences on both CPU paths: llama 3.6e-6, qwen2 2.9e-6, qwen3 3.3e-6, qwen3moe 3.1e-6.
+    It fails when the code is wrong: a wrong rotary pairing for qwen2 gave 2.8; no query norm,
+    no key norm, no renormalising, the smallest experts chosen, one expert too few, or the
+    experts shifted by one each gave 0.67 to 3.7, in the affected families only.
+  - **Model types:** the RMS norm before each block moved out of the blocks into
+    `Layer { mixer_in: Connect, mixer, ffn_in: Connect, ffn }`, with `Connect::Norm` and a
+    model `Head::Norm`, so that Qwen4's hyper-connections can take their place
+    (`Connect::Hyper`, part B). `AttentionBlock` gained `q_norm`/`k_norm`; `FeedForward::Moe`
+    holds a router and the experts as slices of the 3-D expert tensors. `ModelConfig` gained
+    `head_dim` (from `attention.key_length`), `qk_norm` and `moe: Option<MoeConfig>`.
+    The `dense` recipe became `transformer`, covering all four families.
+  - **Changed from the outline:** the shared expert is left out. No recipe of this part has
+    one, so no test could reach it; it comes with Qwen4's recipe in stage 4, where the harness
+    checks it. `qwen3` and `qwen3moe` are read from GGUF files only (config.json is refused by
+    name).
+  - **GPU backends:** Metal and Vulkan refuse a model with any of these blocks, naming it and
+    stage 7 (`ModelWeights::cpu_only`). The CPU runs them.
+  - **Proof the old families are unchanged:** all 160 cases of `tests/logits_record.rs`
+    (60.1 million logits, CPU, Metal, Vulkan, Qwen2.5-0.5B) match the stage 2 recording bit
+    for bit, after the norm move and again after the new blocks. Speed against the stage 2
+    binary (Qwen2.5-0.5B, 12 alternating pairs, same output digest): CPU 1.014 (two identical
+    binaries spread 0.897 to 1.072 on the busy machine), Metal 0.998, Vulkan 1.002.
 
 ### Stage 4: the Qwen4 recipe
 

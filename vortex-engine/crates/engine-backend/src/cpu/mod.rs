@@ -44,7 +44,8 @@ use crate::dequant::dequantize_row;
 use crate::f16::{f16_bytes_to_f32, f32_to_f16_bytes};
 use crate::kv::{HostKvStore, KvDtype, KvLayout, SharedPool};
 use crate::model::{
-    AttentionBlock, FeedForward, Matrix, Mixer, ModelWeights, Residual, RopePairing, SwiGluBlock,
+    AttentionBlock, Connect, FeedForward, Head, Matrix, Mixer, ModelWeights, MoeBlock, Residual,
+    RopePairing, SwiGluBlock,
 };
 use crate::rope::rope_table;
 use crate::{BackendOptions, BufferHandle, ComputeBackend, FenceId, argmax};
@@ -96,6 +97,28 @@ struct Scratch {
     tables: Vec<(u32, u32)>,
     /// Logits of the last batch's decode rows: one row of `vocab` each.
     logits: Vec<f32>,
+    /// Mixture-of-experts buffers; empty for a model without experts.
+    moe: MoeScratch,
+}
+
+/// What a mixture of experts needs besides the feed-forward buffers, sized for the largest
+/// batch: `t` tokens, `e` experts, `k` chosen per token.
+#[derive(Default)]
+struct MoeScratch {
+    /// The router's output, then its softmax: `e` per token.
+    probs: Vec<f32>,
+    /// Each token's chosen experts and their weights: `k` per token.
+    picks: Vec<u32>,
+    pick_weights: Vec<f32>,
+    /// Where each expert's tokens start in `order` (`e + 1` entries), and a cursor each.
+    starts: Vec<usize>,
+    cursor: Vec<usize>,
+    /// The tokens grouped by expert, and the weight of each: `t * k`.
+    order: Vec<u32>,
+    order_weights: Vec<f32>,
+    /// One expert's tokens' inputs, gathered, and its outputs: `t` rows of `hidden`.
+    input: Vec<f32>,
+    output: Vec<f32>,
 }
 
 pub struct CpuBackend {
@@ -150,20 +173,42 @@ impl CpuBackend {
         opts.validate(cfg.max_position_embeddings)?;
         let layout = KvLayout::for_model(cfg, opts.block_tokens, opts.kv_dtype)?;
         let hidden = cfg.hidden_size as usize;
-        let inter = cfg.intermediate_size as usize;
         let head_dim = cfg.head_dim() as usize;
+        let q_dim = cfg.q_dim() as usize;
+        // The widest feed-forward hidden layer: the dense one or an expert.
+        let inter = cfg.moe.as_ref().map_or(cfg.intermediate_size, |m| {
+            m.expert_intermediate_size.max(cfg.intermediate_size)
+        }) as usize;
         let kv_dim = layout.token_elems();
         let group = (cfg.num_attention_heads / cfg.num_kv_heads) as usize;
         let t = opts.max_batch_tokens;
         let workers = Workers::new(threads)?;
-        let row_len = hidden.max(inter);
+        // The longest row of any matrix: what one row of weights decodes to.
+        let row_len = hidden.max(inter).max(q_dim);
+        let moe = match &cfg.moe {
+            None => MoeScratch::default(),
+            Some(m) => {
+                let (e, k) = (m.num_experts as usize, m.experts_per_token as usize);
+                MoeScratch {
+                    probs: vec![0.0; t * e],
+                    picks: vec![0; t * k],
+                    pick_weights: vec![0.0; t * k],
+                    starts: vec![0; e + 1],
+                    cursor: vec![0; e],
+                    order: vec![0; t * k],
+                    order_weights: vec![0.0; t * k],
+                    input: vec![0.0; t * hidden],
+                    output: vec![0.0; t * hidden],
+                }
+            }
+        };
         let scratch = Scratch {
             x: vec![0.0; t * hidden],
             n: vec![0.0; t * hidden],
-            q: vec![0.0; t * hidden],
+            q: vec![0.0; t * q_dim],
             k: vec![0.0; t * kv_dim],
             v: vec![0.0; t * kv_dim],
-            attn: vec![0.0; t * hidden],
+            attn: vec![0.0; t * q_dim],
             proj: vec![0.0; t * hidden],
             gate: vec![0.0; t * inter],
             up: vec![0.0; t * inter],
@@ -175,6 +220,7 @@ impl CpuBackend {
             scores: vec![0.0; threads * group * opts.max_context],
             tables: vec![(0, 0); t],
             logits: vec![0.0; opts.max_batch_rows * cfg.vocab_size as usize],
+            moe,
         };
         let rope = rope_table(cfg.rope_theta, head_dim, opts.max_context);
         Ok(CpuBackend {
@@ -355,12 +401,28 @@ struct Pass<'a> {
 }
 
 impl Pass<'_> {
-    /// Adds the last block's output to the hidden state.
-    fn residual(&mut self, residual: Residual) {
+    /// The input of the next block, in `s.n`, from the residual stream.
+    fn connect_in(&mut self, connect: &Connect) {
+        let t = self.batch.num_tokens();
+        let cfg = self.weights.config();
+        let hidden = cfg.hidden_size as usize;
+        let (ops, s) = (self.ops, &mut *self.s);
+        match connect {
+            Connect::Norm(w) => {
+                for i in 0..t {
+                    let r = i * hidden..(i + 1) * hidden;
+                    ops::rms_norm(ops, &s.x[r.clone()], w, cfg.rms_norm_eps, &mut s.n[r]);
+                }
+            }
+        }
+    }
+
+    /// Adds the block's output, in `s.proj`, back to the residual stream.
+    fn connect_out(&mut self, connect: &Connect) {
         let t = self.batch.num_tokens();
         let hidden = self.weights.config().hidden_size as usize;
-        match residual {
-            Residual::Single => {
+        match connect {
+            Connect::Norm(_) => {
                 let s = &mut *self.s;
                 for (x, p) in s.x[..t * hidden]
                     .iter_mut()
@@ -382,6 +444,7 @@ impl Pass<'_> {
         let cfg = weights.config();
         let row_len = s.row_len;
         let hidden = cfg.hidden_size as usize;
+        let q_dim = cfg.q_dim() as usize;
         let heads = cfg.num_attention_heads as usize;
         let kv_heads = cfg.num_kv_heads as usize;
         let head_dim = cfg.head_dim() as usize;
@@ -395,11 +458,7 @@ impl Pass<'_> {
         let max_ctx = self.max_ctx;
         let l = a.kv_layer as usize;
 
-        // 1. Normalise; project to queries, keys and values.
-        for i in 0..t {
-            let r = i * hidden..(i + 1) * hidden;
-            ops::rms_norm(ops, &s.x[r.clone()], &a.norm, cfg.rms_norm_eps, &mut s.n[r]);
-        }
+        // 1. Project the block's input to queries, keys and values.
         let n = &s.n[..t * hidden];
         matmul(
             workers,
@@ -407,7 +466,7 @@ impl Pass<'_> {
             weights,
             &a.q,
             n,
-            &mut s.q[..t * hidden],
+            &mut s.q[..t * q_dim],
             &mut s.row,
             row_len,
         )?;
@@ -431,18 +490,28 @@ impl Pass<'_> {
             &mut s.row,
             row_len,
         )?;
-        add_bias(&mut s.q[..t * hidden], a.q_bias.as_ref());
+        add_bias(&mut s.q[..t * q_dim], a.q_bias.as_ref());
         add_bias(&mut s.k[..t * kv_dim], a.k_bias.as_ref());
         add_bias(&mut s.v[..t * kv_dim], a.v_bias.as_ref());
 
-        // 2. Rotary embedding, then 3. store keys and values.
+        // 2. Head norms (if the block has them) and rotary embedding, then 3. store keys and
+        // values.
+        let tmp = &mut s.kv_head[..head_dim];
         for i in 0..t {
             let pos = batch.positions[i] as usize;
             let cs = &self.rope[pos * head_dim..(pos + 1) * head_dim];
-            for head in s.q[i * hidden..(i + 1) * hidden].chunks_exact_mut(head_dim) {
+            for head in s.q[i * q_dim..(i + 1) * q_dim].chunks_exact_mut(head_dim) {
+                if let Some(w) = &a.q_norm {
+                    tmp.copy_from_slice(head);
+                    ops::rms_norm(ops, tmp, w, cfg.rms_norm_eps, head);
+                }
                 ops::rope(head, cs, half_split);
             }
             for head in s.k[i * kv_dim..(i + 1) * kv_dim].chunks_exact_mut(head_dim) {
+                if let Some(w) = &a.k_norm {
+                    tmp.copy_from_slice(head);
+                    ops::rms_norm(ops, tmp, w, cfg.rms_norm_eps, head);
+                }
                 ops::rope(head, cs, half_split);
             }
             let target = batch.slot_mapping[i] as usize;
@@ -465,9 +534,9 @@ impl Pass<'_> {
         let head_bytes = head_dim * elem;
         let group_dim = group * head_dim;
         {
-            let q = &s.q[..t * hidden];
+            let q = &s.q[..t * q_dim];
             let tables = &s.tables[..t];
-            let attn = Parted::new(&mut s.attn[..t * hidden]);
+            let attn = Parted::new(&mut s.attn[..t * q_dim]);
             let kv_heads_buf = Parted::new(&mut s.kv_head[..]);
             let kv_bytes_buf = Parted::new(&mut s.kv_head_bytes[..]);
             let scores_buf = Parted::new(&mut s.scores[..]);
@@ -481,7 +550,7 @@ impl Pass<'_> {
                 // are written by this part alone.
                 let (out, kv_head, kv_bytes, scores) = unsafe {
                     (
-                        attn.slice(i * hidden + g * group_dim, group_dim),
+                        attn.slice(i * q_dim + g * group_dim, group_dim),
                         kv_heads_buf.slice(thread * head_dim, head_dim),
                         kv_bytes_buf.slice(thread * head_bytes, head_bytes),
                         scores_buf.slice(thread * group * max_ctx, group * max_ctx),
@@ -495,7 +564,7 @@ impl Pass<'_> {
                     decode_kv(layout.dtype, kv_bytes, kv_head);
                     for hh in 0..group {
                         let h = g * group + hh;
-                        let q = &q[i * hidden + h * head_dim..][..head_dim];
+                        let q = &q[i * q_dim + h * head_dim..][..head_dim];
                         scores[hh * max_ctx + j] = (ops.dot)(q, kv_head) * scale;
                     }
                 }
@@ -525,7 +594,7 @@ impl Pass<'_> {
             ops,
             weights,
             &a.o,
-            &s.attn[..t * hidden],
+            &s.attn[..t * q_dim],
             proj,
             &mut s.row,
             row_len,
@@ -534,62 +603,208 @@ impl Pass<'_> {
         Ok(())
     }
 
-    /// RMS norm and the SwiGLU feed-forward; the output lands in `s.proj`.
+    /// The SwiGLU feed-forward; the output lands in `s.proj`.
     fn swiglu(&mut self, f: &SwiGluBlock) -> Result<()> {
+        let hidden = self.weights.config().hidden_size as usize;
+        let t = self.batch.num_tokens();
+        let s = &mut *self.s;
+        let mut bufs = FfnBufs {
+            gate: &mut s.gate,
+            up: &mut s.up,
+            row: &mut s.row,
+            row_len: s.row_len,
+        };
+        swiglu_rows(
+            self.workers,
+            self.ops,
+            self.weights,
+            f,
+            &s.n[..t * hidden],
+            &mut s.proj[..t * hidden],
+            &mut bufs,
+        )
+    }
+
+    /// A mixture of experts (see [`MoeBlock`]); the output lands in `s.proj`.
+    ///
+    /// The tokens are grouped by expert, so that each chosen expert's matrices are read once
+    /// for all the tokens that chose it.
+    fn moe(&mut self, m: &MoeBlock) -> Result<()> {
         let (weights, ops) = (self.weights, self.ops);
         let workers = &mut *self.workers;
         let s = &mut *self.s;
-        let cfg = weights.config();
-        let row_len = s.row_len;
-        let hidden = cfg.hidden_size as usize;
-        let inter = cfg.intermediate_size as usize;
+        let hidden = weights.config().hidden_size as usize;
         let t = self.batch.num_tokens();
+        let (e_count, k) = (m.experts.len(), m.experts_per_token);
+        let ms = &mut s.moe;
+
+        // 1. The router, and each token's choice.
+        matmul(
+            workers,
+            ops,
+            weights,
+            &m.router,
+            &s.n[..t * hidden],
+            &mut ms.probs[..t * e_count],
+            &mut s.row,
+            s.row_len,
+        )?;
+        ms.starts.fill(0);
         for i in 0..t {
-            let r = i * hidden..(i + 1) * hidden;
-            ops::rms_norm(ops, &s.x[r.clone()], &f.norm, cfg.rms_norm_eps, &mut s.n[r]);
+            let probs = &mut ms.probs[i * e_count..(i + 1) * e_count];
+            ops::softmax(probs);
+            let picks = &mut ms.picks[i * k..(i + 1) * k];
+            let pick_weights = &mut ms.pick_weights[i * k..(i + 1) * k];
+            choose_experts(probs, picks, pick_weights);
+            if m.normalize_weights {
+                // As llama.cpp: the sum held at least 2^-14, the smallest normal half float.
+                let sum = pick_weights.iter().sum::<f32>().max(6.103_515_6e-5);
+                pick_weights.iter_mut().for_each(|w| *w /= sum);
+            }
+            if m.weights_scale != 1.0 {
+                pick_weights.iter_mut().for_each(|w| *w *= m.weights_scale);
+            }
+            for &e in picks.iter() {
+                ms.starts[e as usize + 1] += 1;
+            }
         }
-        let n = &s.n[..t * hidden];
-        matmul(
-            workers,
-            ops,
-            weights,
-            &f.gate,
-            n,
-            &mut s.gate[..t * inter],
-            &mut s.row,
-            row_len,
-        )?;
-        matmul(
-            workers,
-            ops,
-            weights,
-            &f.up,
-            n,
-            &mut s.up[..t * inter],
-            &mut s.row,
-            row_len,
-        )?;
-        {
-            let up = &s.up[..t * inter];
-            let gate = Parted::new(&mut s.gate[..t * inter]);
-            workers.run(t, &|_, i| {
-                // SAFETY: token `i`'s row belongs to this part alone.
-                let gate = unsafe { gate.slice(i * inter, inter) };
-                ops::swiglu(gate, &up[i * inter..(i + 1) * inter]);
-            });
+        // 2. The tokens grouped by expert.
+        for e in 0..e_count {
+            ms.starts[e + 1] += ms.starts[e];
         }
+        ms.cursor.copy_from_slice(&ms.starts[..e_count]);
+        for i in 0..t {
+            for j in 0..k {
+                let e = ms.picks[i * k + j] as usize;
+                let at = ms.cursor[e];
+                ms.order[at] = i as u32;
+                ms.order_weights[at] = ms.pick_weights[i * k + j];
+                ms.cursor[e] += 1;
+            }
+        }
+
+        // 3. Each chosen expert on its tokens, added to theirs with its weight.
         let proj = &mut s.proj[..t * hidden];
-        matmul(
-            workers,
-            ops,
-            weights,
-            &f.down,
-            &s.gate[..t * inter],
-            proj,
-            &mut s.row,
-            row_len,
-        )?;
+        proj.fill(0.0);
+        let mut bufs = FfnBufs {
+            gate: &mut s.gate,
+            up: &mut s.up,
+            row: &mut s.row,
+            row_len: s.row_len,
+        };
+        for (e, expert) in m.experts.iter().enumerate() {
+            let (first, end) = (ms.starts[e], ms.starts[e + 1]);
+            let c = end - first;
+            if c == 0 {
+                continue;
+            }
+            for (r, &i) in ms.order[first..end].iter().enumerate() {
+                let i = i as usize;
+                ms.input[r * hidden..(r + 1) * hidden]
+                    .copy_from_slice(&s.n[i * hidden..(i + 1) * hidden]);
+            }
+            swiglu_rows(
+                workers,
+                ops,
+                weights,
+                expert,
+                &ms.input[..c * hidden],
+                &mut ms.output[..c * hidden],
+                &mut bufs,
+            )?;
+            for r in 0..c {
+                let i = ms.order[first + r] as usize;
+                (ops.axpy)(
+                    ms.order_weights[first + r],
+                    &ms.output[r * hidden..(r + 1) * hidden],
+                    &mut proj[i * hidden..(i + 1) * hidden],
+                );
+            }
+        }
         Ok(())
+    }
+}
+
+/// The buffers a SwiGLU feed-forward works in.
+struct FfnBufs<'a> {
+    gate: &'a mut [f32],
+    up: &'a mut [f32],
+    row: &'a mut [f32],
+    row_len: usize,
+}
+
+/// `out = down(silu(gate(xs)) * up(xs))` for every row of `xs`.
+fn swiglu_rows(
+    workers: &mut Workers,
+    ops: &Ops,
+    weights: &ModelWeights,
+    f: &SwiGluBlock,
+    xs: &[f32],
+    out: &mut [f32],
+    bufs: &mut FfnBufs<'_>,
+) -> Result<()> {
+    let inter = f.gate.rows;
+    let t = xs.len() / f.gate.cols;
+    let row_len = bufs.row_len;
+    matmul(
+        workers,
+        ops,
+        weights,
+        &f.gate,
+        xs,
+        &mut bufs.gate[..t * inter],
+        bufs.row,
+        row_len,
+    )?;
+    matmul(
+        workers,
+        ops,
+        weights,
+        &f.up,
+        xs,
+        &mut bufs.up[..t * inter],
+        bufs.row,
+        row_len,
+    )?;
+    {
+        let up = &bufs.up[..t * inter];
+        let gate = Parted::new(&mut bufs.gate[..t * inter]);
+        workers.run(t, &|_, i| {
+            // SAFETY: token `i`'s row belongs to this part alone.
+            let gate = unsafe { gate.slice(i * inter, inter) };
+            ops::swiglu(gate, &up[i * inter..(i + 1) * inter]);
+        });
+    }
+    matmul(
+        workers,
+        ops,
+        weights,
+        &f.down,
+        &bufs.gate[..t * inter],
+        out,
+        bufs.row,
+        row_len,
+    )
+}
+
+/// The `picks.len()` largest of `probs`, largest first (the lower index first among equals),
+/// and their values. A NaN is chosen only where nothing else is left, so that it reaches the
+/// output rather than being hidden.
+fn choose_experts(probs: &[f32], picks: &mut [u32], weights: &mut [f32]) {
+    for j in 0..picks.len() {
+        let mut best: Option<usize> = None;
+        for (e, &p) in probs.iter().enumerate() {
+            if picks[..j].contains(&(e as u32)) {
+                continue;
+            }
+            // Replaced only by a larger value: never by a NaN, nor by an equal one.
+            if best.is_none_or(|b| p > probs[b]) {
+                best = Some(e);
+            }
+        }
+        let b = best.expect("fewer experts chosen than there are");
+        picks[j] = b as u32;
+        weights[j] = probs[b];
     }
 }
 
@@ -710,15 +925,21 @@ impl ComputeBackend for CpuBackend {
                 rope: &self.rope,
                 max_ctx,
             };
+            match weights.residual() {
+                Residual::Single => {}
+            }
             for layer in weights.layers() {
+                pass.connect_in(&layer.mixer_in);
                 match &layer.mixer {
                     Mixer::Attention(a) => pass.attention(a)?,
                 }
-                pass.residual(weights.residual());
+                pass.connect_out(&layer.mixer_in);
+                pass.connect_in(&layer.ffn_in);
                 match &layer.ffn {
                     FeedForward::SwiGlu(f) => pass.swiglu(f)?,
+                    FeedForward::Moe(m) => pass.moe(m)?,
                 }
-                pass.residual(weights.residual());
+                pass.connect_out(&layer.ffn_in);
             }
         }
 
@@ -728,12 +949,13 @@ impl ComputeBackend for CpuBackend {
         let rows = batch.num_rows();
         let vocab = cfg.vocab_size as usize;
         let first_token = t - decode;
+        let Head::Norm(final_norm) = weights.head();
         for d in 0..decode {
             let i = first_token + d;
             ops::rms_norm(
                 ops,
                 &s.x[i * hidden..(i + 1) * hidden],
-                weights.final_norm(),
+                final_norm,
                 cfg.rms_norm_eps,
                 &mut s.n[d * hidden..(d + 1) * hidden],
             );

@@ -25,6 +25,11 @@ pub enum ModelArch {
     Llama3,
     /// `model_type` / `general.architecture` = `qwen2`.
     Qwen25,
+    /// `general.architecture` = `qwen3`: dense, with query and key norms. GGUF only so far.
+    Qwen3,
+    /// `general.architecture` = `qwen3moe`: [`Qwen3`](ModelArch::Qwen3) with mixture-of-experts
+    /// feed-forwards. GGUF only so far.
+    Qwen3Moe,
 }
 
 impl ModelArch {
@@ -33,6 +38,8 @@ impl ModelArch {
         match self {
             ModelArch::Llama3 => "llama",
             ModelArch::Qwen25 => "qwen2",
+            ModelArch::Qwen3 => "qwen3",
+            ModelArch::Qwen3Moe => "qwen3moe",
         }
     }
 
@@ -40,9 +47,25 @@ impl ModelArch {
         match id {
             "llama" => Some(ModelArch::Llama3),
             "qwen2" => Some(ModelArch::Qwen25),
+            "qwen3" => Some(ModelArch::Qwen3),
+            "qwen3moe" => Some(ModelArch::Qwen3Moe),
             _ => None,
         }
     }
+}
+
+/// The feed-forward of a mixture-of-experts model: a router picks `experts_per_token` of
+/// `num_experts` SwiGLU experts for each token and adds their outputs, weighted.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MoeConfig {
+    pub num_experts: u32,
+    pub experts_per_token: u32,
+    /// Width of each expert's hidden layer.
+    pub expert_intermediate_size: u32,
+    /// The chosen experts' weights are divided by their sum.
+    pub normalize_weights: bool,
+    /// The chosen experts' weights are multiplied by this (1 for none).
+    pub weights_scale: f32,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -56,6 +79,13 @@ pub struct ModelConfig {
     pub num_attention_heads: u32,
     /// Key/value heads (grouped-query attention); divides `num_attention_heads`.
     pub num_kv_heads: u32,
+    /// Width of one attention head (queries, keys and values alike). `hidden_size /
+    /// num_attention_heads` unless the model says otherwise.
+    pub head_dim: u32,
+    /// Each query and key head is RMS-normalised (with weights of its own) before rotation.
+    pub qk_norm: bool,
+    /// The feed-forwards are mixtures of experts.
+    pub moe: Option<MoeConfig>,
     /// Longest context the model was trained for, in tokens.
     pub max_position_embeddings: u32,
     pub rms_norm_eps: f32,
@@ -141,6 +171,21 @@ fn required<T>(value: Option<T>, format: &'static str, key: &str) -> Result<T> {
     value.ok_or_else(|| EngineError::format(format, format!("missing required key `{key}`")))
 }
 
+/// `hidden_size / num_attention_heads`, which must divide exactly. (0 heads is left to
+/// [`ModelConfig::validate`] to refuse.)
+fn derived_head_dim(hidden_size: u32, num_attention_heads: u32) -> Result<u32> {
+    if num_attention_heads == 0 {
+        return Ok(0);
+    }
+    if hidden_size % num_attention_heads != 0 {
+        return Err(EngineError::Config(format!(
+            "hidden_size {hidden_size} is not divisible by num_attention_heads \
+             {num_attention_heads}"
+        )));
+    }
+    Ok(hidden_size / num_attention_heads)
+}
+
 fn narrow(value: u64, key: &str) -> Result<u32> {
     u32::try_from(value).map_err(|_| {
         EngineError::format(GGUF, format!("`{key}` = {value} does not fit in 32 bits"))
@@ -158,6 +203,12 @@ impl ModelConfig {
                 "model_type `{model_type}` (supported: llama, qwen2)"
             ))
         })?;
+        if matches!(arch, ModelArch::Qwen3 | ModelArch::Qwen3Moe) {
+            return Err(EngineError::Unsupported(format!(
+                "model_type `{model_type}` from config.json: this family is read from GGUF files \
+                 only so far"
+            )));
+        }
         if raw.use_sliding_window == Some(true) {
             return Err(EngineError::Unsupported(
                 "use_sliding_window = true (sliding-window attention is not implemented)".into(),
@@ -170,19 +221,24 @@ impl ModelConfig {
             ModelArch::Llama3 => (attention_bias, attention_bias),
             // `Qwen2Attention` hard-codes a bias on q, k and v and none on the output projection.
             ModelArch::Qwen25 => (true, false),
+            ModelArch::Qwen3 | ModelArch::Qwen3Moe => unreachable!("refused above"),
         };
         let rope_theta = raw
             .rope_theta
             .or(raw.rope_parameters.and_then(|p| p.rope_theta))
             .unwrap_or(DEFAULT_ROPE_THETA);
+        let hidden_size = required(raw.hidden_size, HF, "hidden_size")?;
         let config = ModelConfig {
             arch,
             vocab_size: required(raw.vocab_size, HF, "vocab_size")?,
-            hidden_size: required(raw.hidden_size, HF, "hidden_size")?,
+            hidden_size,
             intermediate_size: required(raw.intermediate_size, HF, "intermediate_size")?,
             num_layers: required(raw.num_hidden_layers, HF, "num_hidden_layers")?,
             num_attention_heads,
             num_kv_heads: raw.num_key_value_heads.unwrap_or(num_attention_heads),
+            head_dim: derived_head_dim(hidden_size, num_attention_heads)?,
+            qk_norm: false,
+            moe: None,
             max_position_embeddings: required(
                 raw.max_position_embeddings,
                 HF,
@@ -253,17 +309,63 @@ impl ModelConfig {
                 narrow(n as u64, tokens)?
             }
         };
+        let hidden_size = int("embedding_length")?;
+        let head_dim = match optional_int(&format!("{arch_id}.attention.key_length"))? {
+            Some(k) => {
+                let v_key = format!("{arch_id}.attention.value_length");
+                if let Some(v) = optional_int(&v_key)?
+                    && v != k
+                {
+                    return Err(EngineError::Unsupported(format!(
+                        "`{v_key}` = {v} differs from the key length {k} (value heads of \
+                         another width are not implemented)"
+                    )));
+                }
+                k
+            }
+            None => derived_head_dim(hidden_size, num_attention_heads)?,
+        };
+        let moe = match arch {
+            ModelArch::Qwen3Moe => {
+                let experts_per_token = int("expert_used_count")?;
+                let inter = int("feed_forward_length")?;
+                let expert_intermediate_size =
+                    match optional_int(&format!("{arch_id}.expert_feed_forward_length"))? {
+                        Some(n) => n,
+                        // As llama.cpp does when the key is absent.
+                        None => inter / experts_per_token.max(1),
+                    };
+                let scale_key = format!("{arch_id}.expert_weights_scale");
+                let weights_scale = match meta.meta_f64(&scale_key) {
+                    // llama.cpp treats 0 (and 1) as no scale.
+                    None | Some(0.0) => 1.0,
+                    Some(s) => s as f32,
+                };
+                Some(MoeConfig {
+                    num_experts: int("expert_count")?,
+                    experts_per_token,
+                    expert_intermediate_size,
+                    // llama.cpp's qwen3moe graph always renormalises.
+                    normalize_weights: true,
+                    weights_scale,
+                })
+            }
+            ModelArch::Llama3 | ModelArch::Qwen25 | ModelArch::Qwen3 => None,
+        };
         let eps_key = format!("{arch_id}.attention.layer_norm_rms_epsilon");
         let rms_norm_eps = required(meta.meta_f64(&eps_key), GGUF, &eps_key)?;
         let theta_key = format!("{arch_id}.rope.freq_base");
         let config = ModelConfig {
             arch,
             vocab_size,
-            hidden_size: int("embedding_length")?,
+            hidden_size,
             intermediate_size: int("feed_forward_length")?,
             num_layers: int("block_count")?,
             num_attention_heads,
             num_kv_heads: optional_int(&kv_key)?.unwrap_or(num_attention_heads),
+            head_dim,
+            qk_norm: matches!(arch, ModelArch::Qwen3 | ModelArch::Qwen3Moe),
+            moe,
             max_position_embeddings: int("context_length")?,
             rms_norm_eps: rms_norm_eps as f32,
             rope_theta: meta.meta_f64(&theta_key).unwrap_or(DEFAULT_ROPE_THETA) as f32,
@@ -281,7 +383,12 @@ impl ModelConfig {
 
     /// Width of one attention head.
     pub fn head_dim(&self) -> u32 {
-        self.hidden_size / self.num_attention_heads
+        self.head_dim
+    }
+
+    /// Width of all query heads together (the attention's input to its output projection).
+    pub fn q_dim(&self) -> u32 {
+        self.num_attention_heads * self.head_dim
     }
 
     /// Checks the relations the forward pass relies on.
@@ -294,16 +401,17 @@ impl ModelConfig {
             ("num_layers", self.num_layers),
             ("num_attention_heads", self.num_attention_heads),
             ("num_kv_heads", self.num_kv_heads),
+            ("head_dim", self.head_dim),
             ("max_position_embeddings", self.max_position_embeddings),
         ] {
             if value == 0 {
                 return bad(format!("{name} must not be 0"));
             }
         }
-        if self.hidden_size % self.num_attention_heads != 0 {
+        if u64::from(self.num_attention_heads) * u64::from(self.head_dim) > u64::from(u32::MAX) {
             return bad(format!(
-                "hidden_size {} is not divisible by num_attention_heads {}",
-                self.hidden_size, self.num_attention_heads
+                "{} heads of width {} is too wide",
+                self.num_attention_heads, self.head_dim
             ));
         }
         if self.num_attention_heads % self.num_kv_heads != 0 {
@@ -326,6 +434,29 @@ impl ModelConfig {
         }
         if !(self.rope_theta.is_finite() && self.rope_theta > 0.0) {
             return bad(format!("rope_theta {} must be positive", self.rope_theta));
+        }
+        if let Some(moe) = &self.moe {
+            for (name, value) in [
+                ("expert count", moe.num_experts),
+                ("experts per token", moe.experts_per_token),
+                ("expert width", moe.expert_intermediate_size),
+            ] {
+                if value == 0 {
+                    return bad(format!("{name} must not be 0"));
+                }
+            }
+            if moe.experts_per_token > moe.num_experts {
+                return bad(format!(
+                    "{} experts per token is more than the {} experts",
+                    moe.experts_per_token, moe.num_experts
+                ));
+            }
+            if !(moe.weights_scale.is_finite() && moe.weights_scale > 0.0) {
+                return bad(format!(
+                    "expert weights scale {} must be positive",
+                    moe.weights_scale
+                ));
+            }
         }
         for id in self.bos_token_id.iter().chain(&self.eos_token_ids) {
             if *id >= self.vocab_size {
@@ -687,5 +818,172 @@ mod tests {
             ModelConfig::from_gguf(&FakeGguf::default()),
             Err(EngineError::Format { .. })
         ));
+    }
+
+    /// The keys of Qwen3-8B's GGUF that matter here: heads of 128 at a width of 4096 / 32 =
+    /// 128 too, so the key length is given but changes nothing; the 0.6B model has 16 heads of
+    /// 128 at a width of 1024, where it does.
+    fn qwen3_gguf() -> FakeGguf {
+        FakeGguf {
+            strings: HashMap::from([("general.architecture", "qwen3")]),
+            ints: HashMap::from([
+                ("qwen3.block_count", 28),
+                ("qwen3.embedding_length", 1024),
+                ("qwen3.feed_forward_length", 3072),
+                ("qwen3.attention.head_count", 16),
+                ("qwen3.attention.head_count_kv", 8),
+                ("qwen3.attention.key_length", 128),
+                ("qwen3.attention.value_length", 128),
+                ("qwen3.context_length", 40_960),
+            ]),
+            floats: HashMap::from([
+                ("qwen3.attention.layer_norm_rms_epsilon", 1e-6),
+                ("qwen3.rope.freq_base", 1_000_000.0),
+            ]),
+            arrays: HashMap::from([("tokenizer.ggml.tokens", 151_936)]),
+            tensors: HashSet::new(),
+        }
+    }
+
+    #[test]
+    fn qwen3_has_wider_heads_and_query_key_norms() {
+        let c = ModelConfig::from_gguf(&qwen3_gguf()).unwrap();
+        assert_eq!(c.arch, ModelArch::Qwen3);
+        assert_eq!((c.head_dim(), c.q_dim(), c.hidden_size), (128, 2048, 1024));
+        assert!(c.qk_norm && c.moe.is_none() && !c.qkv_bias);
+
+        // Without the key length the width comes from the hidden size, as for Qwen 2.
+        let mut g = qwen3_gguf();
+        g.ints.remove("qwen3.attention.key_length");
+        g.ints.remove("qwen3.attention.value_length");
+        assert_eq!(ModelConfig::from_gguf(&g).unwrap().head_dim(), 64);
+
+        // Values of another width than keys are refused, by name.
+        let mut g = qwen3_gguf();
+        g.ints.insert("qwen3.attention.value_length", 64);
+        match ModelConfig::from_gguf(&g) {
+            Err(EngineError::Unsupported(r)) => assert!(r.contains("value_length"), "{r}"),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        // An odd width cannot be rotated.
+        let mut g = qwen3_gguf();
+        g.ints.insert("qwen3.attention.key_length", 127);
+        g.ints.insert("qwen3.attention.value_length", 127);
+        assert!(matches!(
+            ModelConfig::from_gguf(&g),
+            Err(EngineError::Config(_))
+        ));
+        // The older families keep no query or key norms.
+        assert!(!ModelConfig::from_gguf(&qwen_gguf()).unwrap().qk_norm);
+    }
+
+    fn qwen3moe_gguf() -> FakeGguf {
+        let mut g = qwen3_gguf();
+        g.strings.insert("general.architecture", "qwen3moe");
+        g.ints = g
+            .ints
+            .into_iter()
+            .map(|(k, v)| {
+                let k: &'static str = Box::leak(k.replace("qwen3.", "qwen3moe.").into_boxed_str());
+                (k, v)
+            })
+            .collect();
+        g.floats = g
+            .floats
+            .into_iter()
+            .map(|(k, v)| {
+                let k: &'static str = Box::leak(k.replace("qwen3.", "qwen3moe.").into_boxed_str());
+                (k, v)
+            })
+            .collect();
+        g.ints.insert("qwen3moe.expert_count", 128);
+        g.ints.insert("qwen3moe.expert_used_count", 8);
+        g.ints.insert("qwen3moe.expert_feed_forward_length", 768);
+        g
+    }
+
+    #[test]
+    fn qwen3moe_reads_its_experts() {
+        let c = ModelConfig::from_gguf(&qwen3moe_gguf()).unwrap();
+        assert_eq!(c.arch, ModelArch::Qwen3Moe);
+        assert!(c.qk_norm);
+        assert_eq!(
+            c.moe,
+            Some(MoeConfig {
+                num_experts: 128,
+                experts_per_token: 8,
+                expert_intermediate_size: 768,
+                normalize_weights: true,
+                weights_scale: 1.0,
+            })
+        );
+
+        // No expert width: llama.cpp's fallback, the feed-forward width over the experts used.
+        let mut g = qwen3moe_gguf();
+        g.ints.remove("qwen3moe.expert_feed_forward_length");
+        assert_eq!(
+            ModelConfig::from_gguf(&g)
+                .unwrap()
+                .moe
+                .unwrap()
+                .expert_intermediate_size,
+            3072 / 8
+        );
+        // A scale of 0 means none, as in llama.cpp; another is kept.
+        for (scale, kept) in [(0.0, 1.0), (2.5, 2.5)] {
+            let mut g = qwen3moe_gguf();
+            g.floats.insert("qwen3moe.expert_weights_scale", scale);
+            assert_eq!(
+                ModelConfig::from_gguf(&g)
+                    .unwrap()
+                    .moe
+                    .unwrap()
+                    .weights_scale,
+                kept
+            );
+        }
+        // The counts are required and must make sense.
+        for key in ["qwen3moe.expert_count", "qwen3moe.expert_used_count"] {
+            let mut g = qwen3moe_gguf();
+            g.ints.remove(key);
+            match ModelConfig::from_gguf(&g) {
+                Err(EngineError::Format { reason, .. }) => {
+                    assert!(reason.contains(key), "{reason}")
+                }
+                other => panic!("{key}: expected a format error, got {other:?}"),
+            }
+        }
+        for (key, value) in [
+            ("qwen3moe.expert_used_count", 129),
+            ("qwen3moe.expert_used_count", 0),
+            ("qwen3moe.expert_count", 0),
+            ("qwen3moe.expert_feed_forward_length", 0),
+        ] {
+            let mut g = qwen3moe_gguf();
+            g.ints.insert(key, value);
+            assert!(
+                matches!(ModelConfig::from_gguf(&g), Err(EngineError::Config(_))),
+                "{key} = {value}"
+            );
+        }
+        let mut g = qwen3moe_gguf();
+        g.floats.insert("qwen3moe.expert_weights_scale", -1.0);
+        assert!(matches!(
+            ModelConfig::from_gguf(&g),
+            Err(EngineError::Config(_))
+        ));
+    }
+
+    #[test]
+    fn qwen3_families_are_gguf_only() {
+        for family in ["qwen3", "qwen3moe"] {
+            let json = edit(QWEN25_7B, |m| {
+                m.insert("model_type".into(), family.into());
+            });
+            match ModelConfig::from_hf_json(&json) {
+                Err(EngineError::Unsupported(r)) => assert!(r.contains("GGUF"), "{r}"),
+                other => panic!("{family}: expected a refusal, got {other:?}"),
+            }
+        }
     }
 }

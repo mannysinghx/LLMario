@@ -70,7 +70,11 @@ fn options(kv: KvDtype) -> BackendOptions {
 }
 
 fn cpu(level: SimdLevel, dtype: Dtype, kv: KvDtype, threads: usize) -> u64 {
-    let model = write_gguf(&TinySpec::small(ModelArch::Qwen25, dtype));
+    cpu_arch(ModelArch::Qwen25, level, dtype, kv, threads)
+}
+
+fn cpu_arch(arch: ModelArch, level: SimdLevel, dtype: Dtype, kv: KvDtype, threads: usize) -> u64 {
+    let model = write_gguf(&TinySpec::small(arch, dtype));
     let mut be =
         CpuBackend::with_threads(Arc::new(model.open()), options(kv), level, threads).unwrap();
     let block_bytes = be.kv_layout().block_bytes();
@@ -186,6 +190,14 @@ fn the_decode_loop_allocates_nothing() {
     // that shares the work out. The threads it shares it with are counted where the counter
     // is the whole process's: `engine-scheduler/tests/zero_alloc.rs`, whose backend has four.
     assert_eq!(cpu(SimdLevel::best(), Dtype::Q8_0, KvDtype::F16, 4), 0);
+    // Head norms, wider queries and a mixture of experts allocate nothing either.
+    for arch in [ModelArch::Qwen3, ModelArch::Qwen3Moe] {
+        assert_eq!(
+            cpu_arch(arch, SimdLevel::best(), Dtype::Q8_0, KvDtype::F16, 1),
+            0,
+            "{arch:?}"
+        );
+    }
 
     // On Metal the counter sees the Rust side of the loop: filling the shared buffers and
     // encoding the kernels. (What the Metal framework itself allocates for a command buffer

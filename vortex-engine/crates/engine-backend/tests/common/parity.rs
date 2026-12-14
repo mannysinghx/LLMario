@@ -969,6 +969,7 @@ pub fn nan_logits_are_an_error<D: Device>() {
     let model = write_gguf(&TinySpec::small(ModelArch::Llama3, Dtype::F32));
     let offset = match &model.open().layers()[1].ffn {
         engine_backend::FeedForward::SwiGlu(f) => f.down.offset,
+        engine_backend::FeedForward::Moe(_) => unreachable!("a dense model"),
     };
     let mut bytes = std::fs::read(&model.path).unwrap();
     bytes[offset + 4 * 7..offset + 4 * 8].copy_from_slice(&f32::NAN.to_le_bytes());

@@ -15,7 +15,8 @@ pub mod parity;
 use engine_backend::dequant::dequantize_row;
 use engine_backend::f16::{f16_to_f32, f32_to_f16};
 use engine_backend::{
-    ComputeBackend, FeedForward, KvDtype, Matrix, Mixer, ModelWeights, Residual, RopePairing,
+    ComputeBackend, Connect, FeedForward, Head, KvDtype, Matrix, Mixer, ModelWeights, Residual,
+    RopePairing, SwiGluBlock,
 };
 use engine_core::ModelArch;
 use engine_proto::{ExecutionBatch, ExecutionResult};
@@ -78,6 +79,17 @@ pub struct TinySpec {
     /// Format of every matrix.
     pub dtype: Dtype,
     pub seed: u64,
+    /// Width of a head, when it is not `hidden / heads` (written as `attention.key_length`).
+    pub head_width: Option<u32>,
+    /// Mixture-of-experts feed-forwards, in place of the dense one.
+    pub experts: Option<TinyExperts>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct TinyExperts {
+    pub count: u32,
+    pub per_token: u32,
+    pub width: u32,
 }
 
 impl TinySpec {
@@ -97,6 +109,13 @@ impl TinySpec {
             tied: false,
             dtype,
             seed: 7,
+            // Qwen 3's heads are wider than the hidden size over the head count; so are these.
+            head_width: matches!(arch, ModelArch::Qwen3 | ModelArch::Qwen3Moe).then_some(32),
+            experts: (arch == ModelArch::Qwen3Moe).then_some(TinyExperts {
+                count: 6,
+                per_token: 2,
+                width: 32,
+            }),
         }
     }
 
@@ -108,6 +127,12 @@ impl TinySpec {
             heads: 8,
             kv_heads: 2,
             vocab: 48,
+            // Expert rows (the down projection's) in whole 256-element blocks too.
+            experts: (arch == ModelArch::Qwen3Moe).then_some(TinyExperts {
+                count: 4,
+                per_token: 2,
+                width: 256,
+            }),
             ..TinySpec::small(arch, dtype)
         }
     }
@@ -126,7 +151,11 @@ impl TinySpec {
     }
 
     fn head_dim(&self) -> u32 {
-        self.hidden / self.heads
+        self.head_width.unwrap_or(self.hidden / self.heads)
+    }
+
+    fn qk_norm(&self) -> bool {
+        matches!(self.arch, ModelArch::Qwen3 | ModelArch::Qwen3Moe)
     }
 }
 
@@ -226,20 +255,28 @@ fn tensors(spec: &TinySpec, vector_dtype: Dtype) -> Vec<TensorData> {
         spec.vocab as usize,
     );
     let kv_dim = (spec.kv_heads * spec.head_dim()) as usize;
+    let q_dim = (spec.heads * spec.head_dim()) as usize;
     let mut out = Vec::new();
-    let mut mat = |g: &str, h: &str, rows: usize, cols: usize, rng: &mut Rng| {
-        // Spread chosen so a projection of a normalised vector has entries of order 1.
-        let a = 1.7 / (cols as f32).sqrt();
-        out.push(TensorData {
-            names: (g.to_owned(), h.to_owned()),
-            shape: vec![rows as u64, cols as u64],
-            dtype: spec.dtype,
-            bytes: matrix_bytes(spec.dtype, rows, cols, a, rng),
-        });
-    };
+    // `count` matrices of `rows x cols` in one tensor where `count` is given (experts).
+    let mut mat =
+        |g: &str, h: &str, count: Option<usize>, rows: usize, cols: usize, rng: &mut Rng| {
+            // Spread chosen so a projection of a normalised vector has entries of order 1.
+            let a = 1.7 / (cols as f32).sqrt();
+            let n = count.unwrap_or(1);
+            out.push(TensorData {
+                names: (g.to_owned(), h.to_owned()),
+                shape: match count {
+                    Some(c) => vec![c as u64, rows as u64, cols as u64],
+                    None => vec![rows as u64, cols as u64],
+                },
+                dtype: spec.dtype,
+                bytes: matrix_bytes(spec.dtype, n * rows, cols, a, rng),
+            });
+        };
     mat(
         "token_embd.weight",
         "model.embed_tokens.weight",
+        None,
         vocab,
         hidden,
         &mut rng,
@@ -266,22 +303,47 @@ fn tensors(spec: &TinySpec, vector_dtype: Dtype) -> Vec<TensorData> {
     for i in 0..spec.layers {
         let g = |s: &str| format!("blk.{i}.{s}");
         let h = |s: &str| format!("model.layers.{i}.{s}");
-        for (gn, hn, rows, cols) in [
-            ("attn_q", "self_attn.q_proj", hidden, hidden),
-            ("attn_k", "self_attn.k_proj", kv_dim, hidden),
-            ("attn_v", "self_attn.v_proj", kv_dim, hidden),
-            ("attn_output", "self_attn.o_proj", hidden, hidden),
+        let dense = [
             ("ffn_gate", "mlp.gate_proj", inter, hidden),
             ("ffn_up", "mlp.up_proj", inter, hidden),
             ("ffn_down", "mlp.down_proj", hidden, inter),
-        ] {
+        ];
+        for (gn, hn, rows, cols) in [
+            ("attn_q", "self_attn.q_proj", q_dim, hidden),
+            ("attn_k", "self_attn.k_proj", kv_dim, hidden),
+            ("attn_v", "self_attn.v_proj", kv_dim, hidden),
+            ("attn_output", "self_attn.o_proj", hidden, q_dim),
+        ]
+        .into_iter()
+        .chain(dense.into_iter().filter(|_| spec.experts.is_none()))
+        {
             mat(
                 &g(&format!("{gn}.weight")),
                 &h(&format!("{hn}.weight")),
+                None,
                 rows,
                 cols,
                 &mut rng,
             );
+        }
+        if let Some(x) = spec.experts {
+            // llama.cpp's names; no Hugging Face names (those models are GGUF only here).
+            let (count, width) = (x.count as usize, x.width as usize);
+            mat(&g("ffn_gate_inp.weight"), "", None, count, hidden, &mut rng);
+            for (gn, rows, cols) in [
+                ("ffn_gate_exps", width, hidden),
+                ("ffn_up_exps", width, hidden),
+                ("ffn_down_exps", hidden, width),
+            ] {
+                mat(
+                    &g(&format!("{gn}.weight")),
+                    "",
+                    Some(count),
+                    rows,
+                    cols,
+                    &mut rng,
+                );
+            }
         }
         vec1(
             g("attn_norm.weight"),
@@ -325,6 +387,25 @@ fn tensors(spec: &TinySpec, vector_dtype: Dtype) -> Vec<TensorData> {
                 &mut rng,
             );
         }
+        if spec.qk_norm() {
+            let d = spec.head_dim() as usize;
+            vec1(
+                g("attn_q_norm.weight"),
+                h("self_attn.q_norm.weight"),
+                d,
+                1.0,
+                0.2,
+                &mut rng,
+            );
+            vec1(
+                g("attn_k_norm.weight"),
+                h("self_attn.k_norm.weight"),
+                d,
+                1.0,
+                0.2,
+                &mut rng,
+            );
+        }
     }
     vec1(
         "output_norm.weight".into(),
@@ -335,7 +416,14 @@ fn tensors(spec: &TinySpec, vector_dtype: Dtype) -> Vec<TensorData> {
         &mut rng,
     );
     if !spec.tied {
-        mat("output.weight", "lm_head.weight", vocab, hidden, &mut rng);
+        mat(
+            "output.weight",
+            "lm_head.weight",
+            None,
+            vocab,
+            hidden,
+            &mut rng,
+        );
     }
     out.extend(vectors);
     out
@@ -430,6 +518,19 @@ fn gguf_bytes(spec: &TinySpec, extras: &GgufExtras) -> Vec<u8> {
         &format!("{arch}.context_length"),
         spec.max_positions,
     );
+    if let Some(d) = spec.head_width {
+        u(&mut meta, &format!("{arch}.attention.key_length"), d);
+        u(&mut meta, &format!("{arch}.attention.value_length"), d);
+    }
+    if let Some(x) = spec.experts {
+        u(&mut meta, &format!("{arch}.expert_count"), x.count);
+        u(&mut meta, &format!("{arch}.expert_used_count"), x.per_token);
+        u(
+            &mut meta,
+            &format!("{arch}.expert_feed_forward_length"),
+            x.width,
+        );
+    }
     for (key, v) in &extras.u32_meta {
         u(&mut meta, key, *v);
     }
@@ -557,10 +658,85 @@ struct OracleLayer {
     k_bias: Option<Vec<f64>>,
     v_bias: Option<Vec<f64>>,
     o_bias: Option<Vec<f64>>,
+    q_norm: Option<Vec<f64>>,
+    k_norm: Option<Vec<f64>>,
     ffn_norm: Vec<f64>,
+    ffn: OracleFfn,
+}
+
+struct OracleSwiGlu {
     gate: Vec<Vec<f64>>,
     up: Vec<Vec<f64>>,
     down: Vec<Vec<f64>>,
+}
+
+impl OracleSwiGlu {
+    fn new(w: &ModelWeights, f: &SwiGluBlock) -> OracleSwiGlu {
+        OracleSwiGlu {
+            gate: rows_of(w, &f.gate),
+            up: rows_of(w, &f.up),
+            down: rows_of(w, &f.down),
+        }
+    }
+
+    fn apply(&self, x: &[f64]) -> Vec<f64> {
+        let gate = matvec(&self.gate, x, None);
+        let up = matvec(&self.up, x, None);
+        let act: Vec<f64> = gate
+            .iter()
+            .zip(&up)
+            .map(|(g, u)| g / (1.0 + (-g).exp()) * u)
+            .collect();
+        matvec(&self.down, &act, None)
+    }
+}
+
+enum OracleFfn {
+    Dense(OracleSwiGlu),
+    Moe {
+        router: Vec<Vec<f64>>,
+        experts: Vec<OracleSwiGlu>,
+        per_token: usize,
+        normalize: bool,
+        scale: f64,
+    },
+}
+
+impl OracleFfn {
+    fn apply(&self, x: &[f64]) -> Vec<f64> {
+        match self {
+            OracleFfn::Dense(f) => f.apply(x),
+            OracleFfn::Moe {
+                router,
+                experts,
+                per_token,
+                normalize,
+                scale,
+            } => {
+                let logits = matvec(router, x, None);
+                let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+                let total: f64 = logits.iter().map(|l| (l - max).exp()).sum();
+                let probs: Vec<f64> = logits.iter().map(|l| (l - max).exp() / total).collect();
+                // The largest first; a stable sort keeps the lower index first among equals.
+                let mut order: Vec<usize> = (0..probs.len()).collect();
+                order.sort_by(|&a, &b| probs[b].partial_cmp(&probs[a]).unwrap());
+                let chosen = &order[..*per_token];
+                let sum: f64 = chosen.iter().map(|&e| probs[e]).sum();
+                let mut out = vec![0.0; x.len()];
+                for &e in chosen {
+                    let mut weight = probs[e];
+                    if *normalize {
+                        weight /= sum.max(6.103_515_625e-5);
+                    }
+                    weight *= scale;
+                    for (o, y) in out.iter_mut().zip(experts[e].apply(x)) {
+                        *o += weight * y;
+                    }
+                }
+                out
+            }
+        }
+    }
 }
 
 /// The forward pass again, as plainly as it can be written: `f64` everywhere, the whole
@@ -627,11 +803,25 @@ impl Oracle {
             layers: w
                 .layers()
                 .iter()
-                .map(|l| match (&l.mixer, &l.ffn) {
-                    (Mixer::Attention(a), FeedForward::SwiGlu(f)) => {
+                .map(|l| match (&l.mixer_in, &l.mixer, &l.ffn_in) {
+                    (Connect::Norm(attn_norm), Mixer::Attention(a), Connect::Norm(ffn_norm)) => {
                         assert_eq!(w.residual(), Residual::Single);
+                        let ffn = match &l.ffn {
+                            FeedForward::SwiGlu(f) => OracleFfn::Dense(OracleSwiGlu::new(w, f)),
+                            FeedForward::Moe(m) => OracleFfn::Moe {
+                                router: rows_of(w, &m.router),
+                                experts: m
+                                    .experts
+                                    .iter()
+                                    .map(|f| OracleSwiGlu::new(w, f))
+                                    .collect(),
+                                per_token: m.experts_per_token,
+                                normalize: m.normalize_weights,
+                                scale: f64::from(m.weights_scale),
+                            },
+                        };
                         OracleLayer {
-                            attn_norm: wide(&a.norm),
+                            attn_norm: wide(attn_norm),
                             q: rows_of(w, &a.q),
                             k: rows_of(w, &a.k),
                             v: rows_of(w, &a.v),
@@ -640,15 +830,17 @@ impl Oracle {
                             k_bias: bias(&a.k_bias),
                             v_bias: bias(&a.v_bias),
                             o_bias: bias(&a.o_bias),
-                            ffn_norm: wide(&f.norm),
-                            gate: rows_of(w, &f.gate),
-                            up: rows_of(w, &f.up),
-                            down: rows_of(w, &f.down),
+                            q_norm: bias(&a.q_norm),
+                            k_norm: bias(&a.k_norm),
+                            ffn_norm: wide(ffn_norm),
+                            ffn,
                         }
                     }
                 })
                 .collect(),
-            final_norm: wide(w.final_norm()),
+            final_norm: match w.head() {
+                Head::Norm(n) => wide(n),
+            },
             output: rows_of(w, w.output()),
             kv_dtype,
         }
@@ -702,6 +894,14 @@ impl Oracle {
                 let mut q = matvec(&layer.q, x, layer.q_bias.as_ref());
                 let mut k = matvec(&layer.k, x, layer.k_bias.as_ref());
                 let mut v = matvec(&layer.v, x, layer.v_bias.as_ref());
+                for (heads, norm) in [(&mut q, &layer.q_norm), (&mut k, &layer.k_norm)] {
+                    if let Some(w) = norm {
+                        for head in heads.chunks_exact_mut(d) {
+                            let normed = rms_norm(head, w, self.eps);
+                            head.copy_from_slice(&normed);
+                        }
+                    }
+                }
                 self.rope(&mut q, pos);
                 self.rope(&mut k, pos);
                 self.stored(&mut k);
@@ -711,7 +911,7 @@ impl Oracle {
                 vs.push(v);
             }
             for i in 0..n {
-                let mut attn = vec![0.0f64; self.hidden];
+                let mut attn = vec![0.0f64; self.heads * d];
                 for h in 0..self.heads {
                     let g = h / group;
                     let q = &qs[i][h * d..(h + 1) * d];
@@ -735,14 +935,7 @@ impl Oracle {
                     *x += o;
                 }
                 let n2 = rms_norm(&xs[i], &layer.ffn_norm, self.eps);
-                let gate = matvec(&layer.gate, &n2, None);
-                let up = matvec(&layer.up, &n2, None);
-                let act: Vec<f64> = gate
-                    .iter()
-                    .zip(&up)
-                    .map(|(g, u)| g / (1.0 + (-g).exp()) * u)
-                    .collect();
-                let down = matvec(&layer.down, &act, None);
+                let down = layer.ffn.apply(&n2);
                 for (x, dn) in xs[i].iter_mut().zip(down) {
                     *x += dn;
                 }

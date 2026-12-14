@@ -88,7 +88,9 @@ pub use pool::VulkanKvStore;
 use crate::batch::check_batch;
 use crate::dequant::dequantize_row;
 use crate::kv::{KvDtype, KvLayout};
-use crate::model::{FeedForward, Matrix, Mixer, ModelWeights, Residual, RopePairing};
+use crate::model::{
+    Connect, FeedForward, Head, Matrix, Mixer, ModelWeights, Residual, RopePairing,
+};
 use crate::rope::rope_table;
 use crate::segments::{PARTIAL_SLOTS_PER_TOKEN, SEGMENT, attention_call};
 use crate::{BackendOptions, BufferHandle, ComputeBackend, FenceId, argmax};
@@ -268,13 +270,18 @@ fn gemm_kernel(dtype: Dtype) -> Result<Kernel> {
 
 /// Where each layer's vectors are in the vectors buffer, in floats, block by block.
 struct LayerVectors {
+    mixer_in: ConnectVectors,
     mixer: MixerVectors,
+    ffn_in: ConnectVectors,
     ffn: FfnVectors,
+}
+
+enum ConnectVectors {
+    Norm(u32),
 }
 
 enum MixerVectors {
     Attention {
-        norm: u32,
         q_bias: Option<u32>,
         k_bias: Option<u32>,
         v_bias: Option<u32>,
@@ -283,7 +290,7 @@ enum MixerVectors {
 }
 
 enum FfnVectors {
-    SwiGlu { norm: u32 },
+    SwiGlu,
 }
 
 /// The buffers of the forward pass, all made when the backend is built.
@@ -475,6 +482,12 @@ impl VulkanBackend {
         most_threads: u32,
     ) -> Result<VulkanBackend> {
         let cfg = weights.config();
+        if let Some(what) = weights.cpu_only() {
+            return Err(EngineError::Unsupported(format!(
+                "the model has {what}, which only the CPU backend runs so far; the Vulkan \
+                 kernels for it are stage 7 of docs/MODEL_SUPPORT_PLAN.md"
+            )));
+        }
         opts.validate(cfg.max_position_embeddings)?;
         let layout = KvLayout::for_model(cfg, opts.block_tokens, opts.kv_dtype)?;
         for m in weights.matrices() {
@@ -620,23 +633,39 @@ impl VulkanBackend {
                 b.as_deref().map(put).transpose()
             };
             // The two norms first, then the biases: the order the buffer has always had.
+            let mixer_in = match &layer.mixer_in {
+                Connect::Norm(w) => ConnectVectors::Norm(put(w)?),
+            };
+            let ffn_in = match &layer.ffn_in {
+                Connect::Norm(w) => ConnectVectors::Norm(put(w)?),
+            };
             let (mixer, ffn) = match (&layer.mixer, &layer.ffn) {
-                (Mixer::Attention(a), FeedForward::SwiGlu(f)) => {
-                    let attn_norm = put(&a.norm)?;
-                    let ffn_norm = put(&f.norm)?;
+                (Mixer::Attention(a), FeedForward::SwiGlu(_)) => {
                     let mixer = MixerVectors::Attention {
-                        norm: attn_norm,
                         q_bias: bias(&mut put, &a.q_bias)?,
                         k_bias: bias(&mut put, &a.k_bias)?,
                         v_bias: bias(&mut put, &a.v_bias)?,
                         o_bias: bias(&mut put, &a.o_bias)?,
                     };
-                    (mixer, FfnVectors::SwiGlu { norm: ffn_norm })
+                    (mixer, FfnVectors::SwiGlu)
+                }
+                (_, FeedForward::Moe(_)) => {
+                    return Err(EngineError::Unsupported(
+                        "a mixture of experts, which the Vulkan backend does not run yet"
+                            .to_owned(),
+                    ));
                 }
             };
-            layer_vectors.push(LayerVectors { mixer, ffn });
+            layer_vectors.push(LayerVectors {
+                mixer_in,
+                mixer,
+                ffn_in,
+                ffn,
+            });
         }
-        let final_norm = put(weights.final_norm())?;
+        let final_norm = match weights.head() {
+            Head::Norm(w) => put(w)?,
+        };
         let rope = rope_table(cfg.rope_theta, cfg.head_dim() as usize, opts.max_context);
 
         let device = |count: usize, what| core.alloc(count * 4, Place::Device, true, what);
@@ -883,18 +912,20 @@ impl VulkanBackend {
         };
 
         // One residual stream: a block leaves its output in `proj`, and the next norm (the
-        // next block's first step, or the final norm) adds it to `x` before normalising. The
+        // next block's connection, or the final norm) adds it to `x` before normalising. The
         // first block has nothing to add.
         match self.weights.residual() {
             Residual::Single => {}
         }
         let mut pending = false;
         for (layer, lv) in self.weights.layers().iter().zip(&self.layer_vectors) {
+            match &lv.mixer_in {
+                ConnectVectors::Norm(w) => norm(0, t, pending, *w)?,
+            }
             match (&layer.mixer, &lv.mixer) {
                 (
                     Mixer::Attention(lw),
                     MixerVectors::Attention {
-                        norm: attn_norm,
                         q_bias,
                         k_bias,
                         v_bias,
@@ -902,7 +933,6 @@ impl VulkanBackend {
                     },
                 ) => {
                     let l = lw.kv_layer as usize;
-                    norm(0, t, pending, *attn_norm)?;
                     self.gemv(pass, &lw.q, &b.n, &b.q, *q_bias, t)?;
                     self.gemv(pass, &lw.k, &b.n, &b.k, *k_bias, t)?;
                     self.gemv(pass, &lw.v, &b.n, &b.v, *v_bias, t)?;
@@ -981,9 +1011,16 @@ impl VulkanBackend {
                 }
             }
             pending = true;
+            match &lv.ffn_in {
+                ConnectVectors::Norm(w) => norm(0, t, pending, *w)?,
+            }
             match (&layer.ffn, &lv.ffn) {
-                (FeedForward::SwiGlu(lw), FfnVectors::SwiGlu { norm: ffn_norm }) => {
-                    norm(0, t, pending, *ffn_norm)?;
+                (FeedForward::Moe(_), _) => {
+                    return Err(EngineError::Unsupported(
+                        "a mixture of experts on the Vulkan backend".to_owned(),
+                    ));
+                }
+                (FeedForward::SwiGlu(lw), FfnVectors::SwiGlu) => {
                     self.gemv(pass, &lw.gate, &b.n, &b.gate, None, t)?;
                     self.gemv(pass, &lw.up, &b.n, &b.up, None, t)?;
                     let swiglu = SwigluParams {

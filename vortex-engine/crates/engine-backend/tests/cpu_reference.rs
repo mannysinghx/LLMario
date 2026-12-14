@@ -1,4 +1,4 @@
-//! The CPU backend against the oracle: every weight format, both model families, both sources,
+//! The CPU backend against the oracle: every weight format, every model family, both sources,
 //! both KV element types and both block sizes; prefill, decode, batching and forks.
 
 mod common;
@@ -95,11 +95,40 @@ fn prompt_and_decode(
 #[test]
 fn every_weight_format_matches_the_oracle() {
     for dtype in SUPPORTED_WEIGHT_DTYPES {
-        for arch in [ModelArch::Llama3, ModelArch::Qwen25] {
+        for arch in [
+            ModelArch::Llama3,
+            ModelArch::Qwen25,
+            ModelArch::Qwen3,
+            ModelArch::Qwen3Moe,
+        ] {
             let model = write_gguf(&TinySpec::for_dtype(arch, dtype));
             // 20 + 14 tokens: three blocks of 16, with the prompt ending inside the second.
             let worst = prompt_and_decode(&model, 16, KvDtype::F16, SimdLevel::Scalar, 20, 14);
             println!("{dtype} {arch:?}: largest logit difference {worst:.2e}");
+        }
+    }
+}
+
+/// Qwen 3's blocks on the CPU's best SIMD level too, with both KV element types: query and key
+/// head norms, heads wider than the hidden size over the head count, and (for `qwen3moe`)
+/// a mixture of experts in prefill batches large enough that every expert gets tokens.
+#[test]
+fn qwen3_blocks_match_the_oracle() {
+    for arch in [ModelArch::Qwen3, ModelArch::Qwen3Moe] {
+        let model = write_gguf(&TinySpec::small(arch, Dtype::F32));
+        let w = model.open();
+        assert_eq!(
+            (w.config().q_dim(), w.config().hidden_size),
+            (128, 64),
+            "the query heads are wider than the hidden size"
+        );
+        for (level, kv) in [
+            (SimdLevel::best(), KvDtype::F32),
+            (SimdLevel::Scalar, KvDtype::F32),
+            (SimdLevel::best(), KvDtype::F16),
+        ] {
+            let worst = prompt_and_decode(&model, 16, kv, level, 37, 20);
+            println!("{arch:?} {level:?} {kv:?}: largest logit difference {worst:.2e}");
         }
     }
 }

@@ -3,8 +3,11 @@
 //!
 //! # A model is a list of layers
 //!
-//! Each [`Layer`] is a token mixer ([`Mixer`]) followed by a feed-forward ([`FeedForward`]),
-//! and the model has one residual style ([`Residual`]). The backends loop over the layers and
+//! Each [`Layer`] is a token mixer ([`Mixer`]) followed by a feed-forward ([`FeedForward`]).
+//! What feeds each block from the residual stream, and adds its output back, is a
+//! [`Connect`] of its own (an RMS norm today), and the model's last one is its [`Head`]; the
+//! model has one residual style ([`Residual`]). The blocks themselves only map their input to
+//! their output. The backends loop over the layers and
 //! run each block by its kind. Which blocks a model has, and where its tensors are, is the
 //! business of its recipe ([`crate::recipe`]); a new architecture is a new recipe over the
 //! blocks that exist, and a new kind of block is a new variant here that every backend must
@@ -69,14 +72,31 @@ impl Matrix {
 /// How a layer's blocks add to the hidden state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Residual {
-    /// One stream: each block normalises it, and its output is added back to it.
+    /// One stream: each block reads it through a [`Connect::Norm`], and its output is added
+    /// back to it.
     Single,
 }
 
-/// One layer: a token mixer, then a feed-forward.
+/// What a block reads from the residual stream (and how its output goes back).
+#[derive(Debug, Clone)]
+pub enum Connect {
+    /// RMS norm with these weights; the block's output is added to the stream.
+    Norm(Vec<f32>),
+}
+
+/// What the output projection reads from the residual stream at the end.
+#[derive(Debug, Clone)]
+pub enum Head {
+    /// RMS norm with these weights.
+    Norm(Vec<f32>),
+}
+
+/// One layer: a token mixer, then a feed-forward, each fed by its own [`Connect`].
 #[derive(Debug, Clone)]
 pub struct Layer {
+    pub mixer_in: Connect,
     pub mixer: Mixer,
+    pub ffn_in: Connect,
     pub ffn: FeedForward,
 }
 
@@ -92,13 +112,18 @@ pub enum Mixer {
 pub enum FeedForward {
     /// `down(silu(gate(x)) * up(x))`.
     SwiGlu(SwiGluBlock),
+    /// A router's choice of SwiGLU experts, weighted.
+    Moe(MoeBlock),
 }
 
-/// Grouped-query attention: RMS norm, projections to queries, keys and values (each with an
-/// optional bias), rotary embedding, attention over the cache, and an output projection.
+/// Grouped-query attention: projections to queries, keys and values (each with an optional
+/// bias), optional RMS norms of each query and key head, rotary embedding, attention over the
+/// cache, and an output projection.
+///
+/// The query heads together are `num_attention_heads * head_dim` wide, which need not be the
+/// hidden size: `q` maps the hidden size to that width and `o` maps it back.
 #[derive(Debug, Clone)]
 pub struct AttentionBlock {
-    pub norm: Vec<f32>,
     pub q: Matrix,
     pub k: Matrix,
     pub v: Matrix,
@@ -107,14 +132,35 @@ pub struct AttentionBlock {
     pub k_bias: Option<Vec<f32>>,
     pub v_bias: Option<Vec<f32>>,
     pub o_bias: Option<Vec<f32>>,
+    /// RMS-norm weights (one head wide) applied to every query head, after the bias and
+    /// before rotation.
+    pub q_norm: Option<Vec<f32>>,
+    /// The same for every key head.
+    pub k_norm: Option<Vec<f32>>,
     /// Which layer of the KV cache holds this block's keys and values.
     pub kv_layer: u32,
 }
 
-/// RMS norm, then a SwiGLU feed-forward.
+/// A mixture of SwiGLU experts.
+///
+/// For each token: the router's logits go through a softmax over all experts; the
+/// `experts_per_token` largest probabilities choose the experts and are their weights,
+/// divided by their sum where `normalize_weights` (the sum held at least 2^-14, as llama.cpp
+/// does) and then multiplied by `weights_scale`. The output is the weighted sum of the chosen
+/// experts' outputs.
+#[derive(Debug, Clone)]
+pub struct MoeBlock {
+    /// `num_experts` rows of the hidden size.
+    pub router: Matrix,
+    pub experts: Vec<SwiGluBlock>,
+    pub experts_per_token: usize,
+    pub normalize_weights: bool,
+    pub weights_scale: f32,
+}
+
+/// A SwiGLU feed-forward.
 #[derive(Debug, Clone)]
 pub struct SwiGluBlock {
-    pub norm: Vec<f32>,
     pub gate: Matrix,
     pub up: Matrix,
     pub down: Matrix,
@@ -126,10 +172,20 @@ impl Layer {
         let mixer = match &self.mixer {
             Mixer::Attention(a) => [&a.q, &a.k, &a.v, &a.o],
         };
-        let ffn = match &self.ffn {
-            FeedForward::SwiGlu(f) => [&f.gate, &f.up, &f.down],
+        let ffn: Box<dyn Iterator<Item = &Matrix> + '_> = match &self.ffn {
+            FeedForward::SwiGlu(f) => Box::new(f.matrices()),
+            FeedForward::Moe(m) => Box::new(
+                std::iter::once(&m.router).chain(m.experts.iter().flat_map(SwiGluBlock::matrices)),
+            ),
         };
         mixer.into_iter().chain(ffn)
+    }
+}
+
+impl SwiGluBlock {
+    /// Gate, up and down.
+    pub fn matrices(&self) -> impl Iterator<Item = &Matrix> {
+        [&self.gate, &self.up, &self.down].into_iter()
     }
 }
 
@@ -169,7 +225,7 @@ pub struct ModelWeights {
     residual: Residual,
     embed: Matrix,
     layers: Vec<Layer>,
-    final_norm: Vec<f32>,
+    head: Head,
     output: Matrix,
 }
 
@@ -241,7 +297,7 @@ impl ModelWeights {
         }
         let rope = match config.arch {
             ModelArch::Llama3 => RopePairing::Adjacent,
-            ModelArch::Qwen25 => RopePairing::HalfSplit,
+            ModelArch::Qwen25 | ModelArch::Qwen3 | ModelArch::Qwen3Moe => RopePairing::HalfSplit,
         };
         Self::resolve(Source::Gguf(file), config, rope)
     }
@@ -263,7 +319,9 @@ impl ModelWeights {
         };
         let embed = matrix(&source, embed_name, vocab, hidden)?;
         let (layers, residual) = match config.arch {
-            ModelArch::Llama3 | ModelArch::Qwen25 => recipe::dense(&source, &config)?,
+            ModelArch::Llama3 | ModelArch::Qwen25 | ModelArch::Qwen3 | ModelArch::Qwen3Moe => {
+                recipe::transformer(&source, &config)?
+            }
         };
         // The KV cache has one layer for each layer of the configuration (`KvLayout`).
         for (i, layer) in layers.iter().enumerate() {
@@ -283,7 +341,7 @@ impl ModelWeights {
         } else {
             ("model.norm.weight", "lm_head.weight")
         };
-        let final_norm = vector(&source, norm_name, hidden)?;
+        let head = Head::Norm(vector(&source, norm_name, hidden)?);
         // A tied output projection is the embedding matrix. GGUF says so by leaving the tensor
         // out; `config.json` says so with a flag, and the file may or may not repeat the tensor.
         let output = if source.tensor(output_name).is_some() {
@@ -300,7 +358,7 @@ impl ModelWeights {
             residual,
             embed,
             layers,
-            final_norm,
+            head,
             output,
         })
     }
@@ -331,8 +389,9 @@ impl ModelWeights {
         self.residual
     }
 
-    pub fn final_norm(&self) -> &[f32] {
-        &self.final_norm
+    /// What the output projection reads.
+    pub fn head(&self) -> &Head {
+        &self.head
     }
 
     pub fn output(&self) -> &Matrix {
@@ -357,6 +416,27 @@ impl ModelWeights {
         assert!(row < m.rows, "row {row} of a matrix with {} rows", m.rows);
         let start = m.offset + row * m.row_bytes;
         &self.source.bytes()[start..start + m.row_bytes]
+    }
+
+    /// What about this model only the CPU backend runs so far, if anything. The GPU backends
+    /// refuse such a model with this reason (docs/MODEL_SUPPORT_PLAN.md, stage 7).
+    pub fn cpu_only(&self) -> Option<&'static str> {
+        if self.config.q_dim() != self.config.hidden_size {
+            return Some("query heads whose total width is not the hidden size");
+        }
+        for layer in &self.layers {
+            match &layer.mixer {
+                Mixer::Attention(a) if a.q_norm.is_some() || a.k_norm.is_some() => {
+                    return Some("query and key head norms");
+                }
+                Mixer::Attention(_) => {}
+            }
+            match &layer.ffn {
+                FeedForward::Moe(_) => return Some("mixture-of-experts feed-forwards"),
+                FeedForward::SwiGlu(_) => {}
+            }
+        }
+        None
     }
 
     /// Every matrix of the model, each once (a tied output projection is not repeated).
@@ -408,6 +488,40 @@ pub(crate) fn matrix(source: &Source, name: &str, rows: usize, cols: usize) -> R
         offset: t.file_offset as usize,
         row_bytes,
     })
+}
+
+/// A three-dimensional tensor of `count` matrices of `rows x cols`, one after another (as
+/// GGUF stores the experts of a layer), as `count` matrices.
+pub(crate) fn matrices(
+    source: &Source,
+    name: &str,
+    count: usize,
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<Matrix>> {
+    let t = source.tensor(name).ok_or_else(|| missing(source, name))?;
+    if t.shape != [count as u64, rows as u64, cols as u64] {
+        return Err(wrong_shape(source, &t, &[count, rows, cols]));
+    }
+    if !weight_dtype_supported(t.dtype) {
+        return Err(EngineError::Unsupported(format!(
+            "tensor `{name}` is {}; the backends run f32, f16, bf16, q4_0, q5_0, q8_0, q4_K and \
+             q6_K weights",
+            t.dtype
+        )));
+    }
+    let layout = t.dtype.layout();
+    let row_bytes = cols / layout.block_elems as usize * layout.block_bytes as usize;
+    debug_assert_eq!(row_bytes * rows * count, t.data.len());
+    Ok((0..count)
+        .map(|e| Matrix {
+            dtype: t.dtype,
+            rows,
+            cols,
+            offset: t.file_offset as usize + e * rows * row_bytes,
+            row_bytes,
+        })
+        .collect())
 }
 
 /// A one-dimensional tensor, decoded to `f32`.
