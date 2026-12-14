@@ -36,6 +36,37 @@ impl Device for MetalBackend {
 
 parity_tests!(MetalBackend);
 
+/// Q5_K matrices (stage 7 part A): Metal against the CPU reference, as every format the GPUs
+/// share is checked (`every_weight_format_matches_the_cpu_reference`), through both the
+/// small-batch and the tile kernels.
+#[test]
+fn q5_k_matrices_match_the_cpu_reference() {
+    use common::parity::{Twin, options};
+    use common::{Rng, TinySpec, write_gguf};
+    use engine_backend::KvDtype;
+    use engine_core::ModelArch;
+    use engine_weights::Dtype;
+    for arch in [ModelArch::Llama3, ModelArch::Qwen25] {
+        let model = write_gguf(&TinySpec::for_dtype(arch, Dtype::Q5_K));
+        for kv in [KvDtype::F32, KvDtype::F16] {
+            let mut twin = Twin::<MetalBackend>::new(&model, options(16, kv), 1);
+            // 41 tokens go through the tile kernels; the decode steps through the others.
+            let prompt = Rng::new(model.spec.seed + 1).tokens(41, model.spec.vocab);
+            twin.prompt_and_decode(0, &prompt, 14);
+            assert_eq!(twin.decode_rows, 15);
+            if kv == KvDtype::F32 {
+                assert!(
+                    twin.worst_logit <= 1e-4,
+                    "{}: {:e}",
+                    twin.label,
+                    twin.worst_logit
+                );
+            }
+            twin.report();
+        }
+    }
+}
+
 /// A row with more chunks of columns than a threadgroup of the small-batch matrix kernels has
 /// threads: the threads take the row's chunks in turns. With threadgroups of 1,024 threads
 /// that takes a row of more than 65,536 columns, so the threadgroups are held to one SIMD

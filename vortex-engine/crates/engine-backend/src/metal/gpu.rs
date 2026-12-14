@@ -35,6 +35,7 @@ pub(super) enum Kernel {
     GemvQ5_0,
     GemvQ8_0,
     GemvQ4K,
+    GemvQ5K,
     GemvQ6K,
     GemmF32,
     GemmF16,
@@ -43,10 +44,11 @@ pub(super) enum Kernel {
     GemmQ5_0,
     GemmQ8_0,
     GemmQ4K,
+    GemmQ5K,
     GemmQ6K,
 }
 
-const KERNEL_NAMES: [&str; 23] = [
+const KERNEL_NAMES: [&str; 25] = [
     "fused_rmsnorm_residual",
     "rope_inplace",
     "kv_store",
@@ -61,6 +63,7 @@ const KERNEL_NAMES: [&str; 23] = [
     "fused_dequant_gemv_q5_0",
     "fused_dequant_gemv_q8_0",
     "fused_dequant_gemv_q4_k",
+    "fused_dequant_gemv_q5_k",
     "fused_dequant_gemv_q6_k",
     "fused_dequant_gemm_f32",
     "fused_dequant_gemm_f16",
@@ -69,6 +72,7 @@ const KERNEL_NAMES: [&str; 23] = [
     "fused_dequant_gemm_q5_0",
     "fused_dequant_gemm_q8_0",
     "fused_dequant_gemm_q4_k",
+    "fused_dequant_gemm_q5_k",
     "fused_dequant_gemm_q6_k",
 ];
 

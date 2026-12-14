@@ -47,6 +47,16 @@ pub const DECODED_WEIGHT_DTYPES: [Dtype; 10] = [
     Dtype::IQ4_NL,
 ];
 
+/// Formats the Metal backend also multiplies, beyond [`SUPPORTED_WEIGHT_DTYPES`]: those whose
+/// Metal kernels came first (stage 7 of docs/MODEL_SUPPORT_PLAN.md; Vulkan follows in its
+/// part F).
+pub const METAL_EXTRA_WEIGHT_DTYPES: [Dtype; 1] = [Dtype::Q5_K];
+
+/// Whether the Metal backend multiplies matrices of `dtype`.
+pub fn weight_dtype_on_metal(dtype: Dtype) -> bool {
+    weight_dtype_supported(dtype) || METAL_EXTRA_WEIGHT_DTYPES.contains(&dtype)
+}
+
 /// Whether every backend multiplies matrices of `dtype`.
 pub fn weight_dtype_supported(dtype: Dtype) -> bool {
     SUPPORTED_WEIGHT_DTYPES.contains(&dtype)

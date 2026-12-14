@@ -27,7 +27,8 @@
 //!
 //! - A matrix in a format outside [`DECODED_WEIGHT_DTYPES`](crate::dequant::DECODED_WEIGHT_DTYPES).
 //!   The GPU backends also refuse, when they are built, a matrix outside
-//!   [`SUPPORTED_WEIGHT_DTYPES`](crate::dequant::SUPPORTED_WEIGHT_DTYPES) (Q5_K and IQ4_NL).
+//!   [`SUPPORTED_WEIGHT_DTYPES`](crate::dequant::SUPPORTED_WEIGHT_DTYPES): Metal refuses
+//!   IQ4_NL, and Vulkan Q5_K and IQ4_NL.
 //! - A tensor whose shape disagrees with the configuration, or that is missing.
 //! - Rotary-embedding variants the forward pass does not implement: a GGUF with
 //!   `rope_freqs.weight` (Llama-3.1 frequency factors), a `rope.scaling.type` other than `none`,

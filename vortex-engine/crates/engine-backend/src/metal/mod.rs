@@ -225,6 +225,7 @@ fn gemv_kernel(dtype: Dtype) -> Result<Kernel> {
         Dtype::Q5_0 => Kernel::GemvQ5_0,
         Dtype::Q8_0 => Kernel::GemvQ8_0,
         Dtype::Q4_K => Kernel::GemvQ4K,
+        Dtype::Q5_K => Kernel::GemvQ5K,
         Dtype::Q6_K => Kernel::GemvQ6K,
         other => {
             return Err(EngineError::Unsupported(format!(
@@ -244,6 +245,7 @@ fn gemm_kernel(dtype: Dtype) -> Result<Kernel> {
         Kernel::GemvQ5_0 => Kernel::GemmQ5_0,
         Kernel::GemvQ8_0 => Kernel::GemmQ8_0,
         Kernel::GemvQ4K => Kernel::GemmQ4K,
+        Kernel::GemvQ5K => Kernel::GemmQ5K,
         Kernel::GemvQ6K => Kernel::GemmQ6K,
         other => return Err(fault(format!("{other:?} is not a matrix kernel"))),
     })

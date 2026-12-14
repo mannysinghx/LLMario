@@ -5,7 +5,9 @@
 
 use crate::args::{Opt, Parsed, flag, opt};
 use engine_backend::ModelWeights;
-use engine_backend::dequant::{weight_dtype_decoded, weight_dtype_supported};
+use engine_backend::dequant::{
+    weight_dtype_decoded, weight_dtype_on_metal, weight_dtype_supported,
+};
 use engine_core::{ModelConfig, Qwen4Config, Qwen4Mixer};
 use engine_weights::{GgufFile, MetaValue};
 use std::collections::BTreeMap;
@@ -209,6 +211,8 @@ fn report(file: &GgufFile, tensors: bool) -> String {
         // there.
         let note = if weight_dtype_supported(*format) {
             ""
+        } else if weight_dtype_on_metal(*format) {
+            "  (matrices on the CPU and Metal backends only)"
         } else if weight_dtype_decoded(*format) {
             "  (matrices on the CPU backend only)"
         } else {

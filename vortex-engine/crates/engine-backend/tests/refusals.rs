@@ -312,8 +312,9 @@ fn nan_logits_are_an_error() {
     assert!(err.to_string().contains("logit 0 is NaN"), "{err}");
 }
 
-/// Q5_K and IQ4_NL matrices: the CPU runs them, and the GPU backends refuse them by name when
-/// they are built, not at the first batch (stage 7 of docs/MODEL_SUPPORT_PLAN.md).
+/// Q5_K and IQ4_NL matrices: the CPU runs them, Metal runs Q5_K (stage 7 part A of
+/// docs/MODEL_SUPPORT_PLAN.md), and a GPU backend refuses the others by name when it is built,
+/// not at the first batch.
 #[test]
 fn cpu_only_formats_run_on_the_cpu_and_the_gpus_name_them() {
     for dtype in [Dtype::Q5_K, Dtype::IQ4_NL] {
@@ -323,10 +324,13 @@ fn cpu_only_formats_run_on_the_cpu_and_the_gpus_name_them() {
         let name = dtype.to_string();
         #[cfg(target_os = "macos")]
         {
-            let err = engine_backend::metal::MetalBackend::new(weights.clone(), options())
-                .err()
-                .expect("Metal refuses");
-            assert!(err.to_string().contains(&name), "{err}");
+            let metal = engine_backend::metal::MetalBackend::new(weights.clone(), options());
+            if dtype == Dtype::Q5_K {
+                assert!(metal.is_ok(), "Metal runs Q5_K");
+            } else {
+                let err = metal.err().expect("Metal refuses");
+                assert!(err.to_string().contains(&name), "{err}");
+            }
         }
         if std::env::var_os("VORTEX_VULKAN_LOADER").is_some() || cfg!(target_os = "linux") {
             let err = engine_backend::vulkan::VulkanBackend::new(weights.clone(), options())

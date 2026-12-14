@@ -153,6 +153,37 @@ static inline void deq_q4_k(device const uchar *row, uint c0, uint n, uint cols,
     }
 }
 
+// Q5_K: Q4_K's layout with 32 bytes of fifth bits between the scales and the nibbles: d and
+// dmin (halves), 12 bytes of scales and minima, qh[32], qs[128]. The fifth bit of element l of
+// sub-block `sub` is bit `sub` of qh[l]; a weight is d * scale * (nibble + 16 * bit) - dmin *
+// minimum. The product is exact (a half times a 6-bit scale times a 5-bit code), so one fma
+// rounds as the reference's product and difference do.
+static inline void deq_q5_k(device const uchar *row, uint c0, uint n, uint cols, thread float *w) {
+    device const uchar *blk = row + 176u * (c0 / 256u);
+    uint within = c0 % 256u;
+    uint sub = within / 32u;
+    device const uchar *sc = blk + 4;
+    uint scale;
+    uint minimum;
+    if (sub < 4u) {
+        scale = sc[sub] & 63u;
+        minimum = sc[sub + 4u] & 63u;
+    } else {
+        scale = (sc[sub + 4u] & 0xFu) | ((uint(sc[sub - 4u]) >> 6) << 4);
+        minimum = (uint(sc[sub + 4u]) >> 4) | ((uint(sc[sub]) >> 6) << 4);
+    }
+    device const uchar *qh = blk + 16u + within % 32u;
+    device const uchar *q = blk + 48u + (sub / 2u) * 32u + within % 32u;
+    uint shift = 4u * (sub % 2u);
+    float dl = ld_half(blk) * float(scale);
+    float bias = -(ld_half(blk + 2) * float(minimum));
+    for (uint i = 0; i < n / 4u; i++) {
+        uint low = (ld_word(q + 4u * i) >> shift) & 0x0F0F0F0Fu;
+        uint high = ((ld_word(qh + 4u * i) >> sub) & 0x01010101u) << 4;
+        put4(low | high, dl, bias, w + 4u * i);
+    }
+}
+
 // Q6_K: a super-block of 256 is 128 bytes of low nibbles, 64 bytes of high pairs, 16 signed
 // scales and d (half). It is two halves of 128 elements, each four quarters of 32; sixteen
 // elements share a scale; a weight is d * scale * (6-bit - 32).
