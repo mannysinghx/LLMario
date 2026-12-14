@@ -671,9 +671,20 @@ a03c34e (C), 4f1e0c4 (D), then the check record. Part E waits for the owner (see
     weights into anonymous memory.
   - Vortex's runs map the file and allocated at most 42 MB. The swap did not grow during them
     after that.
-- **Next, the owner's call.** To settle the step 22 difference, rerun llama.cpp with
-  `--no-repack` (weights stay mapped from the file), keeping its per-step log-probabilities
-  for `text-colours`, and compare the drift step by step.
+- **Settled (owner: "Yes, rerun it").** llama.cpp was run again with `--no-repack`, so its
+  weights stay mapped from the file.
+  - It was ready in 6 s, and swap did not grow. That backs up repacking as the cause of the
+    earlier jump.
+  - It now chooses the same 23 tokens as vortex on `text-colours`, " is" included (−0.992,
+    ahead by 0.36; vortex −0.886, ahead by 0.40).
+  - Per-step log-probabilities of the chosen tokens differ by 0.052 on average and 0.292 at
+    most (step 11). The gaps between the top two choices track each other, including the
+    close calls at steps 7 and 8.
+  - llama.cpp's own repacked and unrepacked kernels disagree by more than that: " forms" is
+    −0.986 in one and −1.446 in the other. The split at step 22 came from llama.cpp's
+    repacked arithmetic, not from a fault in vortex.
+  - The comparison scripts are `scripts/compare-real-qwen4.py` and
+    `scripts/steps-real-qwen4.py`.
 
 ### Stage 6: sparse attention past 2,048 tokens
 
