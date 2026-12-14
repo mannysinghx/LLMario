@@ -12,12 +12,13 @@ use engine_core::{EngineConfig, EngineError, SpeculationConfig};
 use engine_scheduler::{FinishReason, Sampling};
 use rig::kit::Rng;
 use rig::kit::qwen4::TOP_K;
-use rig::{EngineRig, Rig, RigOpts, collect, drain, reference};
+use rig::{EngineRig, Rig, RigOpts, Which, collect, drain, reference};
 
 const B: usize = 16;
 
-fn qwen4(cfg: EngineConfig) -> RigOpts {
+fn qwen4(which: Which, cfg: EngineConfig) -> RigOpts {
     RigOpts {
+        backend: which,
         cfg: EngineConfig {
             max_context: TOP_K,
             ..cfg
@@ -26,6 +27,40 @@ fn qwen4(cfg: EngineConfig) -> RigOpts {
         ..RigOpts::default()
     }
 }
+
+/// A test of each scenario on the CPU backend, and on Metal (stage 7): the reference runs on
+/// the same backend, so whatever the scheduler does must give exactly its tokens there too.
+macro_rules! on_each_backend {
+    ($($name:ident),* $(,)?) => {
+        $(
+            mod $name {
+                use super::*;
+
+                #[test]
+                fn cpu() {
+                    super::$name(Which::Cpu);
+                }
+
+                #[cfg(target_os = "macos")]
+                #[test]
+                fn metal() {
+                    super::$name(Which::Metal);
+                }
+            }
+        )*
+    };
+}
+
+on_each_backend!(
+    sequences_take_turns_with_the_state_slots,
+    a_shared_prompt_is_computed_by_each_request,
+    a_preempted_sequence_computes_its_state_again,
+    past_the_budget_a_preempted_sequence_chooses_as_before,
+    cancelling_gives_the_state_slot_back,
+    speculation_is_off_for_a_recurrent_model,
+    sampled_and_greedy_requests_through_the_engine,
+    one_request_alone,
+);
 
 fn base() -> EngineConfig {
     EngineConfig {
@@ -84,9 +119,8 @@ fn check(rig: &mut Rig, jobs: &[(Vec<u32>, u32, Sampling)]) {
 
 /// More requests than state slots, in chunks and mixed batches: each slot is used by several
 /// sequences in turn, and a new sequence never sees an old one's state.
-#[test]
-fn sequences_take_turns_with_the_state_slots() {
-    let mut rig = Rig::new(qwen4(base()));
+fn sequences_take_turns_with_the_state_slots(which: Which) {
+    let mut rig = Rig::new(qwen4(which, base()));
     let mut rng = Rng::new(61);
     let jobs: Vec<_> = (0..7)
         .map(|i| {
@@ -104,9 +138,8 @@ fn sequences_take_turns_with_the_state_slots() {
 
 /// Requests that share a long prompt each compute all of it: a recurrent state cannot start
 /// from another sequence's cached blocks. Nobody waits for anybody.
-#[test]
-fn a_shared_prompt_is_computed_by_each_request() {
-    let mut rig = Rig::new(qwen4(base()));
+fn a_shared_prompt_is_computed_by_each_request(which: Which) {
+    let mut rig = Rig::new(qwen4(which, base()));
     let mut rng = Rng::new(62);
     let system = rng.tokens(4 * B, rig.vocab);
     let jobs: Vec<_> = (0..4)
@@ -141,16 +174,18 @@ fn a_shared_prompt_is_computed_by_each_request() {
 
 /// Sequences preempted for want of tier 0 give their state slot back and, begun again,
 /// compute their state from the start.
-#[test]
-fn a_preempted_sequence_computes_its_state_again() {
+fn a_preempted_sequence_computes_its_state_again(which: Which) {
     let mut rig = Rig::new(RigOpts {
         tier0_slots: 12,
         nvme_slots: 0,
-        ..qwen4(EngineConfig {
-            max_running: 3,
-            admission_lookahead: 0,
-            ..base()
-        })
+        ..qwen4(
+            which,
+            EngineConfig {
+                max_running: 3,
+                admission_lookahead: 0,
+                ..base()
+            },
+        )
     });
     let mut rng = Rng::new(63);
     // 40 + 50 tokens: six blocks each, three of them in a tier 0 of twelve.
@@ -166,17 +201,19 @@ fn a_preempted_sequence_computes_its_state_again() {
 /// The same past the indexer's budget (stage 6): with the tiny Qwen4 whose attention is sparse
 /// from position 19 on, a preempted sequence begun again rebuilds its pooled keys and chooses
 /// as the model alone does.
-#[test]
-fn past_the_budget_a_preempted_sequence_chooses_as_before() {
+fn past_the_budget_a_preempted_sequence_chooses_as_before(which: Which) {
     let mut rig = Rig::new(RigOpts {
         tier0_slots: 12,
         nvme_slots: 0,
         sparse: true,
-        ..qwen4(EngineConfig {
-            max_running: 3,
-            admission_lookahead: 0,
-            ..base()
-        })
+        ..qwen4(
+            which,
+            EngineConfig {
+                max_running: 3,
+                admission_lookahead: 0,
+                ..base()
+            },
+        )
     });
     let mut rng = Rng::new(64);
     let jobs: Vec<_> = (0..3)
@@ -190,13 +227,15 @@ fn past_the_budget_a_preempted_sequence_chooses_as_before() {
 
 /// A cancelled request gives its state slot back, and the slot's next sequence and the
 /// request beside it are unchanged.
-#[test]
-fn cancelling_gives_the_state_slot_back() {
-    let mut rig = Rig::new(qwen4(EngineConfig {
-        max_running: 2,
-        admission_lookahead: 0,
-        ..base()
-    }));
+fn cancelling_gives_the_state_slot_back(which: Which) {
+    let mut rig = Rig::new(qwen4(
+        which,
+        EngineConfig {
+            max_running: 2,
+            admission_lookahead: 0,
+            ..base()
+        },
+    ));
     let mut rng = Rng::new(67);
     let prompts: Vec<Vec<u32>> = (0..3).map(|_| rng.tokens(30, rig.vocab)).collect();
     let mut kept = rig.submit(&prompts[0], 40);
@@ -222,17 +261,19 @@ fn cancelling_gives_the_state_slot_back() {
 }
 
 /// Speculation asked for is switched off, and says so; output is the model's.
-#[test]
-fn speculation_is_off_for_a_recurrent_model() {
-    let mut rig = Rig::new(qwen4(EngineConfig {
-        speculation: SpeculationConfig {
-            enabled: true,
-            ngram: 2,
-            max_draft: 4,
-            min_acceptance_pct: 50,
+fn speculation_is_off_for_a_recurrent_model(which: Which) {
+    let mut rig = Rig::new(qwen4(
+        which,
+        EngineConfig {
+            speculation: SpeculationConfig {
+                enabled: true,
+                ngram: 2,
+                max_draft: 4,
+                min_acceptance_pct: 50,
+            },
+            ..base()
         },
-        ..base()
-    }));
+    ));
     let mut rng = Rng::new(64);
     // Text that repeats, which would be drafted.
     let phrase = rng.tokens(4, rig.vocab);
@@ -251,7 +292,7 @@ fn speculation_is_off_for_a_recurrent_model() {
 
 #[test]
 fn fewer_state_slots_than_running_sequences_are_refused() {
-    let opts = qwen4(base());
+    let opts = qwen4(Which::Cpu, base());
     let parts = rig::parts(&RigOpts {
         qwen4: false,
         ..opts.clone()
@@ -273,9 +314,8 @@ fn fewer_state_slots_than_running_sequences_are_refused() {
 
 /// Greedy and sampled requests from several threads through the engine, which samples: each
 /// gives what the model gives it alone with the same seed.
-#[test]
-fn sampled_and_greedy_requests_through_the_engine() {
-    let rig = EngineRig::new(qwen4(base()));
+fn sampled_and_greedy_requests_through_the_engine(which: Which) {
+    let rig = EngineRig::new(qwen4(which, base()));
     let mut rng = Rng::new(66);
     let jobs: Vec<_> = (0..8)
         .map(|i| {
@@ -311,9 +351,8 @@ fn sampled_and_greedy_requests_through_the_engine() {
 }
 
 /// What one request gives alone through the scheduler is what the model gives.
-#[test]
-fn one_request_alone() {
-    let mut rig = Rig::new(qwen4(base()));
+fn one_request_alone(which: Which) {
+    let mut rig = Rig::new(qwen4(which, base()));
     let prompt = Rng::new(65).tokens(37, rig.vocab);
     let mut stream = rig.submit(&prompt, 30);
     rig.run();

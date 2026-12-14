@@ -65,6 +65,9 @@ pub struct Qwen4Spec {
     pub indexed: bool,
     /// The indexer's query heads.
     pub idx_heads: usize,
+    /// The indexer's key matrix is zero: every group scores the same, so past the budget the
+    /// tie rule (the earlier group wins) chooses.
+    pub flat_index: bool,
 }
 
 impl Qwen4Spec {
@@ -75,6 +78,7 @@ impl Qwen4Spec {
             top_k: TOP_K,
             indexed: true,
             idx_heads: IDX_HEADS,
+            flat_index: false,
         }
     }
 
@@ -85,6 +89,7 @@ impl Qwen4Spec {
             top_k: TOP_K,
             indexed: true,
             idx_heads: IDX_HEADS,
+            flat_index: false,
         }
     }
 
@@ -97,6 +102,15 @@ impl Qwen4Spec {
             top_k: SPARSE_TOP_K,
             indexed: true,
             idx_heads: SPARSE_IDX_HEADS,
+            flat_index: false,
+        }
+    }
+
+    /// [`Qwen4Spec::sparse`] with every group scoring the same.
+    pub fn flat_index(self) -> Qwen4Spec {
+        Qwen4Spec {
+            flat_index: true,
+            ..self
         }
     }
 
@@ -246,6 +260,9 @@ fn tensors(spec: &Qwen4Spec) -> Tensors {
                 0.2,
             );
             t.random(&n("indexer.k_proj.weight"), &[IDX_DIM, HIDDEN], 0.2);
+            if spec.flat_index {
+                t.list.last_mut().expect("the key matrix").2.fill(0.0);
+            }
             t.around(&n("indexer.q_norm.weight"), &[IDX_DIM], 1.0, 0.2);
             t.around(&n("indexer.k_norm.weight"), &[IDX_DIM], 1.0, 0.2);
         } else {

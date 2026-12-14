@@ -149,6 +149,43 @@ fn qwen3moe_experts_match_the_cpu_reference() {
     }
 }
 
+/// A router that scores every expert the same: the tie rule alone chooses, and the earlier
+/// experts must win on Metal as on the CPU.
+#[test]
+fn equal_router_scores_choose_the_earlier_experts() {
+    use common::parity::{Twin, options};
+    use common::{Rng, TinyExperts, TinySpec, write_gguf};
+    use engine_backend::KvDtype;
+    use engine_core::ModelArch;
+    use engine_weights::Dtype;
+    let small = TinySpec::small(ModelArch::Qwen3Moe, Dtype::F32);
+    let spec = TinySpec {
+        experts: Some(TinyExperts {
+            same_router_rows: true,
+            ..small.experts.unwrap()
+        }),
+        ..small
+    };
+    let model = write_gguf(&spec);
+    let mut twin = Twin::<MetalBackend>::new(&model, options(16, KvDtype::F32), 3);
+    let mut rng = Rng::new(model.spec.seed + 9);
+    let v = model.spec.vocab;
+    let (a, b) = (rng.tokens(21, v), rng.tokens(6, v));
+    twin.step(&[(0, &a[..20], false), (1, &b[..5], false)]);
+    let mut next = twin.step(&[(0, &a[20..], true), (1, &b[5..], true)]);
+    for _ in 0..4 {
+        let (x, y) = ([next[0]], [next[1]]);
+        next = twin.step(&[(0, &x, true), (1, &y, true)]);
+    }
+    assert!(
+        twin.worst_logit <= 1e-4,
+        "{}: {:e}",
+        twin.label,
+        twin.worst_logit
+    );
+    twin.report();
+}
+
 /// A row with more chunks of columns than a threadgroup of the small-batch matrix kernels has
 /// threads: the threads take the row's chunks in turns. With threadgroups of 1,024 threads
 /// that takes a row of more than 65,536 columns, so the threadgroups are held to one SIMD

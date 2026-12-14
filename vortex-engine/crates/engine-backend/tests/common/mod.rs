@@ -91,6 +91,9 @@ pub struct TinyExperts {
     pub count: u32,
     pub per_token: u32,
     pub width: u32,
+    /// Every row of the router is its first: all experts score the same for every token, so
+    /// the tie rule (the earlier expert wins) chooses them.
+    pub same_router_rows: bool,
 }
 
 impl TinySpec {
@@ -116,6 +119,7 @@ impl TinySpec {
                 count: 6,
                 per_token: 2,
                 width: 32,
+                same_router_rows: false,
             }),
         }
     }
@@ -133,6 +137,7 @@ impl TinySpec {
                 count: 4,
                 per_token: 2,
                 width: 256,
+                same_router_rows: false,
             }),
             ..TinySpec::small(arch, dtype)
         }
@@ -440,6 +445,18 @@ fn tensors(spec: &TinySpec, vector_dtype: Dtype) -> Vec<TensorData> {
             hidden,
             &mut rng,
         );
+    }
+    if let Some(x) = spec.experts
+        && x.same_router_rows
+    {
+        // Rows of whole blocks, so a row is a slice of the bytes.
+        for t in out
+            .iter_mut()
+            .filter(|t| t.names.0.ends_with("ffn_gate_inp.weight"))
+        {
+            let row = t.bytes.len() / x.count as usize;
+            t.bytes = t.bytes[..row].repeat(x.count as usize);
+        }
     }
     out.extend(vectors);
     out

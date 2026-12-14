@@ -86,8 +86,13 @@ fn cpu_arch(arch: ModelArch, level: SimdLevel, dtype: Dtype, kv: KvDtype, thread
 
 #[cfg(target_os = "macos")]
 fn metal(dtype: Dtype, kv: KvDtype) -> u64 {
+    metal_model(TinySpec::for_dtype(ModelArch::Qwen25, dtype), kv)
+}
+
+#[cfg(target_os = "macos")]
+fn metal_model(spec: TinySpec, kv: KvDtype) -> u64 {
     use engine_backend::metal::MetalBackend;
-    let model = write_gguf(&TinySpec::for_dtype(ModelArch::Qwen25, dtype));
+    let model = write_gguf(&spec);
     let mut be = MetalBackend::new(Arc::new(model.open()), options(kv)).unwrap();
     let block_bytes = be.kv_layout().block_bytes();
     be.alloc_kv_pool(12, block_bytes).unwrap();
@@ -181,10 +186,11 @@ fn run<S: Tier0Store>(
     allocations
 }
 
-/// Qwen4 on the CPU: its hyper-connections, delta nets, n-gram embeddings and the state slots
-/// of two sequences, prefilled in chunks and decoded together. The batches are built before the
-/// counter is armed (the cache's rig has no state slots yet: stage 5), so this counts the
-/// backend. With [`Qwen4Spec::sparse`] the attention is sparse from position 19 on.
+/// Qwen4 on the CPU (with `threads` threads) or, with `threads` 0, on Metal: its
+/// hyper-connections, delta nets, n-gram embeddings and the state slots of two sequences,
+/// prefilled in chunks and decoded together. The batches are built before the counter is
+/// armed (the cache's rig has no state slots yet: stage 5), so this counts the backend. With
+/// [`Qwen4Spec::sparse`] the attention is sparse from position 19 on.
 fn qwen4(spec: common::qwen4::Qwen4Spec, threads: usize) -> u64 {
     use common::qwen4::{TOP_K, VOCAB, write_qwen4};
     let model = write_qwen4(&spec);
@@ -196,10 +202,23 @@ fn qwen4(spec: common::qwen4::Qwen4Spec, threads: usize) -> u64 {
         max_context: TOP_K as usize,
         state_slots: 2,
     };
-    let mut be =
-        CpuBackend::with_threads(Arc::new(model.open()), opts, SimdLevel::best(), threads).unwrap();
-    let block_bytes = be.kv_layout().block_bytes();
-    be.alloc_kv_pool(16, block_bytes).unwrap();
+    let weights = Arc::new(model.open());
+    let mut be: Box<dyn ComputeBackend> = if threads == 0 {
+        #[cfg(target_os = "macos")]
+        {
+            let mut be = engine_backend::metal::MetalBackend::new(weights, opts).unwrap();
+            let block_bytes = be.kv_layout().block_bytes();
+            be.alloc_kv_pool(16, block_bytes).unwrap();
+            Box::new(be)
+        }
+        #[cfg(not(target_os = "macos"))]
+        unreachable!("Metal is macOS's")
+    } else {
+        let mut be = CpuBackend::with_threads(weights, opts, SimdLevel::best(), threads).unwrap();
+        let block_bytes = be.kv_layout().block_bytes();
+        be.alloc_kv_pool(16, block_bytes).unwrap();
+        Box::new(be)
+    };
 
     let mut rng = Rng::new(31);
     let mut driver = Driver::new(16, 16);
@@ -299,15 +318,32 @@ fn the_decode_loop_allocates_nothing() {
     // none of them the engine's. So the count is asserted only without debug assertions, which
     // is how the engine is built to run; the local CI runs this test in a release build too.
     #[cfg(target_os = "macos")]
-    for (dtype, kv) in [(Dtype::Q8_0, KvDtype::F16), (Dtype::Q4_K, KvDtype::F32)] {
-        let allocations = metal(dtype, kv);
-        if cfg!(debug_assertions) {
-            println!(
-                "metal, {dtype}: {allocations} allocations, all in the bindings' debug checks"
-            );
-        } else {
-            assert_eq!(allocations, 0, "metal, {dtype}");
+    {
+        let check = |what: &str, allocations: u64| {
+            if cfg!(debug_assertions) {
+                println!(
+                    "metal, {what}: {allocations} allocations, all in the bindings' debug checks"
+                );
+            } else {
+                assert_eq!(allocations, 0, "metal, {what}");
+            }
+        };
+        for (dtype, kv) in [
+            (Dtype::Q8_0, KvDtype::F16),
+            (Dtype::Q4_K, KvDtype::F32),
+            (Dtype::Q5_K, KvDtype::F16),
+        ] {
+            check(&dtype.to_string(), metal(dtype, kv));
         }
+        // Stage 7's blocks: head norms and wider queries, experts, and Qwen4's (sparse too).
+        for arch in [ModelArch::Qwen3, ModelArch::Qwen3Moe] {
+            check(
+                &format!("{arch:?}"),
+                metal_model(TinySpec::small(arch, Dtype::Q8_0), KvDtype::F16),
+            );
+        }
+        check("qwen4exp", qwen4(Qwen4Spec::joined(), 0));
+        check("qwen4exp, sparse", qwen4(Qwen4Spec::sparse(), 0));
     }
 }
 

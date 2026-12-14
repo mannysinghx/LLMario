@@ -688,3 +688,31 @@ fn metal_sparse_attention_matches_llama_cpp_and_the_cpu() {
         assert!(r == &results[0], "chunking {i} differs");
     }
 }
+
+/// Every group scoring the same (the indexer's keys are zero): past the budget the tie rule
+/// alone chooses, the earlier groups winning. Metal chooses as the CPU does, with as many ties.
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_equal_group_scores_choose_the_earlier_groups() {
+    use engine_backend::metal::MetalBackend;
+    let weights = Arc::new(write_qwen4(&Qwen4Spec::sparse().flat_index()).open());
+    let mut metal = MetalBackend::new(weights.clone(), sparse_options()).unwrap();
+    let bytes = metal.kv_layout().block_bytes();
+    metal.alloc_kv_pool(SLOTS as usize, bytes).unwrap();
+    let got = sparse_engine(&mut metal);
+    let mut cpu = sparse_backend(&weights, SimdLevel::best(), 4);
+    let want = sparse_engine(&mut cpu);
+    let worst = got
+        .iter()
+        .zip(&want)
+        .map(|(x, y)| (x - y).abs())
+        .fold(0.0f32, f32::max);
+    let (choices, ties) = cpu.sparse_choices();
+    println!(
+        "equal scores: {choices} choices, {ties} decided by a tie; largest difference {worst:.2e}"
+    );
+    assert_eq!(choices, 200);
+    assert_eq!(ties, choices, "every choice is a tie");
+    assert_eq!(metal.sparse_choices(), (choices, ties));
+    assert!(worst <= 1e-4, "{worst:e} from the CPU");
+}

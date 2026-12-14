@@ -1110,6 +1110,71 @@ steps:
 
 Nothing is pushed without both local CI scripts and the owner's word.
 
+#### Stage 7 parts A to D: done (2026-12-14, local commits, not pushed; owner: "Yes, build A–D")
+
+Branch `claude/vortex-stage7-gpu`: 55b8349 (A), e4bc83d (B), 7c75e4b (C), 36a2453 (D1, Qwen4's
+blocks), e5ea040 (D2, split sets), c475fbe (D3, sparse attention), and the record commit after
+them (tie tests, zero-allocation and scheduler tests on Metal, mutations, this record).
+
+**What Metal runs now.** `ModelWeights::cpu_only` became `gpu_refusal(metal)`: Vulkan still
+refuses every block below by name (part F); Metal refuses none of them.
+- **A. Q5_K** in the gemv and gemm kernels (`deq_q5_k`): 4.1e-6 from the CPU on tiny llama and
+  qwen2 models, through both kernel families. **IQ4_NL was not built** (left for the owner's
+  word; the real Qwen4 uses it only for the two tables looked up on the host, read from its
+  header). **BF16 needed nothing:** the 24 BF16 tensors of the real file are matrices (the PLE
+  key and value, the indexers' query and key), and BF16 was already a format every GPU
+  multiplies.
+- **B. Attention blocks:** query and key head norms (the norm kernel per head), partial and
+  IMRoPE rotation from the CPU's table (`rope_dims`), gated attention (`split_query_gate`,
+  `output_gate`), queries wider than the hidden size. Tiny `qwen3`: 2.8e-6 from the CPU (f32
+  KV).
+- **C. Mixtures of experts:** routing on the GPU (`moe_route`: softmax, top-k with the CPU's
+  tie rule, normalisation), expert products read in place from the 3-D tensors (the gemv
+  kernels' indirect mode), combining in the router's order, the shared expert and its gate.
+  Tiny `qwen3moe`: 2.6e-6.
+- **D1. Qwen4's blocks** (`qwen4.metal`): hyper-connections (grouped norm, down, mix, combine,
+  head mix), the gated delta net (convolution with history, L2 norms, the delta rule, the
+  gated norm), PLE (the table looked up on the host; gate, dilated convolution and residual as
+  kernels). The state slots' rules moved out of the CPU backend into `state_slots.rs`
+  (`SlotBook`), which both backends use. Tiny Qwen4: 1.6e-6 (joined) and 1.9e-6 (split) from
+  llama.cpp's fixture.
+- **D2. Split sets:** each file of the set is shared with the GPU whole; every matrix is read
+  from its own file. A split set's logits are its one-file twin's, bit for bit.
+- **D3. Sparse attention** (`sparse.metal`): raw and pooled indexer keys into the KV blocks,
+  the indexer's queries, the scores, the selection (earlier group wins a tie; ties counted,
+  `MetalBackend::sparse_choices`), and paged attention over each token's chosen positions.
+  Stage 6's sparse fixture: 4.2e-6 from llama.cpp and 2.3e-6 from the CPU (f32 keys), 1.5e-5
+  from the CPU (f16 keys); 200 choices, none decided by a tie, as on the CPU. Within the
+  budget the dense path runs, which is the same attention to the bit.
+
+**Checks** (on the record commit):
+- fmt and clippy with CI's Rust 1.100.1 clean; `cargo test --workspace --release`: 430 passed,
+  0 failed, 46 ignored.
+- The 160-case logits recording (CPU, Metal, Vulkan, Qwen2.5-0.5B) matches bit for bit at D3.
+- A token's bits do not depend on the batch or the chunking: Qwen4 dense and sparse, prompts in
+  chunks of 64, 13, 7 and 1.
+- **Ties, found by the mutations:** the first run left two mutations uncaught, both a tie rule
+  that no test reached (random weights never score two experts or two groups the same). Two
+  tests now force them: `equal_router_scores_choose_the_earlier_experts` (every router row
+  the same) and `metal_equal_group_scores_choose_the_earlier_groups` (indexer keys zero, all
+  200 choices ties).
+- **Mutations:** 23 new (M295 to M317), and M37 rewritten for part B's attention scale. All
+  24 caught.
+- **Zero allocations** in the decode loop on Metal (release build): Q5_K, qwen3, qwen3moe, Qwen4
+  dense and sparse.
+- **Scheduler:** the 8 recurrent-model scheduler tests run on Metal as well as the CPU; 17 of
+  17 pass.
+- **Speed,** Qwen2.5-0.5B on Metal (`vortex bench`, 8 requests, a 4,000-token system prompt),
+  stage 7 c475fbe against stage 6 f25907a, alternating pairs, the same output digest:
+  - two rounds of 12 pairs: medians 0.992 (spread 0.985 to 1.003) and 0.996 (0.973 to 1.031);
+  - the stage 6 binary against itself: 0.999 (0.987 to 1.006).
+  So within noise. The Mac was not idle (load 5 to 8, swap 16 GB in use, 52% memory free).
+
+**Not done:**
+- part E (the real Qwen4 on Metal) needs the owner's word;
+- part F (Vulkan);
+- IQ4_NL matrices.
+
 ### Stage 8: memory and speed
 
 - **Memory.** Experts are kept resident by use, with the rest read from NVMe, toward the

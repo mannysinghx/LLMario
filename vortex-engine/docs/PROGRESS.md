@@ -10,6 +10,35 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-14, stage 7 parts A to D done on Metal (owner: "Yes, build A–D"), committed
+  locally, not pushed.**
+  - Branch `claude/vortex-stage7-gpu`: 55b8349 (A, Q5_K), e4bc83d (B, attention blocks),
+    7c75e4b (C, experts), 36a2453 (D1, Qwen4's blocks), e5ea040 (D2, split sets), c475fbe
+    (D3, sparse attention), and the record commit after them. Nothing is uncommitted.
+  - Metal now runs every block the real Qwen4 has; Vulkan still refuses them by name.
+  - Checks: fmt and clippy (Rust 1.100.1) clean; workspace 430 passed, 0 failed, 46 ignored;
+    the 160-case logits recording bit for bit; 24 new or rewritten mutations, all caught
+    (two tie tests added for the two the first run missed); zero allocations on Metal;
+    the recurrent scheduler tests on Metal; Qwen2.5-0.5B speed within noise of stage 6.
+    Details: MODEL_SUPPORT_PLAN.md, "Stage 7 parts A to D: done".
+  - The real file's header: its 24 BF16 tensors are matrices, and BF16 already runs on
+    Metal; IQ4_NL is only in the two tables looked up on the host. Nothing in its formats
+    stops part E.
+  - **Waiting for the owner:**
+    1. Part E, the real Qwen4 on Metal (36 GB of weights mapped; a memory and swap check
+       before each run).
+    2. IQ4_NL matrices now or later (not needed by this file).
+    3. Part F, Vulkan, and whether the real file on Vulkan waits for stage 8.
+    4. Pushing: not approved. Both local CI scripts must pass on the head first. The stage 6
+       record commit f25907a and the stage 7 commits are local.
+  - **How to resume:**
+    - mutations: `scripts/mutation-check.py $(seq 295 317) 37`, alone, about 35 minutes;
+    - speed: release binaries of both commits built from `git archive` into
+      `/Volumes/LLMarioBuild/stage6-bench` and `stage7-bench`, then alternating pairs of
+      `vortex bench --backend metal` with the bench command under "How to resume" below;
+    - the logits recording: `tests/logits_record.rs` with `VORTEX_LOGITS_MODE=check` and the
+      recording made on 56e960c (its directory is in the stage 2 entry).
+
 - **2026-12-14, stage 7 outline written, waiting for the owner's approval (no code).**
   - Branch `claude/vortex-stage7-gpu`, made from f25907a. The outline is
     MODEL_SUPPORT_PLAN.md, "Stage 7 outline": the new blocks on Metal first, then Vulkan.
@@ -2459,7 +2488,7 @@ cargo test -p engine-scheduler -p engine-server -p engine-cli
 cargo test -p engine-scheduler --test launch --test devices -- --ignored   # Vulkan; needs the loader variable above
 cargo test -p engine-server --test gate4                    # Gate 4 on the CPU and on Metal
 cargo test -p engine-server --test gate4 -- --ignored       # Gate 4 on Vulkan (MoltenVK; not Mesa 22's llvmpipe)
-scripts/mutation-check.py [numbers]                         # 235 in all; those tagged "glsl" (Vulkan kernels) need Docker
+scripts/mutation-check.py [numbers]                         # 317 in all; those tagged "glsl" (Vulkan kernels) need Docker
 scripts/mutation-check.py $(seq 166 214)                    # the Vulkan barrier ones; about 20 minutes; edit no source meanwhile
 scripts/mutation-check.py $(seq 18 27) $(seq 215 235)       # the CPU backend and its threads; about 15 minutes
 target/release/vortex bench --backend cpu [--threads N] ...  # the CPU backend; without --threads, the performance cores
