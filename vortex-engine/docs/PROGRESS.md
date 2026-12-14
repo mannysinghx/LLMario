@@ -33,7 +33,10 @@ existing engine under `crates/engine/`; two files were ported from it by copying
     this Mac.
   - **Waiting for the owner:**
     1. The dropped `</think>` in replies (stage 10, or sooner).
-    2. Pushing stage 5 is not approved. It needs both local CI scripts on the head first.
+  - Both local CI scripts passed on d1706ef on 2026-12-14 (engine: macOS 436 and Linux 411
+    passed, 0 failed, Vulkan tests run; repository: all six jobs). Pushed on the owner's word
+    ("Yes, CI then push") as the new branch `claude/vortex-stage5-serve`, with this record
+    commit.
   - How to rerun part E: `VORTEX_QWEN4_MODEL=<part 1> VORTEX_REAL_OUT=<out.jsonl> cargo test
     --release -p engine-server --test real_qwen4 -- --ignored --nocapture`, and
     `crates/engine-backend/tests/real_logits.rs` for per-step log-probabilities (its header
