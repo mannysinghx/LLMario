@@ -22,8 +22,16 @@ existing engine under `crates/engine/`; two files were ported from it by copying
     test-only, `VORTEX_REAL_DENSE=1`), vortex makes the same choice. Sparse vortex is closer
     to llama.cpp than dense vortex: a mean difference of 0.019 against 0.039.
   - Workspace: 415 passed, 0 failed, 46 ignored; fmt and clippy clean; mutation 294 caught.
-  - **Next, for the owner:** pushing stage 6. Both local CI scripts must pass on the head
-    first. Stage 5's record commit 17e2eaf is unpushed too.
+  - **Pushed (owner: "Yes, CI then push"):** the new branch `claude/vortex-stage6-sparse`
+    at 99344a8, which also carries stage 5's record commit 17e2eaf. No force.
+    - Engine CI on 99344a8: macOS 449 passed, Linux 424 passed, 0 failed.
+    - Repository CI on 99344a8: all six jobs pass.
+    - The first engine CI run, on 5224ea3, failed. CI's clippy (Rust 1.100.1) refused two
+      lints in stage 6 code that local clippy (1.92) let through; 99344a8 fixes them. Run
+      `cargo +1.100.1 clippy` locally before each commit.
+    - This record commit is local and not pushed.
+  - **Next:** nothing is in flight. Stage 7 (the new blocks on Metal, then Vulkan) waits for
+    the owner's word.
   - Details are in MODEL_SUPPORT_PLAN.md, "Stage 6 part E".
   - **How to resume part E:**
     1. `python3 -I scripts/long-prompts-qwen4.py <p.jsonl>`;
