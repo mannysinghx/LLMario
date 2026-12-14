@@ -595,19 +595,34 @@ a03c34e (C), 4f1e0c4 (D), then the check record. Part E waits for the owner (see
     - The sources were restored and compared byte for byte.
   - The stage 2 logits recording matches in all 160 cases (60,104,576 logits; CPU, Metal and
     Vulkan; with the Qwen2.5-0.5B model).
-- **Found: part E cannot run yet.** The real Qwen4 is a split GGUF set of two files.
+- **Found: part E could not run.** The real Qwen4 is a split GGUF set of two files.
   - Part 2 (11.5 GB) holds only `per_layer_token_embd.weight`, in IQ4_NL.
-  - `ModelWeights::from_gguf` refuses split sets: every backend addresses a matrix by its
-    offset in one mapped file.
-  - This was not in the approved outline. The owner decides among:
-    1. **Teach the CPU path split sets (general).** Each matrix records which file of the set
-       it is in, and its bytes come from that file's mapping. Metal and Vulkan refuse a
-       matrix outside the first file by name until stage 7. This serves any split model, and
-       most large GGUFs are published split.
-    2. **Merge the set into one file** with `llama-gguf-split --merge` (b13132): a new 36 GB
-       file on ARGUS5 (2.0 TB free). No code, but it helps this file only, and the engine
-       still refuses split sets.
-    3. **Leave E for later.**
+  - `ModelWeights::from_gguf` refused split sets, because every backend addressed a matrix by
+    its offset in one mapped file.
+  - The owner chose "Read split models" (2026-12-14) over merging the files or deferring E.
+
+#### Split GGUF sets on the CPU: done (2026-12-14, ad974b6, local)
+
+- **What changed.**
+  - `Matrix::part` names the file of the set that holds a matrix; `matrix_bytes` and
+    `row_bytes` read from that file's mapping. The loader no longer refuses split sets.
+  - Metal wraps, and Vulkan uploads, weights from the first file only. So a matrix in a
+    later file is one of the things `cpu_only` names, and both GPUs refuse such a model by
+    name (stage 7). A set whose later files hold only vectors still runs on them.
+- **Checks.**
+  - A test-kit splitter cuts any GGUF into a set laid out as `llama-gguf-split` does.
+  - Tiny Qwen2.5 models (Q8_0, Q4_K, F16) spread over three files give logits bit-identical
+    to one file, with the best SIMD level and scalar.
+  - The tiny Qwen4 does the same, laid out as the real file is (its n-gram table alone in
+    file 2) or spread over three.
+  - Sets cut by llama.cpp's own `llama-gguf-split` (b13132) open (4 and 15 files), and
+    every matrix holds the one file's bytes. That test is ignored by default; it needs
+    `VORTEX_GGUF_SPLIT`.
+  - 6 mutations (reading the first file, forgetting a matrix's or an expert's file, the GPU
+    refusal off or too narrow) are each caught.
+  - `cargo test --workspace`: 401 passed, 0 failed, 43 ignored. fmt and clippy are clean.
+- **Not done yet.** Opening the real file: it reads its vector tensors as well as the header,
+  so it waits for the owner's word with part E.
 
 ### Stage 6: sparse attention past 2,048 tokens
 

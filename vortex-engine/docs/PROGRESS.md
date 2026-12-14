@@ -13,17 +13,19 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 - **2026-12-14, model support stage 5 parts A to D done and committed locally, not pushed.**
   - Branch `claude/vortex-stage5-serve` in the worktree `kind-easley-68624b`: 5a9e489 (A,
     Q5_K and IQ4_NL on the CPU), 7809280 (B, the tokenizer from the GGUF's vocabulary),
-    a03c34e (C, Qwen4's chat format), 4f1e0c4 (D, serving models with recurrent state), and
-    the record commit after them. Nothing is uncommitted.
+    a03c34e (C, Qwen4's chat format), 4f1e0c4 (D, serving models with recurrent state),
+    d418692 (record), ad974b6 (split sets) and the record commit after it. Nothing is
+    uncommitted.
   - Checks: fmt and clippy clean; `cargo test --workspace` 399 passed, 0 failed, 42
     ignored; 13 mutations caught; the stage 2 logits recording matches in all 160 cases.
     Details and what changed from the outline are in MODEL_SUPPORT_PLAN.md, "Stage 5 parts A
     to D: done".
+  - Split GGUF sets now run on the CPU (owner: "Read split models"; ad974b6, local). The
+    checks are in MODEL_SUPPORT_PLAN.md, "Split GGUF sets on the CPU: done".
   - **Waiting for the owner:**
-    1. Part E (the real Qwen4 on the CPU) cannot run yet. The model is a split GGUF set,
-       which the backends refuse. The options are in the plan.
-    2. Each real-model run needs the owner's word, after a memory and swap check.
-    3. Pushing stage 5 is not approved. It needs both local CI scripts on the head first.
+    1. Part E (the real Qwen4 on the CPU): each real-model run, and even opening the real
+       file beyond its header, needs the owner's word after a memory and swap check.
+    2. Pushing stage 5 is not approved. It needs both local CI scripts on the head first.
   - How to rerun the checks:
     - the reference check of the template: extract the file's template (header only), then
       `llama-server -m <qwen2.5-0.5b gguf> --jinja --chat-template-file <it> --port <free>`
