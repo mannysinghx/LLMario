@@ -28,8 +28,10 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   - The stage 2 logits recording used for the bit-identical check lives only in the session
     scratchpad (229 MB); to redo the check, record on ae31230 and check on this branch
     (`tests/logits_record.rs` says how).
-  - Not pushed: d862b3a (the stage 2 push record) and this commit. Both local CI scripts must
-    run on this commit before any push, which needs the owner's word.
+  - Both local CI scripts passed on 1d0df63 on 2026-12-14 (engine: macOS 384 and Linux 359
+    passed, 0 failed, Vulkan tests run; repository: all six jobs). Pushed on the owner's word
+    ("Yes, CI then push") as the new branch `claude/vortex-stage3-blocks`, with d862b3a and
+    this record commit.
   - Next: stage 3 part B (partial rotation and IMRoPE, gated attention, the delta net,
     hyper-connections, PLE), only when asked.
 - **2026-12-13, model support stage 2 done (branch `claude/vortex-model-support`).** Both
