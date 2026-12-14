@@ -181,21 +181,12 @@ fn gpu_backends_refuse_qwen3_blocks_by_name() {
         let model = write_gguf(&TinySpec::small(arch, Dtype::F32));
         let weights = Arc::new(model.open());
         assert_eq!(weights.cpu_only().map(|w| &w[..what.len()]), Some(what));
-        // Metal runs the attention blocks (stage 7 part B), not yet the experts (part C).
+        // Metal runs the attention blocks and the experts (stage 7 parts B and C).
         #[cfg(target_os = "macos")]
-        {
-            let metal = engine_backend::metal::MetalBackend::new(weights.clone(), opts);
-            if arch == ModelArch::Qwen3 {
-                assert!(metal.is_ok(), "Metal runs qwen3");
-            } else {
-                let err = metal.err().expect("Metal refuses");
-                let err = err.to_string();
-                assert!(
-                    err.contains("mixture-of-experts") && err.contains("stage 7"),
-                    "{err}"
-                );
-            }
-        }
+        assert!(
+            engine_backend::metal::MetalBackend::new(weights.clone(), opts).is_ok(),
+            "Metal runs {arch:?}"
+        );
         if std::env::var_os("VORTEX_VULKAN_LOADER").is_some() || cfg!(target_os = "linux") {
             let err = engine_backend::vulkan::VulkanBackend::new(weights.clone(), opts)
                 .err()

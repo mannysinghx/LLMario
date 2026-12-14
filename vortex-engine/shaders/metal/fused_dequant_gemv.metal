@@ -10,6 +10,10 @@
 //      decodes the chunk's weights of its row and sums them against the token's activations;
 //      the sum goes to threadgroup memory;
 //   2. the first threads take a row each and add its chunks in order.
+//
+// For a mixture of experts (`p.indirect`), the "tokens" are a token's chosen experts in turn:
+// output row t uses the expert picks[t] and the input row t / x_div. The sums are those of a
+// plain call on that expert and token, so a row does not depend on the others.
 
 // Chunk sums in threadgroup memory: group_rows * chunks of a row.
 #define GEMV_PARTS 4096
@@ -21,6 +25,7 @@ kernel void NAME(                                                               
     device const float *x [[buffer(2)]],                                                   \
     device float *y [[buffer(3)]],                                                         \
     device const float *vectors [[buffer(4)]],                                             \
+    device const uint *picks [[buffer(5)]],                                                \
     uint3 group [[threadgroup_position_in_grid]],                                          \
     ushort thread_id [[thread_index_in_threadgroup]])                                      \
 {                                                                                          \
@@ -29,11 +34,13 @@ kernel void NAME(                                                               
     uint r0 = group.x * p.group_rows;                                                      \
     uint nr = min(p.rows - r0, p.group_rows);                                              \
     uint token = group.y;                                                                  \
-    device const float *xt = x + ulong(token) * p.cols;                                    \
+    device const float *xt = x + ulong(token / p.x_div) * p.cols;                          \
+    ulong base = p.weight_offset                                                           \
+        + (p.indirect != 0u ? ulong(picks[token]) * p.expert_stride : 0ul);                \
     for (uint unit = thread_id; unit < nr * chunks; unit += p.threads) {                   \
         uint r = unit / chunks;                                                            \
         uint chunk = unit - r * chunks;                                                    \
-        device const uchar *row = weights + p.weight_offset + ulong(r0 + r) * p.row_bytes; \
+        device const uchar *row = weights + base + ulong(r0 + r) * p.row_bytes;            \
         float sum = 0.0f;                                                                  \
         for (uint c0 = chunk * CHUNK; c0 < min((chunk + 1u) * CHUNK, p.cols); c0 += 32u) { \
             float w[32];                                                                   \

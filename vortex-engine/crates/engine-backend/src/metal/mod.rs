@@ -56,7 +56,8 @@ use crate::batch::{check_batch, check_slot};
 use crate::dequant::dequantize_row;
 use crate::kv::{HostKvStore, KvDtype, KvLayout, SharedPool};
 use crate::model::{
-    Connect, FeedForward, Head, Matrix, Mixer, ModelWeights, Residual, RopePairing,
+    Connect, FeedForward, Head, Matrix, Mixer, ModelWeights, MoeBlock, Residual, RopePairing,
+    SwiGluBlock,
 };
 use crate::rope::{imrope_text_table, rope_table};
 use crate::segments::{PARTIAL_SLOTS_PER_TOKEN, SEGMENT, attention_call};
@@ -174,6 +175,24 @@ struct GemvParams {
     bias_offset: u32,
     group_rows: u32,
     threads: u32,
+    /// The small-batch kernels only: with `indirect`, output row `t` uses the matrix at
+    /// `weight_offset + picks[t] * expert_stride` and input row `t / x_div`.
+    expert_stride: u64,
+    x_div: u32,
+    indirect: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct MoeParams {
+    experts: u32,
+    k: u32,
+    tokens: u32,
+    hidden: u32,
+    normalize: u32,
+    scale: f32,
+    has_shared: u32,
+    shared_gate_offset: u32,
 }
 
 #[repr(C)]
@@ -214,7 +233,8 @@ struct KvStoreParams {
 
 const _: () = assert!(size_of::<NormParams>() == 32);
 const _: () = assert!(size_of::<RopeParams>() == 32);
-const _: () = assert!(size_of::<GemvParams>() == 40);
+const _: () = assert!(size_of::<GemvParams>() == 56);
+const _: () = assert!(size_of::<MoeParams>() == 32);
 const _: () = assert!(size_of::<AttnParams>() == 80);
 const _: () = assert!(size_of::<KvStoreParams>() == 48);
 
@@ -279,6 +299,45 @@ enum MixerVectors {
 
 enum FfnVectors {
     SwiGlu,
+    /// A mixture of experts: the bytes from one expert's matrix to the next's in each of the
+    /// three 3-D tensors, and where the shared expert's gate is, if there is one.
+    Moe {
+        strides: [u64; 3],
+        shared_gate: Option<u32>,
+    },
+}
+
+/// The bytes from one expert's `pick` matrix to the next's, if every expert's is the same
+/// shape and format and the experts follow each other at one stride in one file: the slices
+/// of one 3-D tensor, which the indirect matrix kernel reads in place.
+fn expert_stride(m: &MoeBlock, pick: impl Fn(&SwiGluBlock) -> &Matrix) -> Result<u64> {
+    let first = pick(&m.experts[0]);
+    let stride = match m.experts.get(1) {
+        Some(e) => pick(e).offset.checked_sub(first.offset),
+        None => Some(0),
+    };
+    let even = stride.is_some_and(|stride| {
+        m.experts.iter().enumerate().all(|(i, e)| {
+            let x = pick(e);
+            (x.dtype, x.rows, x.cols, x.row_bytes, x.part)
+                == (
+                    first.dtype,
+                    first.rows,
+                    first.cols,
+                    first.row_bytes,
+                    first.part,
+                )
+                && x.offset == first.offset + i * stride
+        })
+    });
+    match stride {
+        Some(stride) if even => Ok(stride as u64),
+        _ => Err(EngineError::Unsupported(
+            "experts that are not the slices of one tensor, which the Metal kernels read the \
+             experts from"
+                .to_owned(),
+        )),
+    }
 }
 
 /// The buffers of the forward pass, all made when the backend is built.
@@ -304,6 +363,17 @@ struct Buffers {
     proj: Buf,
     gate: Buf,
     up: Buf,
+    /// A mixture of experts: the router's probabilities (a row of `experts` per token), each
+    /// token's `k` picks and their weights, the chosen experts' work (a row per pick), the
+    /// shared expert's gate (one per token) and output.
+    probs: Buf,
+    picks: Buf,
+    pick_weights: Buf,
+    expert_gate: Buf,
+    expert_up: Buf,
+    expert_out: Buf,
+    shared_gates: Buf,
+    shared_out: Buf,
     /// Logits of the last batch's decode rows: one row of `vocab` each.
     logits: Buf,
     positions: Buf,
@@ -412,7 +482,23 @@ impl MetalBackend {
         let weights_buf = unsafe { gpu.wrap(base, file.len().div_ceil(page) * page)? };
 
         let hidden = cfg.hidden_size as usize;
-        let inter = cfg.intermediate_size as usize;
+        // The widest dense feed-forward: the model's, or a shared expert's.
+        let inter = weights
+            .layers()
+            .iter()
+            .filter_map(|l| match &l.ffn {
+                FeedForward::Moe(m) => m.shared.as_ref().map(|s| s.ffn.gate.rows),
+                FeedForward::SwiGlu(_) => None,
+            })
+            .fold(cfg.intermediate_size as usize, usize::max);
+        // Mixtures of experts: picks per token, experts, and an expert's width (0, 0, 0 without).
+        let (moe_k, moe_experts, moe_inter) = cfg.moe.as_ref().map_or((0, 0, 0), |m| {
+            (
+                m.experts_per_token as usize,
+                m.num_experts as usize,
+                m.expert_intermediate_size as usize,
+            )
+        });
         let kv_dim = layout.token_elems();
         let t = opts.max_batch_tokens;
         let rows = opts.max_batch_rows;
@@ -454,35 +540,40 @@ impl MetalBackend {
                     )));
                 }
             };
-            let (mixer, ffn) = match (&layer.mixer, &layer.ffn) {
-                (Mixer::Attention(a), FeedForward::SwiGlu(_)) => {
+            let mixer = match &layer.mixer {
+                Mixer::Attention(a) => {
                     if a.output_gate && a.q_bias.is_some() {
                         // The CPU adds it to the queries after the split; no recipe has one.
                         return Err(EngineError::Unsupported(
                             "gated attention with a query bias".to_owned(),
                         ));
                     }
-                    let mixer = MixerVectors::Attention {
+                    MixerVectors::Attention {
                         q_bias: bias(&mut put, &a.q_bias)?,
                         k_bias: bias(&mut put, &a.k_bias)?,
                         v_bias: bias(&mut put, &a.v_bias)?,
                         o_bias: bias(&mut put, &a.o_bias)?,
                         q_norm: bias(&mut put, &a.q_norm)?,
                         k_norm: bias(&mut put, &a.k_norm)?,
-                    };
-                    (mixer, FfnVectors::SwiGlu)
+                    }
                 }
-                (Mixer::DeltaNet(_), _) => {
+                Mixer::DeltaNet(_) => {
                     return Err(EngineError::Unsupported(format!(
                         "{}, which the Metal backend does not run yet",
-                        weights.cpu_only().unwrap_or("this model")
+                        weights.metal_refusal().unwrap_or("this model")
                     )));
                 }
-                (_, FeedForward::Moe(_)) => {
-                    return Err(EngineError::Unsupported(
-                        "a mixture of experts, which the Metal backend does not run yet".to_owned(),
-                    ));
-                }
+            };
+            let ffn = match &layer.ffn {
+                FeedForward::SwiGlu(_) => FfnVectors::SwiGlu,
+                FeedForward::Moe(m) => FfnVectors::Moe {
+                    strides: [
+                        expert_stride(m, |e| &e.gate)?,
+                        expert_stride(m, |e| &e.up)?,
+                        expert_stride(m, |e| &e.down)?,
+                    ],
+                    shared_gate: m.shared.as_ref().map(|s| put(&s.gate)).transpose()?,
+                },
             };
             layer_vectors.push(LayerVectors {
                 mixer_in,
@@ -537,6 +628,14 @@ impl MetalBackend {
             proj: floats(t * hidden)?,
             gate: floats(t * inter)?,
             up: floats(t * inter)?,
+            probs: floats((t * moe_experts).max(1))?,
+            picks: gpu.alloc((t * moe_k).max(1) * 4)?,
+            pick_weights: floats((t * moe_k).max(1))?,
+            expert_gate: floats((t * moe_k * moe_inter).max(1))?,
+            expert_up: floats((t * moe_k * moe_inter).max(1))?,
+            expert_out: floats((t * moe_k * hidden).max(1))?,
+            shared_gates: floats(if moe_k > 0 { t } else { 1 })?,
+            shared_out: floats(if moe_k > 0 { t * hidden } else { 1 })?,
             logits: floats(rows * cfg.vocab_size as usize)?,
             positions: gpu.alloc(t * 4)?,
             slot_mapping: gpu.alloc(t * 4)?,
@@ -636,6 +735,9 @@ impl MetalBackend {
             bias_offset: bias.unwrap_or(0),
             group_rows: group_rows as u32,
             threads: threads as u32,
+            expert_stride: 0,
+            x_div: 1,
+            indirect: 0,
         };
         let grid = if few {
             Grid::Sized(threads, m.rows.div_ceil(group_rows), tokens, 1)
@@ -655,8 +757,59 @@ impl MetalBackend {
                 (x, 0),
                 (y, 0),
                 (&self.bufs.vectors, 0),
+                // The small-batch kernels' expert picks, not read by a plain call.
+                (&self.bufs.picks, 0),
             ],
             grid,
+        );
+        Ok(())
+    }
+
+    /// Encodes `y[r] = E[picks[r]] . x[r / x_div]` for `rows` rows: each row a token's chosen
+    /// expert, where `m` is expert 0's matrix and the experts follow it at `stride` bytes.
+    /// Always the small-batch kernels, whose sums for one row are those of a plain call.
+    #[allow(clippy::too_many_arguments)]
+    fn gemv_experts(
+        &self,
+        pass: &Pass<'_>,
+        m: &Matrix,
+        stride: u64,
+        x: &Buf,
+        y: &Buf,
+        rows: usize,
+        x_div: usize,
+    ) -> Result<()> {
+        let kernel = gemv_kernel(m.dtype)?;
+        let (group_rows, threads) = gemv_shape(
+            m.cols,
+            self.gpu.width(kernel),
+            self.gpu.max_group(kernel).min(self.gemv_threads),
+        );
+        let params = GemvParams {
+            weight_offset: m.offset as u64,
+            rows: m.rows as u32,
+            cols: m.cols as u32,
+            row_bytes: m.row_bytes as u32,
+            tokens: rows as u32,
+            has_bias: 0,
+            bias_offset: 0,
+            group_rows: group_rows as u32,
+            threads: threads as u32,
+            expert_stride: stride,
+            x_div: x_div as u32,
+            indirect: 1,
+        };
+        pass.run(
+            kernel,
+            &params,
+            &[
+                (&self.weights_buf, 0),
+                (x, 0),
+                (y, 0),
+                (&self.bufs.vectors, 0),
+                (&self.bufs.picks, 0),
+            ],
+            Grid::Sized(threads, m.rows.div_ceil(group_rows), rows, 1),
         );
         Ok(())
     }
@@ -892,9 +1045,86 @@ impl MetalBackend {
                 ConnectVectors::Norm(w) => norm(0, t, 0, pending, *w),
             }
             match (&layer.ffn, &lv.ffn) {
-                (FeedForward::Moe(_), _) => {
-                    return Err(EngineError::Unsupported(
-                        "a mixture of experts on the Metal backend".to_owned(),
+                (
+                    FeedForward::Moe(m),
+                    FfnVectors::Moe {
+                        strides,
+                        shared_gate,
+                    },
+                ) => {
+                    let k = m.experts_per_token;
+                    let params = MoeParams {
+                        experts: m.experts.len() as u32,
+                        k: k as u32,
+                        tokens: t as u32,
+                        hidden,
+                        normalize: u32::from(m.normalize_weights),
+                        scale: m.weights_scale,
+                        has_shared: u32::from(m.shared.is_some()),
+                        shared_gate_offset: shared_gate.unwrap_or(0),
+                    };
+                    self.gemv(pass, &m.router, &b.n, &b.probs, None, t)?;
+                    pass.run(
+                        Kernel::MoeRoute,
+                        &params,
+                        &[(&b.probs, 0), (&b.picks, 0), (&b.pick_weights, 0)],
+                        Grid::Threads(t, 1, 1),
+                    );
+                    let e0 = &m.experts[0];
+                    let rows = t * k;
+                    self.gemv_experts(pass, &e0.gate, strides[0], &b.n, &b.expert_gate, rows, k)?;
+                    self.gemv_experts(pass, &e0.up, strides[1], &b.n, &b.expert_up, rows, k)?;
+                    let count = (rows * e0.gate.rows) as u32;
+                    pass.run(
+                        Kernel::Swiglu,
+                        &count,
+                        &[(&b.expert_gate, 0), (&b.expert_up, 0)],
+                        Grid::Threads(count as usize, 1, 1),
+                    );
+                    self.gemv_experts(
+                        pass,
+                        &e0.down,
+                        strides[2],
+                        &b.expert_gate,
+                        &b.expert_out,
+                        rows,
+                        1,
+                    )?;
+                    if let Some(shared) = &m.shared {
+                        let f = &shared.ffn;
+                        self.gemv(pass, &f.gate, &b.n, &b.gate, None, t)?;
+                        self.gemv(pass, &f.up, &b.n, &b.up, None, t)?;
+                        let count = (t * f.gate.rows) as u32;
+                        pass.run(
+                            Kernel::Swiglu,
+                            &count,
+                            &[(&b.gate, 0), (&b.up, 0)],
+                            Grid::Threads(count as usize, 1, 1),
+                        );
+                        self.gemv(pass, &f.down, &b.gate, &b.shared_out, None, t)?;
+                        pass.run(
+                            Kernel::MoeSharedGate,
+                            &params,
+                            &[(&b.n, 0), (&b.vectors, 0), (&b.shared_gates, 0)],
+                            Grid::Threads(t, 1, 1),
+                        );
+                    }
+                    pass.run(
+                        Kernel::MoeCombine,
+                        &params,
+                        &[
+                            (&b.expert_out, 0),
+                            (&b.pick_weights, 0),
+                            (&b.shared_out, 0),
+                            (&b.shared_gates, 0),
+                            (&b.proj, 0),
+                        ],
+                        Grid::Threads(hidden as usize, t, 1),
+                    );
+                }
+                (FeedForward::Moe(_), _) | (FeedForward::SwiGlu(_), FfnVectors::Moe { .. }) => {
+                    return Err(fault(
+                        "a layer's feed-forward does not match its vectors".into(),
                     ));
                 }
                 (FeedForward::SwiGlu(lw), FfnVectors::SwiGlu) => {

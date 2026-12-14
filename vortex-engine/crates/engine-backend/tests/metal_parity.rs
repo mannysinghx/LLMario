@@ -107,6 +107,48 @@ fn qwen3_head_norms_and_wide_queries_match_the_cpu_reference() {
     }
 }
 
+/// Mixtures of experts (stage 7 part C): the tiny `qwen3moe` on Metal against the CPU, its
+/// prompts through both matrix kernel families for the router and the indirect kernels for
+/// the experts, three sequences side by side.
+#[test]
+fn qwen3moe_experts_match_the_cpu_reference() {
+    use common::parity::{Twin, options};
+    use common::{Rng, TinySpec, write_gguf};
+    use engine_backend::KvDtype;
+    use engine_core::ModelArch;
+    use engine_weights::Dtype;
+    for dtype in [Dtype::F32, Dtype::Q8_0] {
+        let model = write_gguf(&TinySpec::small(ModelArch::Qwen3Moe, dtype));
+        for kv in [KvDtype::F32, KvDtype::F16] {
+            let mut twin = Twin::<MetalBackend>::new(&model, options(16, kv), 3);
+            let mut rng = Rng::new(model.spec.seed + 5);
+            let v = model.spec.vocab;
+            let (a, b, c) = (rng.tokens(41, v), rng.tokens(12, v), rng.tokens(3, v));
+            twin.step(&[
+                (0, &a[..40], false),
+                (1, &b[..11], false),
+                (2, &c[..2], false),
+            ]);
+            let mut next =
+                twin.step(&[(0, &a[40..], true), (1, &b[11..], true), (2, &c[2..], true)]);
+            for _ in 0..8 {
+                let (x, y, z) = ([next[0]], [next[1]], [next[2]]);
+                next = twin.step(&[(0, &x, true), (1, &y, true), (2, &z, true)]);
+            }
+            assert_eq!(twin.decode_rows, 27);
+            if kv == KvDtype::F32 {
+                assert!(
+                    twin.worst_logit <= 1e-4,
+                    "{}: {:e}",
+                    twin.label,
+                    twin.worst_logit
+                );
+            }
+            twin.report();
+        }
+    }
+}
+
 /// A row with more chunks of columns than a threadgroup of the small-batch matrix kernels has
 /// threads: the threads take the row's chunks in turns. With threadgroups of 1,024 threads
 /// that takes a row of more than 65,536 columns, so the threadgroups are held to one SIMD

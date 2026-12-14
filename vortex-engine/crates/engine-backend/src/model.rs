@@ -661,7 +661,8 @@ impl ModelWeights {
                 Mixer::Attention(_) => {}
             }
             match &layer.ffn {
-                FeedForward::Moe(_) => return Some("mixture-of-experts feed-forwards"),
+                FeedForward::Moe(_) if !metal => return Some("mixture-of-experts feed-forwards"),
+                FeedForward::Moe(_) => {}
                 FeedForward::SwiGlu(_) => {}
             }
         }

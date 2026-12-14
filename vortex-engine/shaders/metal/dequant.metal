@@ -13,6 +13,12 @@ struct GemvParams {
     uint bias_offset;     // in floats, into the vectors buffer
     uint group_rows;      // fused_dequant_gemv: rows of one threadgroup
     uint threads;         // fused_dequant_gemv: threads of one threadgroup
+    // fused_dequant_gemv only. With `indirect`, output row t is computed with the matrix at
+    // weight_offset + picks[t] * expert_stride (one expert of a 3-D tensor), from input row
+    // t / x_div; otherwise x_div is 1 and picks is not read.
+    ulong expert_stride;
+    uint x_div;
+    uint indirect;
 };
 
 // The matrix kernels take every sum in the same order, so that an output is the same, bit for

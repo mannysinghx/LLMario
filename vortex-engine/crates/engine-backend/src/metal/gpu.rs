@@ -27,6 +27,9 @@ pub(super) enum Kernel {
     Swiglu,
     SplitQueryGate,
     OutputGate,
+    MoeRoute,
+    MoeSharedGate,
+    MoeCombine,
     /// What the GPU does with half floats: run once when the kernels are compiled, and by
     /// this module's test.
     HalfSelftest,
@@ -50,7 +53,7 @@ pub(super) enum Kernel {
     GemmQ6K,
 }
 
-const KERNEL_NAMES: [&str; 27] = [
+const KERNEL_NAMES: [&str; 30] = [
     "fused_rmsnorm_residual",
     "rope_inplace",
     "kv_store",
@@ -59,6 +62,9 @@ const KERNEL_NAMES: [&str; 27] = [
     "swiglu",
     "split_query_gate",
     "output_gate",
+    "moe_route",
+    "moe_shared_gate",
+    "moe_combine",
     "half_selftest",
     "fused_dequant_gemv_f32",
     "fused_dequant_gemv_f16",
@@ -93,6 +99,7 @@ pub(super) const SHADER_SOURCE: &str = concat!(
     include_str!("../../../../shaders/metal/fused_dequant_gemm.metal"),
     include_str!("../../../../shaders/metal/paged_attention.metal"),
     include_str!("../../../../shaders/metal/misc.metal"),
+    include_str!("../../../../shaders/metal/moe.metal"),
 );
 
 pub(super) fn fault(reason: String) -> EngineError {
