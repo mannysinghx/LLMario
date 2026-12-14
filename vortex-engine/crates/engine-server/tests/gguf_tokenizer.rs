@@ -116,3 +116,21 @@ fn a_gguf_vocabulary_tokenizes_as_llama_cpp() {
         );
     }
 }
+
+/// The real Qwen4 file's own template is recognised as the built-in Qwen4 format, not as plain
+/// ChatML (whose markers it also contains).
+#[test]
+#[ignore = "needs VORTEX_QWEN4_MODEL=<the first file of the Qwen4 set>"]
+fn the_real_qwen4_template_is_recognised() {
+    use engine_server::template::ChatTemplate;
+    let model = std::env::var("VORTEX_QWEN4_MODEL").expect("set VORTEX_QWEN4_MODEL");
+    let text = engine_server::model_template_text(Path::new(&model))
+        .unwrap()
+        .expect("the file carries a template");
+    assert!(text.contains("<|im_start|>"));
+    assert_eq!(
+        ChatTemplate::choose(None, Some(&text)).unwrap(),
+        ChatTemplate::Qwen4
+    );
+    println!("{} bytes of template: qwen4", text.len());
+}

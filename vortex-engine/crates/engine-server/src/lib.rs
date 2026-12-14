@@ -143,7 +143,7 @@ pub struct ModelSetup {
     /// The `tokenizer.json` to use. Default: the one in the model's directory, or else, for a
     /// GGUF file, the vocabulary the file carries.
     pub tokenizer: Option<PathBuf>,
-    /// "chatml" or "llama3". Default: whichever the model's own template text shows.
+    /// "chatml", "llama3" or "qwen4". Default: whichever the model's own template text shows.
     pub chat_template: Option<String>,
     /// The name to list the model under. Default: the model file's name without its extension.
     pub model_id: Option<String>,

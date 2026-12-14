@@ -21,7 +21,7 @@ pub const ENGINE_OPTS: &[Opt] = &[
     opt(
         "chat-template",
         "NAME",
-        "chatml or llama3 (default: what the model's own template shows)",
+        "chatml, llama3 or qwen4 (default: what the model's own template shows)",
     ),
     opt(
         "backend",
