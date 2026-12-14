@@ -10,7 +10,7 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
-- **2026-12-13, model support stage 3 part B done, committed locally, not pushed (branch
+- **2026-12-13, model support stage 3 part B done and pushed (branch
   `claude/vortex-stage3-part-b`, made from ca0540c in the worktree `kind-easley-68624b`,
   whose `vortex-engine/target` links into `/Volumes/LLMarioBuild/kind-easley-68624b`).**
   Owner: "start next", then "Yes, build it" to the outline. What it adds is in
@@ -27,8 +27,11 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   - The stage 2 logits recording is in the old session's scratchpad
     (`/private/tmp/claude-501/s/862382061661/scratchpad/logits-56e960c`); if it is gone,
     record on ae31230 and check here.
-  - Next: local CI on this branch and a push, only on the owner's word; stage 4 (the Qwen4
-    recipe) only when asked.
+  - Both local CI scripts passed on 634f6d7 on 2026-12-13 (engine: macOS 407 and Linux 382
+    passed, 0 failed, Vulkan tests run; repository: all six jobs). Pushed on the owner's word
+    ("Yes, CI then push") as the new branch `claude/vortex-stage3-part-b`, with ca0540c and
+    this record commit (01924fc, the record of the part A push, goes out with it).
+  - Next: stage 4 (the Qwen4 recipe) only when asked.
 - **2026-12-13, model support stage 3 part A done, committed locally, not pushed (branch
   `claude/vortex-stage3-blocks`, made from d862b3a on the owner's word "create another branch
   to start the next part").** What it adds, with proof, is in MODEL_SUPPORT_PLAN.md under
