@@ -257,6 +257,30 @@ pub struct AttentionBlock {
     pub rope_dims: usize,
     /// What the scores are multiplied by: `1 / sqrt(head_dim)`, unless the model says.
     pub scale: f32,
+    /// The sparse-attention indexer that chooses the cells each token attends to (Qwen4's
+    /// QSA); `None` for dense attention over every earlier cell.
+    pub indexer: Option<IndexerBlock>,
+}
+
+/// Qwen4's sparse-attention indexer (llama.cpp b13132's `build_qsa_sel`; the arithmetic is
+/// described in `cpu/sparse.rs`).
+#[derive(Debug, Clone)]
+pub struct IndexerBlock {
+    /// `index_q_proj`: `heads * head_dim` rows of the hidden size.
+    pub q: Matrix,
+    /// `index_k_proj`: `head_dim` rows of the hidden size.
+    pub k: Matrix,
+    /// RMS-norm weights (one head wide) for every query head, and for every pooled key.
+    pub q_norm: Vec<f32>,
+    pub k_norm: Vec<f32>,
+    pub heads: usize,
+    pub head_dim: usize,
+    /// Most cells chosen by score: `top_k / pool` pools.
+    pub top_k: usize,
+    /// Tokens per pooled key.
+    pub pool: usize,
+    /// Which indexed layer of the KV block holds this block's indexer keys.
+    pub index_layer: u32,
 }
 
 /// A mixture of SwiGLU experts.
@@ -302,7 +326,11 @@ impl Layer {
             None => Box::new(std::iter::empty()),
         };
         let mixer: Box<dyn Iterator<Item = &Matrix> + '_> = match &self.mixer {
-            Mixer::Attention(a) => Box::new([&a.q, &a.k, &a.v, &a.o].into_iter()),
+            Mixer::Attention(a) => Box::new(
+                [&a.q, &a.k, &a.v, &a.o]
+                    .into_iter()
+                    .chain(a.indexer.iter().flat_map(|x| [&x.q, &x.k])),
+            ),
             Mixer::DeltaNet(d) => Box::new(
                 d.qkvz
                     .matrices()

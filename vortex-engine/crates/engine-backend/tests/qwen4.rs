@@ -223,6 +223,15 @@ fn the_recipe_names_what_is_missing() {
     assert!(text.contains("output_hc_down.weight"), "{text}");
     let text = err(&Qwen4Spec::joined(), &["per_layer_token_embd.weight"]);
     assert!(text.contains("per_layer_token_embd.weight"), "{text}");
+    for name in [
+        "blk.3.indexer.q_proj.weight",
+        "blk.3.indexer.k_proj.weight",
+        "blk.3.indexer.q_norm.weight",
+        "blk.3.indexer.k_norm.weight",
+    ] {
+        let text = err(&Qwen4Spec::split(), &[name]);
+        assert!(text.contains(name), "{text}");
+    }
 }
 
 #[test]

@@ -669,6 +669,26 @@ impl Qwen4Config {
         let a = &self.attention;
         u64::from(attention) * 2 * u64::from(a.num_kv_heads) * u64::from(a.head_dim) * elem_bytes
     }
+
+    /// The trunk's attention layers that have an indexer (a compress ratio above 0).
+    pub fn indexed_layers(&self) -> u32 {
+        self.layers[..self.num_layers as usize]
+            .iter()
+            .filter(
+                |l| matches!(l, Qwen4Mixer::Attention { compress_ratio } if *compress_ratio > 0),
+            )
+            .count() as u32
+    }
+
+    /// Bytes of indexer keys kept per token across the trunk's indexed layers, for elements of
+    /// `elem_bytes`: a raw key per token and a pooled key per `indexer.pool` tokens.
+    pub fn index_bytes_per_token(&self, elem_bytes: u64) -> u64 {
+        if self.indexer.pool == 0 {
+            return 0;
+        }
+        let per_pool = u64::from(self.indexer.pool + 1) * u64::from(self.indexer.head_dim);
+        u64::from(self.indexed_layers()) * per_pool * elem_bytes / u64::from(self.indexer.pool)
+    }
 }
 
 #[cfg(test)]
@@ -886,6 +906,9 @@ mod tests {
         assert_eq!(c.recurrent_state_bytes(), state);
         assert_eq!(state / (1 << 20), 63);
         assert_eq!(c.kv_bytes_per_token(2), 20 * 1024);
+        assert_eq!(c.indexed_layers(), 10);
+        // (4 raw keys + 1 pooled key) of 128 half floats per 4 tokens, in 10 layers.
+        assert_eq!(c.index_bytes_per_token(2), 3200);
     }
 
     #[test]

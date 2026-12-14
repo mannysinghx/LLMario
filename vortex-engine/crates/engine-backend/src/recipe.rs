@@ -11,9 +11,9 @@
 //! | [`qwen4`] | `qwen4exp` | gated delta net or gated attention, then experts with a shared expert, four hyper-connection streams; n-gram embeddings in one layer |
 
 use crate::model::{
-    AttentionBlock, Connect, DeltaNetBlock, FeedForward, Head, HyperMix, Inject, Layer, Mixer,
-    MoeBlock, Pair, PleBlock, Residual, SharedExpert, Source, SwiGluBlock, matrices, matrix,
-    missing, values, vector,
+    AttentionBlock, Connect, DeltaNetBlock, FeedForward, Head, HyperMix, IndexerBlock, Inject,
+    Layer, Mixer, MoeBlock, Pair, PleBlock, Residual, SharedExpert, Source, SwiGluBlock, matrices,
+    matrix, missing, values, vector,
 };
 use engine_core::{EngineError, ModelConfig, Qwen4Mixer, Result};
 
@@ -123,6 +123,7 @@ pub(crate) fn transformer(source: &Source, config: &ModelConfig) -> Result<(Vec<
             output_gate: false,
             rope_dims: head_dim,
             scale: 1.0 / (head_dim as f32).sqrt(),
+            indexer: None,
         });
         let ffn_in = Connect::Norm(vector(source, &w(&names.ffn_norm), hidden)?);
         let ffn = match &config.moe {
@@ -259,9 +260,9 @@ fn hyper_mix(
 /// layers after the trunk are not read. Attention layers keep their keys and values in cache
 /// layers 0, 1, ... in order, and delta-net layers their states likewise.
 ///
-/// The attention indexer's tensors are not read: with a context no longer than its budget
-/// (`indexer.top_k`), which the backends require, it selects every cell and the attention is
-/// dense.
+/// An attention layer with a compress ratio above 0 also reads its sparse-attention indexer
+/// (`indexer.{q_proj,k_proj,q_norm,k_norm}`), whose keys go to indexed layers 0, 1, ... of the
+/// KV block in order.
 pub(crate) fn qwen4(source: &Source, config: &ModelConfig) -> Result<(Vec<Layer>, Residual, Head)> {
     let q = config.qwen4.as_ref().ok_or_else(|| {
         EngineError::Config("the Qwen4 recipe needs Qwen4's configuration".to_owned())
@@ -324,7 +325,7 @@ pub(crate) fn qwen4(source: &Source, config: &ModelConfig) -> Result<(Vec<Layer>
     };
 
     let mut layers = Vec::with_capacity(q.num_layers as usize);
-    let (mut kv_layer, mut state) = (0u32, 0u32);
+    let (mut kv_layer, mut state, mut index_layer) = (0u32, 0u32, 0u32);
     for i in 0..q.num_layers {
         let w = |s: &str| format!("blk.{i}.{s}.weight");
         let mixer = match q.layers[i as usize] {
@@ -352,7 +353,7 @@ pub(crate) fn qwen4(source: &Source, config: &ModelConfig) -> Result<(Vec<Layer>
                 state += 1;
                 Mixer::DeltaNet(block)
             }
-            Qwen4Mixer::Attention { .. } => {
+            Qwen4Mixer::Attention { compress_ratio } => {
                 if source.tensor(&w("attn_qkv")).is_some() {
                     return Err(EngineError::Unsupported(format!(
                         "`{}` (an attention layer's queries, keys and values in one tensor) is \
@@ -375,6 +376,25 @@ pub(crate) fn qwen4(source: &Source, config: &ModelConfig) -> Result<(Vec<Layer>
                     output_gate: true,
                     rope_dims: a.rope_dims as usize,
                     scale: a.scale.unwrap_or(1.0 / (head_dim as f32).sqrt()),
+                    indexer: if compress_ratio > 0 {
+                        let x = &q.indexer;
+                        let (heads, dim) = (x.num_heads as usize, x.head_dim as usize);
+                        let block = IndexerBlock {
+                            q: matrix(source, &w("indexer.q_proj"), heads * dim, hidden)?,
+                            k: matrix(source, &w("indexer.k_proj"), dim, hidden)?,
+                            q_norm: vector(source, &w("indexer.q_norm"), dim)?,
+                            k_norm: vector(source, &w("indexer.k_norm"), dim)?,
+                            heads,
+                            head_dim: dim,
+                            top_k: x.top_k as usize,
+                            pool: compress_ratio as usize,
+                            index_layer,
+                        };
+                        index_layer += 1;
+                        Some(block)
+                    } else {
+                        None
+                    },
                 };
                 kv_layer += 1;
                 Mixer::Attention(block)

@@ -16,6 +16,18 @@
 //! within a token head after head. Keys are stored after the rotary embedding is applied.
 //! Elements are little-endian half floats by default, or `f32`.
 //!
+//! A model with a sparse-attention indexer (Qwen4) adds, after those regions, one region per
+//! indexed layer:
+//!
+//! ```text
+//! raw keys: B tokens of index_dim | pooled keys: B / index_pool groups of index_dim
+//! ```
+//!
+//! A raw key is the indexer's key projection of a token, with no norm and no rotation. A pooled
+//! key belongs to a group of `index_pool` consecutive positions (which never straddles a block):
+//! the mean of its raw keys as stored, normed and rotated to the group's first position. It is
+//! written once the group is complete. Elements are of the same type as the keys and values.
+//!
 //! A slot of the pool is a block rounded up to 4 KiB (`engine_kv::slot_bytes_for`), so that the
 //! NVMe tier can read and write it with Direct I/O.
 
@@ -58,6 +70,12 @@ pub struct KvLayout {
     pub kv_heads: u32,
     pub head_dim: u32,
     pub dtype: KvDtype,
+    /// Layers whose indexer keys the block holds (0 for a model without an indexer).
+    pub index_layers: u32,
+    /// Elements of one indexer key.
+    pub index_dim: u32,
+    /// Tokens per pooled indexer key; it divides `block_tokens`.
+    pub index_pool: u32,
 }
 
 impl KvLayout {
@@ -67,12 +85,28 @@ impl KvLayout {
                 "KV blocks hold 16 or 32 tokens, not {block_tokens}"
             )));
         }
+        let (index_layers, index_dim, index_pool) = match &config.qwen4 {
+            Some(q) if q.indexed_layers() > 0 => {
+                let pool = q.indexer.pool;
+                if pool == 0 || block_tokens % pool != 0 {
+                    return Err(EngineError::Config(format!(
+                        "the indexer pools keys of {pool} tokens, which does not divide a KV \
+                         block of {block_tokens}"
+                    )));
+                }
+                (q.indexed_layers(), q.indexer.head_dim, pool)
+            }
+            _ => (0, 0, 0),
+        };
         Ok(KvLayout {
             block_tokens,
             layers: config.kv_layers(),
             kv_heads: config.num_kv_heads,
             head_dim: config.head_dim(),
             dtype,
+            index_layers,
+            index_dim,
+            index_pool,
         })
     }
 
@@ -91,9 +125,44 @@ impl KvLayout {
         self.block_tokens as usize * self.token_bytes()
     }
 
-    /// Bytes of KV data in a block.
-    pub const fn block_bytes(&self) -> usize {
+    /// Bytes of a block's keys and values, without the indexer keys.
+    pub const fn kv_bytes(&self) -> usize {
         self.layers as usize * 2 * self.region_bytes()
+    }
+
+    /// Bytes of one indexer key.
+    pub const fn index_key_bytes(&self) -> usize {
+        self.index_dim as usize * self.dtype.bytes()
+    }
+
+    /// Pooled keys in a block.
+    pub const fn index_groups(&self) -> usize {
+        if self.index_pool == 0 {
+            0
+        } else {
+            (self.block_tokens / self.index_pool) as usize
+        }
+    }
+
+    /// Bytes of one indexed layer's raw and pooled keys for a whole block.
+    pub const fn index_region_bytes(&self) -> usize {
+        (self.block_tokens as usize + self.index_groups()) * self.index_key_bytes()
+    }
+
+    /// Bytes of data in a block: keys and values, then indexer keys.
+    pub const fn block_bytes(&self) -> usize {
+        self.kv_bytes() + self.index_layers as usize * self.index_region_bytes()
+    }
+
+    /// Offset in a block of the raw indexer key of token `token` in indexed layer `layer`.
+    pub const fn index_raw_offset(&self, layer: usize, token: usize) -> usize {
+        self.kv_bytes() + layer * self.index_region_bytes() + token * self.index_key_bytes()
+    }
+
+    /// Offset in a block of the pooled indexer key of group `group` (0-based within the block)
+    /// in indexed layer `layer`.
+    pub const fn index_pool_offset(&self, layer: usize, group: usize) -> usize {
+        self.index_raw_offset(layer, self.block_tokens as usize) + group * self.index_key_bytes()
     }
 
     /// Offset in a block of the keys of token `token` (0-based within the block) in `layer`.
@@ -334,7 +403,52 @@ mod tests {
             kv_heads: 2,
             head_dim: 8,
             dtype: KvDtype::F16,
+            index_layers: 0,
+            index_dim: 0,
+            index_pool: 0,
         }
+    }
+
+    #[test]
+    fn indexer_regions_follow_the_keys_and_values_without_overlap() {
+        for (dtype, block_tokens) in [(KvDtype::F16, 16), (KvDtype::F32, 32)] {
+            let l = KvLayout {
+                dtype,
+                block_tokens,
+                index_layers: 2,
+                index_dim: 4,
+                index_pool: 4,
+                ..layout()
+            };
+            let groups = block_tokens as usize / 4;
+            let mut seen = vec![0u8; l.block_bytes()];
+            let mut mark = |off: usize, len: usize| {
+                for b in &mut seen[off..off + len] {
+                    *b += 1;
+                }
+            };
+            for layer in 0..3 {
+                for token in 0..block_tokens as usize {
+                    mark(l.key_offset(layer, token), l.token_bytes());
+                    mark(l.value_offset(layer, token), l.token_bytes());
+                }
+            }
+            for layer in 0..2 {
+                for token in 0..block_tokens as usize {
+                    mark(l.index_raw_offset(layer, token), l.index_key_bytes());
+                }
+                for group in 0..groups {
+                    mark(l.index_pool_offset(layer, group), l.index_key_bytes());
+                }
+            }
+            assert!(seen.iter().all(|&n| n == 1));
+            assert_eq!(
+                l.block_bytes(),
+                l.kv_bytes() + 2 * (block_tokens as usize + groups) * 4 * dtype.bytes()
+            );
+        }
+        // A model without an indexer keeps today's block exactly.
+        assert_eq!(layout().block_bytes(), layout().kv_bytes());
     }
 
     #[test]

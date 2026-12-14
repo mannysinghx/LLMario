@@ -128,11 +128,17 @@ fn describe_qwen4(out: &mut String, c: &Qwen4Config) {
         "  trained context: {} tokens",
         c.max_position_embeddings
     );
+    let index = c.index_bytes_per_token(2);
     let _ = writeln!(
         out,
-        "  per sequence: {} of recurrent state; {} of half-float KV cache per token",
+        "  per sequence: {} of recurrent state; {} of half-float KV cache per token{}",
         mib(c.recurrent_state_bytes()),
-        format_args!("{} KiB", c.kv_bytes_per_token(2) / 1024)
+        format_args!("{} KiB", c.kv_bytes_per_token(2) / 1024),
+        if index > 0 {
+            format!(", and {:.1} KiB of indexer keys", index as f64 / 1024.0)
+        } else {
+            String::new()
+        }
     );
 }
 
