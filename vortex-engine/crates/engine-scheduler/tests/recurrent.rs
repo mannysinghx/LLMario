@@ -163,6 +163,39 @@ fn a_preempted_sequence_computes_its_state_again() {
     assert_eq!(stats.completed, 3);
 }
 
+/// A cancelled request gives its state slot back, and the slot's next sequence and the
+/// request beside it are unchanged.
+#[test]
+fn cancelling_gives_the_state_slot_back() {
+    let mut rig = Rig::new(qwen4(EngineConfig {
+        max_running: 2,
+        admission_lookahead: 0,
+        ..base()
+    }));
+    let mut rng = Rng::new(67);
+    let prompts: Vec<Vec<u32>> = (0..3).map(|_| rng.tokens(30, rig.vocab)).collect();
+    let mut kept = rig.submit(&prompts[0], 40);
+    let mut cancelled = rig.submit(&prompts[1], 40);
+    for _ in 0..6 {
+        assert!(rig.step());
+    }
+    assert_eq!(rig.sched.stats().state_slots_used, 2);
+    cancelled.cancel();
+    // Takes the slot the cancelled one gives back.
+    let mut next = rig.submit(&prompts[2], 30);
+    rig.run();
+    let (tokens, done) = drain(&mut cancelled);
+    assert_eq!(done.unwrap().0, FinishReason::Cancelled);
+    assert!(!tokens.is_empty() && tokens.len() < 40);
+    assert_eq!(tokens, rig.reference(&prompts[1], 40).0[..tokens.len()]);
+    for (stream, prompt, max) in [(&mut kept, &prompts[0], 40), (&mut next, &prompts[2], 30)] {
+        assert_eq!(drain(stream).0, rig.reference(prompt, max).0);
+    }
+    let stats = rig.sched.stats();
+    assert_eq!((stats.completed, stats.cancelled), (2, 1));
+    assert_eq!(stats.state_slots_used, 0);
+}
+
 /// Speculation asked for is switched off, and says so; output is the model's.
 #[test]
 fn speculation_is_off_for_a_recurrent_model() {
@@ -219,7 +252,7 @@ fn fewer_state_slots_than_running_sequences_are_refused() {
 fn sampled_and_greedy_requests_through_the_engine() {
     let rig = EngineRig::new(qwen4(base()));
     let mut rng = Rng::new(66);
-    let jobs: Vec<_> = (0..6)
+    let jobs: Vec<_> = (0..8)
         .map(|i| {
             let sampling = if i % 2 == 0 {
                 Sampling::GREEDY
@@ -245,7 +278,7 @@ fn sampled_and_greedy_requests_through_the_engine() {
         }
     });
     let m = rig.engine.metrics();
-    assert_eq!(m.scheduler.completed, 6);
+    assert_eq!(m.scheduler.completed, 8);
     assert_eq!(
         (m.scheduler.state_slots, m.scheduler.state_slots_used),
         (3, 0)

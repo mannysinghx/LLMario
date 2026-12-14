@@ -532,6 +532,83 @@ pre-tokenizer).**
    earlier models);
 4. E, run only on the owner's word.
 
+#### Stage 5 parts A to D: done (2026-12-14, local commits, not pushed)
+
+Owner: "Yes, build it". Branch `claude/vortex-stage5-serve`: 5a9e489 (A), 7809280 (B),
+a03c34e (C), 4f1e0c4 (D), then the check record. Part E waits for the owner (see below).
+
+- **A. Q5_K and IQ4_NL on the CPU.** `DECODED_WEIGHT_DTYPES` (10 formats) is what the CPU
+  multiplies; `SUPPORTED_WEIGHT_DTYPES` (8) is what every backend multiplies. Metal and
+  Vulkan refuse the two new formats by name when they are built, as they already checked.
+  `vortex inspect` names them "matrices on the CPU backend only".
+  - The oracle agrees on both formats for all four architectures (≤ 2e-4).
+  - **Changed from the outline.** The llama.cpp parity bar for quantised models is now 1e-1,
+    not 1e-4. llama.cpp rounds the activations to 8 bits before a quantised matrix (ggml's
+    `vec_dot_type`: Q8_K for K-quants, Q8_0 for IQ4_NL); the engine multiplies in f32.
+    - The same gap shows on the formats that were already supported: Q4_K 2.9e-2, Q8_0
+      3.4e-2, Q6_K 2.2e-2. The two new ones give Q5_K 4.3e-2 and IQ4_NL 3.3e-2.
+    - The decoders themselves were checked bit-identical to ggml in stage 1.
+    - A broken Q5_K high bit gives 4.6, which the bar catches. F32 models still pass at 3.3e-6.
+- **B. A tokenizer from the GGUF's own vocabulary.** It is used when no `tokenizer.json` is
+  named or lies beside the model: BPE with the file's merges, control and user-defined
+  tokens, its pre-tokenizer (`qwen2`, `qwen35`, `qwen4`; `qwen4` takes a whole word that is
+  a token before merging), and its first token if the file asks for one. Anything else is
+  refused by name. `vortex serve` prints where its tokenizer came from.
+  - The Qwen2.5 GGUF tokenizes 15 texts (282 tokens) exactly as its `tokenizer.json` does.
+  - `llama-tokenize` (b13132, vocabulary only) agrees on Qwen2.5 (294 tokens) and on the
+    real Qwen4 file (276 tokens).
+- **C. Qwen4's chat format.** `ChatTemplate::Qwen4`, recognised by its effort line before
+  ChatML.
+  - Its rendering equals what llama.cpp's own Jinja engine renders from the real file's
+    template for the same messages. That was checked through `llama-server --jinja
+    --chat-template-file` and `/apply-template`, with the 0.5B model loaded and the Qwen4
+    weights not.
+  - An ignored test checks that the real file's template is recognised as `qwen4`.
+  - Tool messages were already refused by the API.
+- **D. Serving models with recurrent state.**
+  - `launch` gives the backend one state slot per running sequence and describes their
+    memory.
+  - The scheduler gives a sequence a free slot when it starts to run, takes it back when the
+    sequence ends, is preempted, is cancelled or starts again, and pushes its rows with
+    `push_row_with_state`.
+  - Prefix sharing and speculation are off for such a model. Each switch-off logs a
+    `tracing::warn!` and shows as `vortex_feature_off` on `/metrics`, beside
+    `vortex_state_slots` and `vortex_state_slots_used`.
+  - A context over the indexer's top_k is refused by the backend, naming stage 6, as before.
+  - **Changed from the outline.** Identical blocks that a second sequence computes are still
+    merged when they are sealed (the cache's dedup at seal). That saves memory and changes no
+    output: the tests compare every token.
+- **Checks.**
+  - fmt and clippy `-D warnings` are clean; `cargo test --workspace` gives 399 passed,
+    0 failed, 42 ignored.
+  - Tests with the tiny Qwen4, each matched token for token against the model run alone:
+    - the stepped scheduler: 7 requests on 3 slots, a shared prompt, preemption,
+      cancellation, speculation asked for;
+    - the threaded engine: 8 streams from 8 threads, greedy and sampled;
+    - `launch`;
+    - a zero-allocation check of its own.
+  - Mutations, each caught:
+    - 7 of the new scheduler logic;
+    - 3 of the template;
+    - for A and B: the Q5_K high bit, the `qwen2` pattern used for `qwen4`, and
+      `ignore_merges` off.
+    - The sources were restored and compared byte for byte.
+  - The stage 2 logits recording matches in all 160 cases (60,104,576 logits; CPU, Metal and
+    Vulkan; with the Qwen2.5-0.5B model).
+- **Found: part E cannot run yet.** The real Qwen4 is a split GGUF set of two files.
+  - Part 2 (11.5 GB) holds only `per_layer_token_embd.weight`, in IQ4_NL.
+  - `ModelWeights::from_gguf` refuses split sets: every backend addresses a matrix by its
+    offset in one mapped file.
+  - This was not in the approved outline. The owner decides among:
+    1. **Teach the CPU path split sets (general).** Each matrix records which file of the set
+       it is in, and its bytes come from that file's mapping. Metal and Vulkan refuse a
+       matrix outside the first file by name until stage 7. This serves any split model, and
+       most large GGUFs are published split.
+    2. **Merge the set into one file** with `llama-gguf-split --merge` (b13132): a new 36 GB
+       file on ARGUS5 (2.0 TB free). No code, but it helps this file only, and the engine
+       still refuses split sets.
+    3. **Leave E for later.**
+
 ### Stage 6: sparse attention past 2,048 tokens
 
 - **Indexer cache.** Indexer keys are cached per cell, raw and pooled, alongside the KV.

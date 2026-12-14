@@ -10,6 +10,27 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-14, model support stage 5 parts A to D done and committed locally, not pushed.**
+  - Branch `claude/vortex-stage5-serve` in the worktree `kind-easley-68624b`: 5a9e489 (A,
+    Q5_K and IQ4_NL on the CPU), 7809280 (B, the tokenizer from the GGUF's vocabulary),
+    a03c34e (C, Qwen4's chat format), 4f1e0c4 (D, serving models with recurrent state), and
+    the record commit after them. Nothing is uncommitted.
+  - Checks: fmt and clippy clean; `cargo test --workspace` 399 passed, 0 failed, 42
+    ignored; 13 mutations caught; the stage 2 logits recording matches in all 160 cases.
+    Details and what changed from the outline are in MODEL_SUPPORT_PLAN.md, "Stage 5 parts A
+    to D: done".
+  - **Waiting for the owner:**
+    1. Part E (the real Qwen4 on the CPU) cannot run yet. The model is a split GGUF set,
+       which the backends refuse. The options are in the plan.
+    2. Each real-model run needs the owner's word, after a memory and swap check.
+    3. Pushing stage 5 is not approved. It needs both local CI scripts on the head first.
+  - How to rerun the checks:
+    - the reference check of the template: extract the file's template (header only), then
+      `llama-server -m <qwen2.5-0.5b gguf> --jinja --chat-template-file <it> --port <free>`
+      and POST the messages of `qwen4_renders_as_its_template_does` to `/apply-template`;
+    - the real-file tests: `VORTEX_QWEN4_MODEL=<part 1>` and `VORTEX_LLAMA_TOKENIZE`,
+      `VORTEX_GGUF_VOCABS` for `crates/engine-server/tests/gguf_tokenizer.rs` (header and
+      vocabulary only, never the weights).
 - **2026-12-14, model support stage 4 (the Qwen4 recipe) done and pushed (branch `claude/vortex-stage4-qwen4`, made from 3540e34 in the worktree
   `kind-easley-68624b`).** Owner: "Yes, start stage 4", then "Yes, build it" to the outline,
   which pulled two parts of stage 5 forward (state slots in the batch; KV for the attention
@@ -37,7 +58,7 @@ existing engine under `crates/engine/`; two files were ported from it by copying
     `claude/vortex-stage5-serve` (from 3bf7d51). No code yet. It corrects the CPU formats
     item: Q5_K needs only the format check, because the CPU decodes rows before multiplying.
     It also found that Qwen4's chat template would be taken for plain ChatML today.
-  - Next: build stage 5 only on the owner's approval of the outline.
+  - The outline was approved on 2026-12-14 ("Yes, build it"); parts A to D are done (above).
 - **2026-12-13, model support stage 3 part B done and pushed (branch
   `claude/vortex-stage3-part-b`, made from ca0540c in the worktree `kind-easley-68624b`,
   whose `vortex-engine/target` links into `/Volumes/LLMarioBuild/kind-easley-68624b`).**
