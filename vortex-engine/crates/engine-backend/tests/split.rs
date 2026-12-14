@@ -1,8 +1,8 @@
-//! A model in a split GGUF set: the CPU backend reads each matrix from the file that holds it,
-//! and gives bit for bit what it gives for the same model in one file. The GPU backends, which
-//! address weights in the first file only, refuse a model with a matrix in another file by
-//! name (stage 7 of docs/MODEL_SUPPORT_PLAN.md) and accept one whose later files hold only
-//! vectors.
+//! A model in a split GGUF set: the CPU and Metal backends read each matrix from the file that
+//! holds it, and give bit for bit what they give for the same model in one file. The Vulkan
+//! backend, which addresses weights in the first file only, refuses a model with a matrix in
+//! another file by name (stage 7 of docs/MODEL_SUPPORT_PLAN.md) and accepts one whose later
+//! files hold only vectors.
 
 mod common;
 
@@ -28,16 +28,29 @@ fn options() -> BackendOptions {
 
 /// The logits of a 40-token prompt and six decode steps.
 fn logits(weights: Arc<ModelWeights>, level: SimdLevel) -> Vec<f32> {
-    let vocab = weights.config().vocab_size;
-    let mut be = CpuBackend::with_simd(weights, options(), level).unwrap();
+    let mut be = CpuBackend::with_simd(weights.clone(), options(), level).unwrap();
     let bytes = be.kv_layout().block_bytes();
     be.alloc_kv_pool(16, bytes).unwrap();
+    prompt_and_decode(&mut be, &weights)
+}
+
+/// As [`logits`], on Metal.
+#[cfg(target_os = "macos")]
+fn metal_logits(weights: Arc<ModelWeights>) -> Vec<f32> {
+    let mut be = engine_backend::metal::MetalBackend::new(weights.clone(), options()).unwrap();
+    let bytes = be.kv_layout().block_bytes();
+    be.alloc_kv_pool(16, bytes).unwrap();
+    prompt_and_decode(&mut be, &weights)
+}
+
+fn prompt_and_decode(be: &mut dyn ComputeBackend, weights: &ModelWeights) -> Vec<f32> {
+    let vocab = weights.config().vocab_size;
     let mut driver = Driver::new(16, 16);
     let prompt = Rng::new(5).tokens(40, vocab);
-    let mut seq = driver.prompt(&mut be, &prompt);
+    let mut seq = driver.prompt(be, &prompt);
     let mut out = be.logits(0).unwrap().to_vec();
     for t in Rng::new(6).tokens(6, vocab) {
-        driver.decode(&mut be, &mut seq, t);
+        driver.decode(be, &mut seq, t);
         out.extend_from_slice(be.logits(0).unwrap());
     }
     out
@@ -78,6 +91,11 @@ fn a_split_set_gives_what_one_file_gives() {
                 "{dtype}, {level:?}: the split set's logits differ"
             );
         }
+        #[cfg(target_os = "macos")]
+        assert!(
+            same_bits(&metal_logits(split.clone()), &metal_logits(one.clone())),
+            "{dtype}, Metal: the split set's logits differ"
+        );
     }
 }
 
@@ -100,6 +118,15 @@ fn a_split_qwen4_gives_what_one_file_gives() {
         fixture_engine(&mut be)
     };
     let want = run(one.clone());
+    #[cfg(target_os = "macos")]
+    let metal_run = |weights: Arc<ModelWeights>| {
+        let mut be = engine_backend::metal::MetalBackend::new(weights, opts).unwrap();
+        let bytes = be.kv_layout().block_bytes();
+        be.alloc_kv_pool(8, bytes).unwrap();
+        fixture_engine(&mut be)
+    };
+    #[cfg(target_os = "macos")]
+    let metal_want = metal_run(one.clone());
     let like_the_real_file = split_gguf(&model.path, 2, |_, name| {
         usize::from(name == "per_layer_token_embd.weight")
     });
@@ -111,12 +138,19 @@ fn a_split_qwen4_gives_what_one_file_gives() {
             (0..parts).collect::<Vec<_>>(),
             "matrices in every file"
         );
+        #[cfg(target_os = "macos")]
+        assert!(
+            same_bits(&metal_run(split.clone()), &metal_want),
+            "Metal, {parts} files"
+        );
         assert!(same_bits(&run(split), &want), "{parts} files");
     }
 }
 
+/// Vulkan refuses a matrix outside the first file by name, and runs a set whose later files
+/// hold only vectors; Metal runs both.
 #[test]
-fn the_gpus_refuse_a_matrix_outside_the_first_file_by_name() {
+fn vulkan_refuses_a_matrix_outside_the_first_file_by_name() {
     let model = write_gguf(&TinySpec::for_dtype(ModelArch::Qwen25, Dtype::Q8_0));
     let spread = split_gguf(&model.path, 2, |i, _| i % 2);
     let vectors_apart = split_gguf(&model.path, 2, |_, name| usize::from(name.contains("norm")));
@@ -128,10 +162,7 @@ fn the_gpus_refuse_a_matrix_outside_the_first_file_by_name() {
     #[cfg(target_os = "macos")]
     {
         use engine_backend::metal::MetalBackend;
-        let err = MetalBackend::new(spread.clone(), options())
-            .err()
-            .expect("Metal refuses");
-        assert!(err.to_string().contains(why), "{err}");
+        assert!(MetalBackend::new(spread.clone(), options()).is_ok());
         assert!(MetalBackend::new(vectors_apart.clone(), options()).is_ok());
     }
     if std::env::var_os("VORTEX_VULKAN_LOADER").is_some() || cfg!(target_os = "linux") {

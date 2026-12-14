@@ -562,9 +562,10 @@ struct Buffers {
 }
 
 pub struct MetalBackend {
-    // The two buffers that wrap memory owned further down are declared, and so dropped, first.
+    // The buffers that wrap memory owned further down are declared, and so dropped, first.
     pool_buf: Option<Buf>,
-    weights_buf: Buf,
+    /// Each file of the model, shared as it is mapped: one buffer a file of a split set.
+    weights_bufs: Vec<Buf>,
     bufs: Buffers,
     gpu: Gpu,
     pool: Option<SharedPool>,
@@ -690,16 +691,19 @@ impl MetalBackend {
                 gpu.max_group(Kernel::AttentionCombine)
             )));
         }
-        // The model file, shared as it is mapped. A mapping covers whole pages, so its length
-        // rounded up to a page is still mapped (the tail past the end of the file reads as
-        // zeros).
-        let file = weights.file_bytes();
+        // The model's files, each shared as it is mapped. A mapping covers whole pages, so its
+        // length rounded up to a page is still mapped (the tail past the end of the file reads
+        // as zeros).
         let page = gpu.page_size();
-        let base = NonNull::new(file.as_ptr().cast_mut())
-            .ok_or_else(|| fault("the model file is not mapped".into()))?;
-        // SAFETY: `weights` holds the mapping and is dropped after `weights_buf` (field order);
-        // no kernel writes to this buffer.
-        let weights_buf = unsafe { gpu.wrap(base, file.len().div_ceil(page) * page)? };
+        let mut weights_bufs = Vec::with_capacity(weights.part_count());
+        for part in 0..weights.part_count() {
+            let file = weights.part_file_bytes(part as u32);
+            let base = NonNull::new(file.as_ptr().cast_mut())
+                .ok_or_else(|| fault(format!("file {part} of the model is not mapped")))?;
+            // SAFETY: `weights` holds the mapping and is dropped after `weights_bufs` (field
+            // order); no kernel writes to these buffers.
+            weights_bufs.push(unsafe { gpu.wrap(base, file.len().div_ceil(page) * page)? });
+        }
 
         let hidden = cfg.hidden_size as usize;
         // The widest dense feed-forward: the model's, or a shared expert's.
@@ -910,7 +914,7 @@ impl MetalBackend {
         };
         Ok(MetalBackend {
             pool_buf: None,
-            weights_buf,
+            weights_bufs,
             bufs,
             gpu,
             pool: None,
@@ -1020,7 +1024,7 @@ impl MetalBackend {
             kernel,
             &params,
             &[
-                (&self.weights_buf, 0),
+                (self.weights_buf(m)?, 0),
                 (x, 0),
                 (y, 0),
                 (&self.bufs.vectors, 0),
@@ -1070,7 +1074,7 @@ impl MetalBackend {
             kernel,
             &params,
             &[
-                (&self.weights_buf, 0),
+                (self.weights_buf(m)?, 0),
                 (x, 0),
                 (y, 0),
                 (&self.bufs.vectors, 0),
@@ -1082,6 +1086,13 @@ impl MetalBackend {
     }
 
     /// Encodes the whole forward pass of a checked batch whose host-side inputs are in place.
+    /// The buffer of the file that holds `m`.
+    fn weights_buf(&self, m: &Matrix) -> Result<&Buf> {
+        self.weights_bufs
+            .get(m.part as usize)
+            .ok_or_else(|| fault(format!("a matrix in file {} of the model", m.part)))
+    }
+
     fn qwen4_dims(&self) -> Result<Qwen4Dims> {
         self.qwen4
             .ok_or_else(|| fault("a Qwen4 block in a model without Qwen4's sizes".into()))

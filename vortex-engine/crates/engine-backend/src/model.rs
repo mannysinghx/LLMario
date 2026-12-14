@@ -19,8 +19,9 @@
 //! set it is in; the small one-dimensional tensors (norm weights and biases) are decoded into
 //! `f32` vectors when the model is opened.
 //!
-//! A matrix outside the first file of a split set is read by the CPU backend. The GPU backends
-//! address weights in the first file and refuse such a model by name
+//! A matrix outside the first file of a split set is read by the CPU backend, and by Metal,
+//! which shares each file with the GPU as a buffer of its own. The Vulkan backend addresses
+//! weights in the first file and refuses such a model by name
 //! ([`cpu_only`](ModelWeights::cpu_only); stage 7 of docs/MODEL_SUPPORT_PLAN.md).
 //!
 //! # What is refused, by name
@@ -400,6 +401,13 @@ impl Source {
     ///
     /// # Panics
     /// If there is no such file. Every [`Matrix`] names one of the model's own.
+    fn part_count(&self) -> usize {
+        match self {
+            Source::Gguf(f) => f.part_count(),
+            Source::Safetensors(_) => 1,
+        }
+    }
+
     fn part_bytes(&self, part: u32) -> &[u8] {
         let bytes = match self {
             Source::Gguf(f) => f.part_bytes(part as usize),
@@ -600,6 +608,20 @@ impl ModelWeights {
         self.source.part_bytes(0)
     }
 
+    /// The files of the model: 1, or a split GGUF set's.
+    pub fn part_count(&self) -> usize {
+        self.source.part_count()
+    }
+
+    /// The whole memory-mapped file `part` of the model. [`Matrix::offset`] indexes it for a
+    /// matrix whose [`part`](Matrix::part) is `part`.
+    ///
+    /// # Panics
+    /// If the model has no such file.
+    pub fn part_file_bytes(&self, part: u32) -> &[u8] {
+        self.source.part_bytes(part)
+    }
+
     /// The bytes of a matrix, from whichever file holds it.
     pub fn matrix_bytes(&self, m: &Matrix) -> &[u8] {
         &self.source.part_bytes(m.part)[m.offset..m.offset + m.len_bytes()]
@@ -630,8 +652,8 @@ impl ModelWeights {
     }
 
     fn gpu_refusal(&self, metal: bool) -> Option<&'static str> {
-        // The GPU backends wrap or upload weights from the first file only.
-        if self.matrices().any(|m| m.part > 0) {
+        // Vulkan uploads weights from the first file only; Metal wraps every file.
+        if !metal && self.matrices().any(|m| m.part > 0) {
             return Some("matrices in a later file of a split GGUF set");
         }
         if !metal && let Residual::Hyper { .. } = self.residual {
