@@ -827,6 +827,68 @@ fmt, clippy and the workspace tests; B and C also with the logits recording and 
 script. Then E, only on the owner's word. Nothing is pushed without both local CI scripts and
 the owner's word.
 
+#### Stage 6 parts A to D: done (2026-12-14, local commits, not pushed; owner: "Yes, build A–D")
+
+- **Commits** on `claude/vortex-stage6-sparse`:
+
+  | Commit | What |
+  |---|---|
+  | de6bee2 | A: indexer keys in the KV blocks |
+  | e8adf1f | B and C: sparse attention on the CPU, checked against llama.cpp |
+  | 268a90a | D: serving long contexts |
+
+- **Checked first, as the outline said:** the indexer's queries and pooled keys are turned by
+  `llm_graph_context::build_rope` with the layer's own settings, the same rotation as
+  attention's.
+- **A.**
+  - `KvLayout` gains `index_layers`, `index_dim` and `index_pool`, and the offsets
+    `index_raw_offset` and `index_pool_offset`. Other models' blocks are byte for byte as
+    before; a unit test checks that the regions tile the block.
+  - The recipe reads each indexed layer's indexer into `IndexerBlock` and names a missing
+    tensor.
+  - `vortex inspect` shows the indexer bytes per token: 3.1 KiB on the real model (a unit
+    test of the configuration checks 3,200 bytes).
+- **B.** `cpu/sparse.rs` follows the outline's rules.
+  - `CpuBackend::sparse_choices()` counts the choices that scored groups, and those a tie of
+    scores decided.
+  - When every attention layer is indexed, the attention scratch is `top_k + 3` positions per
+    head instead of `max_context`.
+  - The refusal of contexts past the budget is gone.
+- **C.**
+  - The fixture model: a tiny Qwen4 with a budget of 16, so attention is sparse from position
+    19 on. llama.cpp's logits are committed in `tests/fixtures/qwen4-sparse-llamacpp.f32`
+    (276 rows): every position of prompts of 19, 20, 21 and 200 tokens, all in one llama.cpp
+    batch, then 4 decodes each.
+  - **Against that fixture:** vortex, one token per sequence per batch with all four
+    sequences together, is within 1e-4 on both kernel sets and on 1 or 4 threads. It makes
+    exactly 200 choices, none of them decided by a tie.
+  - **Other checks:**
+    - below the budget, the logits equal those of the same weights with dense attention, to
+      the bit;
+    - past the budget, chunks of 64, 7, 13 and 1 tokens and 1 or 4 threads give the same bits;
+    - the zero-allocation test covers the sparse path;
+    - the 160-case logits recording still matches (60,104,576 logits, 0 mismatched);
+    - llama.cpp reproduces both Qwen4 fixtures to the bit.
+  - **Mutations:** ten are added or rewritten (283 and 285 to 293), and all are caught. The
+    old mutation 283 tested the refusal and is rewritten to choose the lowest-scoring groups.
+- **D.**
+  - `vortex serve` now runs Qwen4 at its default context of 4,096 tokens. Its description
+    has an indexer line: the budget, the group size and the indexer bytes per token.
+  - A scheduler test runs the sparse tiny model past its budget through preemption and
+    recompute; every request gives what the model gives alone.
+  - The launch test starts Qwen4 past the budget, where it used to check the refusal.
+- **Changed from the outline:**
+  - **The tiny sparse model has 8 indexer heads, not 2.** With 2 heads a group scores exactly
+    0 a quarter of the time. In the first fixture, three positions of the 21-token prompt
+    were decided by such ties, and llama.cpp chose differently there (0.10 apart in the
+    logits). With 8 heads, no seed from 47 to 58 has a tie. The real model has 4 heads.
+  - **No mutation of the score's scale.** Multiplying every score by the same number cannot
+    change which groups win, so no test could catch it.
+  - **`/metrics` is unchanged.** It counts KV slots, not bytes, and each slot now holds the
+    indexer keys.
+- **Workspace:** 414 passed, 0 failed, 46 ignored. fmt and clippy are clean.
+- **Not done: part E** (the real Qwen4 past 2,048 tokens). It needs the owner's word.
+
 ### Stage 7: the new blocks on Metal, then Vulkan
 
 - **One kernel set per block,** for every block above that the GPUs lack, and Q5_K and IQ4_NL

@@ -10,13 +10,23 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
-- **2026-12-14, stage 6 outline written, waiting for the owner's approval (no code).**
-  - Branch `claude/vortex-stage6-sparse`, made from 17e2eaf (the stage 5 branch plus its
-    unpushed push-record commit). The outline is MODEL_SUPPORT_PLAN.md, "Stage 6 outline":
-    parts A (indexer keys in the KV blocks), B (selection and sparse attention on the CPU),
-    C (parity with llama.cpp on a tiny model with `top_k` 16), D (serving long contexts) and E
-    (the real Qwen4 past 2,048 tokens, which needs the owner's word).
-  - Next: the owner's answer on the outline. Nothing is built before it.
+- **2026-12-14, stage 6 parts A to D done and committed locally, not pushed.**
+  - Branch `claude/vortex-stage6-sparse`, made from 17e2eaf: de6bee2 (A), e8adf1f (B and C),
+    268a90a (D) and this record commit. Nothing is uncommitted.
+  - Checks:
+    - `cargo test --workspace`: 414 passed, 0 failed, 46 ignored; fmt and clippy clean;
+    - 10 sparse mutations, all caught;
+    - the stage 2 logits recording matches in all 160 cases.
+    Details are in MODEL_SUPPORT_PLAN.md, "Stage 6 parts A to D: done".
+  - **Waiting for the owner:**
+    1. Part E: the real Qwen4 past 2,048 tokens (2,000, 2,100 and 8,000), against llama.cpp
+       with `--no-repack`. Each run needs a memory and swap check first.
+    2. Pushing stage 5's record commit (17e2eaf) and stage 6 is not approved. Both local CI
+       scripts must pass on the head first.
+  - To re-record the sparse fixture, build `scripts/llamacpp-logits.c` (its header says
+    how), then run `VORTEX_LLAMACPP_LOGITS=<tool> VORTEX_QWEN4_FIXTURE=write cargo test
+    --release -p engine-backend --test llamacpp_parity record_the_qwen4_sparse_fixture --
+    --ignored`. Without `VORTEX_QWEN4_FIXTURE` the same command checks the fixture.
 
 - **2026-12-14, model support stage 5 parts A to D done and committed locally, not pushed.**
   - Branch `claude/vortex-stage5-serve` in the worktree `kind-easley-68624b`: 5a9e489 (A,
