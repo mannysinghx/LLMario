@@ -624,6 +624,8 @@ fn inspect_a_split_qwen4_set() {
         "token mixers: 3 gated delta net, 1 full attention (layers 3)",
         "keys pooled by 4, top 32 cells",
         "experts: 8 of width 16, 2 per token",
+        // One indexed trunk layer: (4 raw keys + 1 pooled) of 16 half floats per 4 tokens.
+        "and 0.0 KiB of indexer keys",
         "n-gram embeddings (PLE) in layer 1: 4 heads of 8",
         "per_layer_token_embd.weight",
         "part 2 at byte ",

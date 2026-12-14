@@ -248,16 +248,41 @@ pub fn describe(info: &EngineInfo, cfg: &EngineConfig, template: &str) -> String
             (u64::from(info.state_slots) * info.state_bytes) >> 20
         ));
     }
+    if let Some(q) = &info.model.qwen4 {
+        let bytes = q.index_bytes_per_token(info.kv_dtype.bytes() as u64);
+        if bytes > 0 {
+            text.push_str(&indexer_line(q.indexer.top_k, q.indexer.pool, bytes));
+        }
+    }
     if cfg.speculation.enabled {
         text.push_str("\nspeculation: on");
     }
     text
 }
 
+/// The description's line for a model with a sparse-attention indexer (Qwen4).
+fn indexer_line(top_k: u32, pool: u32, bytes_per_token: u64) -> String {
+    format!(
+        "\nindexer:  each token attends to {top_k} chosen earlier positions (in groups of \
+         {pool}) and its last few; {:.1} KiB of indexer keys per token, counted in the KV cache \
+         above",
+        bytes_per_token as f64 / 1024.0
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::args::parse;
+
+    #[test]
+    fn the_indexer_line_names_its_budget_and_bytes() {
+        assert_eq!(
+            indexer_line(2048, 4, 3200),
+            "\nindexer:  each token attends to 2048 chosen earlier positions (in groups of 4) \
+             and its last few; 3.1 KiB of indexer keys per token, counted in the KV cache above"
+        );
+    }
 
     fn setup(line: &str) -> Result<EngineSetup, String> {
         let parsed = parse(ENGINE_OPTS, line.split_whitespace().map(str::to_owned))?;

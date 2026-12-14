@@ -163,6 +163,31 @@ fn a_preempted_sequence_computes_its_state_again() {
     assert_eq!(stats.completed, 3);
 }
 
+/// The same past the indexer's budget (stage 6): with the tiny Qwen4 whose attention is sparse
+/// from position 19 on, a preempted sequence begun again rebuilds its pooled keys and chooses
+/// as the model alone does.
+#[test]
+fn past_the_budget_a_preempted_sequence_chooses_as_before() {
+    let mut rig = Rig::new(RigOpts {
+        tier0_slots: 12,
+        nvme_slots: 0,
+        sparse: true,
+        ..qwen4(EngineConfig {
+            max_running: 3,
+            admission_lookahead: 0,
+            ..base()
+        })
+    });
+    let mut rng = Rng::new(64);
+    let jobs: Vec<_> = (0..3)
+        .map(|_| (rng.tokens(40, rig.vocab), 50, Sampling::GREEDY))
+        .collect();
+    check(&mut rig, &jobs);
+    let stats = rig.sched.stats();
+    assert!(stats.preemptions >= 1, "{stats:?}");
+    assert_eq!(stats.completed, 3);
+}
+
 /// A cancelled request gives its state slot back, and the slot's next sequence and the
 /// request beside it are unchanged.
 #[test]

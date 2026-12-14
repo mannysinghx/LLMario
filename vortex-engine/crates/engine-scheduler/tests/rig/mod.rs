@@ -50,8 +50,10 @@ pub struct RigOpts {
     pub eos: Vec<u32>,
     pub kv_dtype: KvDtype,
     /// The tiny Qwen4 model, which keeps a recurrent state, instead of the tiny Qwen2.5 one.
-    /// Its backend allows a context of at most `kit::qwen4::TOP_K` tokens.
     pub qwen4: bool,
+    /// With `qwen4`: the tiny Qwen4 whose attention is sparse from position 19 on
+    /// (`Qwen4Spec::sparse`).
+    pub sparse: bool,
 }
 
 impl Default for RigOpts {
@@ -73,6 +75,7 @@ impl Default for RigOpts {
             eos: Vec::new(),
             kv_dtype: KvDtype::F16,
             qwen4: false,
+            sparse: false,
         }
     }
 }
@@ -214,7 +217,12 @@ fn scheduler_over<S: Tier0Store>(
 
 fn tiny_model(opts: &RigOpts) -> (Kept, Arc<ModelWeights>) {
     if opts.qwen4 {
-        let model = write_qwen4(&Qwen4Spec::joined());
+        let spec = if opts.sparse {
+            Qwen4Spec::sparse()
+        } else {
+            Qwen4Spec::joined()
+        };
+        let model = write_qwen4(&spec);
         let weights = Arc::new(model.open());
         return (Box::new(model), weights);
     }
