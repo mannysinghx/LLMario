@@ -10,8 +10,7 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
-- **2026-12-14, model support stage 4 (the Qwen4 recipe) done and committed locally, not
-  pushed (branch `claude/vortex-stage4-qwen4`, made from 3540e34 in the worktree
+- **2026-12-14, model support stage 4 (the Qwen4 recipe) done and pushed (branch `claude/vortex-stage4-qwen4`, made from 3540e34 in the worktree
   `kind-easley-68624b`).** Owner: "Yes, start stage 4", then "Yes, build it" to the outline,
   which pulled two parts of stage 5 forward (state slots in the batch; KV for the attention
   layers only). What it adds, what changed from the outline and the proofs are in
@@ -27,8 +26,11 @@ existing engine under `crates/engine/`; two files were ported from it by copying
     `tests/fixtures/qwen4-llamacpp.f32` (only after a deliberate change to the tiny model).
   - Open for the owner: the real Qwen4's Q5_K and IQ4_NL tensors are not CPU matrix formats
     yet, and stage 5 needs them (MODEL_SUPPORT_PLAN.md, end of stage 4).
-  - Next: the local CI scripts and a push, only on the owner's word; then stage 5 only when
-    asked.
+  - Both local CI scripts passed on 44cd841 on 2026-12-14 (engine: macOS 416 and Linux 391
+    passed, 0 failed, Vulkan tests run; repository: all six jobs). Pushed on the owner's word
+    ("Yes, CI then push") as the new branch `claude/vortex-stage4-qwen4`, with this record
+    commit (3540e34, the record of the stage 3 part B push, goes out with it).
+  - Next: stage 5 only when asked, after the owner decides on the Q5_K and IQ4_NL finding.
 - **2026-12-13, model support stage 3 part B done and pushed (branch
   `claude/vortex-stage3-part-b`, made from ca0540c in the worktree `kind-easley-68624b`,
   whose `vortex-engine/target` links into `/Volumes/LLMarioBuild/kind-easley-68624b`).**
