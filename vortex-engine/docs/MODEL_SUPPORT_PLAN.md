@@ -1171,9 +1171,32 @@ refuses every block below by name (part F); Metal refuses none of them.
   So within noise. The Mac was not idle (load 5 to 8, swap 16 GB in use, 52% memory free).
 
 **Not done:**
-- part E (the real Qwen4 on Metal) needs the owner's word;
+- part E (the real Qwen4 on Metal): started, stopped, see below;
 - part F (Vulkan);
 - IQ4_NL matrices.
+
+#### Stage 7 part E: the real Qwen4 on Metal (2026-12-14, owner: "Yes, run part E"); stopped
+
+- **How it is run.** `real_qwen4.rs` and `real_logits.rs` take `VORTEX_REAL_BACKEND=metal`
+  (default `cpu`), so Metal runs the same prompts the same way as the CPU did in stages 5
+  and 6. `scripts/swap-guard.sh` runs a command and stops it if swap grows by 2 GB.
+- **First try: refused at once.** "The Metal backend has no kernel for weight format
+  iq4_nl": the check that Metal multiplies every matrix counted `token_embd`, which is a
+  table read on the host. **Fixed:** the check skips the token embeddings when the output
+  projection is a matrix of its own (the real file's is Q6_K), as it skipped the PLE table.
+  Tied to the output, which the GPU multiplies, they are still refused.
+  `embeddings_read_on_the_host_may_be_in_any_format` covers both, and fails without the fix.
+- **Second try: stopped by the guard.** The backend was built in 0.1 s (the files are wrapped
+  without a copy, `newBufferWithBytesNoCopy`). Within 10 s swap went from 15.7 GB to 25.5 GB
+  used, and the guard stopped the test before the first token. The swap volume went from
+  24 GB free to 15 GB.
+- **Likely cause (unverified):** a GPU cannot fault pages in during a kernel, so before a
+  command buffer runs, macOS makes every buffer it binds resident and wired: here both files,
+  36 GB. With about 37 GB free, other programs' memory went to swap. It is not a copy by the
+  engine. llama.cpp's Metal backend wraps the file the same way, so it would pay the same.
+  Stage 8's "experts resident by use" is the fix for this; until then the real file on Metal
+  needs 36 GB of free memory.
+- **Waiting for the owner:** how to go on (see PROGRESS.md).
 
 ### Stage 8: memory and speed
 

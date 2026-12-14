@@ -149,6 +149,47 @@ fn qwen3moe_experts_match_the_cpu_reference() {
     }
 }
 
+/// Token embeddings in a format Metal's matrix kernels do not read (IQ4_NL, as the real
+/// Qwen4's): read on the host, they run when the output projection is a matrix of its own,
+/// and match the CPU; tied to the output, which the GPU multiplies, they are refused by name.
+#[test]
+fn embeddings_read_on_the_host_may_be_in_any_format() {
+    use common::parity::{Twin, options};
+    use common::{Rng, TinySpec, write_gguf};
+    use engine_backend::KvDtype;
+    use engine_core::ModelArch;
+    use engine_weights::Dtype;
+    let spec = TinySpec {
+        embed_dtype: Some(Dtype::IQ4_NL),
+        ..TinySpec::small(ModelArch::Qwen25, Dtype::Q8_0)
+    };
+    let model = write_gguf(&spec);
+    let mut twin = Twin::<MetalBackend>::new(&model, options(16, KvDtype::F32), 2);
+    let mut rng = Rng::new(model.spec.seed + 3);
+    let v = model.spec.vocab;
+    let (a, b) = (rng.tokens(19, v), rng.tokens(4, v));
+    twin.step(&[(0, &a[..18], false), (1, &b[..3], false)]);
+    let mut next = twin.step(&[(0, &a[18..], true), (1, &b[3..], true)]);
+    for _ in 0..4 {
+        let (x, y) = ([next[0]], [next[1]]);
+        next = twin.step(&[(0, &x, true), (1, &y, true)]);
+    }
+    assert!(
+        twin.worst_logit <= 1e-4,
+        "{}: {:e}",
+        twin.label,
+        twin.worst_logit
+    );
+    twin.report();
+
+    let tied = write_gguf(&TinySpec { tied: true, ..spec });
+    let weights = std::sync::Arc::new(tied.open());
+    let err = MetalBackend::new(weights, options(16, KvDtype::F32))
+        .err()
+        .expect("refused");
+    assert!(err.to_string().contains("iq4_nl"), "{err}");
+}
+
 /// A router that scores every expert the same: the tie rule alone chooses, and the earlier
 /// experts must win on Metal as on the CPU.
 #[test]

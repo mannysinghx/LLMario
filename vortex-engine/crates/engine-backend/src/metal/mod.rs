@@ -707,13 +707,18 @@ impl MetalBackend {
                     .to_owned(),
             ));
         }
-        // The n-gram embedding tables are read on the host, like the token embeddings.
+        // Tables read on the host (`dequantize_row`, which decodes every format), not
+        // multiplied: the token embeddings, unless the output projection is the same matrix,
+        // and the n-gram embedding tables. The real Qwen4's are IQ4_NL, which Metal's matrix
+        // kernels do not read.
+        let tied = weights.output() == weights.embed();
         let host_table = |m: &Matrix| {
-            weights
-                .layers()
-                .iter()
-                .filter_map(|l| l.ple.as_ref())
-                .any(|p| (p.table.part, p.table.offset) == (m.part, m.offset))
+            (!tied && m == weights.embed())
+                || weights
+                    .layers()
+                    .iter()
+                    .filter_map(|l| l.ple.as_ref())
+                    .any(|p| (p.table.part, p.table.offset) == (m.part, m.offset))
         };
         for m in weights.matrices().filter(|m| !host_table(m)) {
             gemm_kernel(m.dtype)?;

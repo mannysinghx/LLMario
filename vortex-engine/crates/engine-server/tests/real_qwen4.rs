@@ -16,6 +16,8 @@
 //! is `{"name", "kind", "text", "tokens", "steps"}`: kind `text` continues the first `tokens`
 //! tokens of `text`; kind `needle` is a chat whose user message is `fact`, then the first
 //! `tokens` tokens of `text`, then `question`.
+//!
+//! Stage 7 part E runs the same on Metal: `VORTEX_REAL_BACKEND=metal` (default `cpu`).
 
 use engine_core::{EngineConfig, Tokenizer};
 use engine_scheduler::{
@@ -117,14 +119,18 @@ fn greedy_output_of_the_real_qwen4() {
         max_queued: 4,
         ..EngineConfig::default()
     };
+    let backend = std::env::var("VORTEX_REAL_BACKEND").unwrap_or_else(|_| "cpu".into());
     let opts = LaunchOptions {
-        backend: BackendChoice::Cpu,
+        backend: match BackendChoice::parse(&backend) {
+            Some(b @ (BackendChoice::Cpu | BackendChoice::Metal)) => b,
+            _ => panic!("VORTEX_REAL_BACKEND is cpu or metal, not {backend}"),
+        },
         ..LaunchOptions::default()
     };
     let started = Instant::now();
-    let launched = launch(model, &cfg, &opts).expect("launch on the CPU");
+    let launched = launch(model, &cfg, &opts).expect("launch");
     println!(
-        "launched in {:.1} s: {} state slots of {} MiB",
+        "launched on {backend} in {:.1} s: {} state slots of {} MiB",
         started.elapsed().as_secs_f64(),
         launched.info.state_slots,
         launched.info.state_bytes >> 20

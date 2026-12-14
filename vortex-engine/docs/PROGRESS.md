@@ -10,6 +10,22 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-14, stage 7 part E (owner: "Yes, run part E"): stopped, waiting for the owner.**
+  - The first try was refused (IQ4_NL embeddings counted as a matrix); fixed, with a test.
+  - The second try was stopped by the swap guard: swap grew 9.8 GB in 10 s while Metal made
+    the 36 GB of weights resident, before the first token. Details: MODEL_SUPPORT_PLAN.md,
+    "Stage 7 part E". Every run is in docs/OPS_LOG.md.
+  - Committed locally with this entry: the fix, its test, the Metal switch in the two
+    real-model tests, `scripts/swap-guard.sh`. Workspace 431 passed, 0 failed; fmt and clippy
+    clean.
+  - **Decision for the owner:** run again with more memory free (close programs first, or
+    accept swap growing up to a limit), or leave the real file on Metal for stage 8.
+  - **How to resume:** `GUARD_LOG=<log> scripts/swap-guard.sh cargo test --release -p
+    engine-server --test real_qwen4 -- --ignored --nocapture` with `VORTEX_REAL_BACKEND=metal`,
+    `VORTEX_QWEN4_MODEL=<first file of the set>` and `VORTEX_REAL_OUT=<out.jsonl>`. The CPU's
+    outputs to compare with: stage 5's three short prompts and stage 6's long ones (the long
+    prompts from `scripts/long-prompts-qwen4.py`).
+
 - **2026-12-14, stage 7 parts A to D done on Metal (owner: "Yes, build A–D"), committed
   locally, not pushed.**
   - Branch `claude/vortex-stage7-gpu`: 55b8349 (A, Q5_K), e4bc83d (B, attention blocks),

@@ -7,6 +7,7 @@
 //!
 //! Either list of ids may be `@<file>`, a file of comma-separated ids (a long prompt).
 //! `VORTEX_REAL_DENSE=1` turns sparse attention off (`CpuBackend::with_dense_attention`).
+//! `VORTEX_REAL_BACKEND=metal` runs it on Metal (stage 7 part E; default `cpu`).
 //!
 //! ```text
 //! VORTEX_QWEN4_MODEL=<first file of the set> VORTEX_REAL_PROMPT=<ids, comma-separated> \
@@ -36,6 +37,61 @@ fn ids(var: &str) -> Vec<u32> {
 }
 
 /// The two most likely tokens and their log-probabilities.
+/// The CPU backend, or Metal's: what is read from it besides the trait is the sparse choices.
+/// One of them lives for the whole test, so the difference in size does not matter.
+#[allow(clippy::large_enum_variant)]
+enum Backend {
+    Cpu(CpuBackend),
+    #[cfg(target_os = "macos")]
+    Metal(engine_backend::metal::MetalBackend),
+}
+
+impl Backend {
+    fn new(metal: bool, dense: bool, weights: Arc<ModelWeights>, opts: BackendOptions) -> Backend {
+        if metal {
+            #[cfg(target_os = "macos")]
+            return Backend::Metal(
+                engine_backend::metal::MetalBackend::new(weights, opts).unwrap(),
+            );
+            #[cfg(not(target_os = "macos"))]
+            panic!("Metal is macOS's");
+        }
+        if dense {
+            eprintln!("dense attention by request");
+            let threads = default_threads();
+            return Backend::Cpu(
+                CpuBackend::with_dense_attention(weights, opts, SimdLevel::best(), threads)
+                    .unwrap(),
+            );
+        }
+        Backend::Cpu(CpuBackend::new(weights, opts).unwrap())
+    }
+
+    fn as_dyn(&mut self) -> &mut dyn ComputeBackend {
+        match self {
+            Backend::Cpu(b) => b,
+            #[cfg(target_os = "macos")]
+            Backend::Metal(b) => b,
+        }
+    }
+
+    fn block_bytes(&self) -> usize {
+        match self {
+            Backend::Cpu(b) => b.kv_layout().block_bytes(),
+            #[cfg(target_os = "macos")]
+            Backend::Metal(b) => b.kv_layout().block_bytes(),
+        }
+    }
+
+    fn sparse_choices(&self) -> (u64, u64) {
+        match self {
+            Backend::Cpu(b) => b.sparse_choices(),
+            #[cfg(target_os = "macos")]
+            Backend::Metal(b) => b.sparse_choices(),
+        }
+    }
+}
+
 fn top_two(logits: &[f32]) -> [(u32, f64); 2] {
     let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
     let sum: f64 = logits.iter().map(|&l| (l as f64 - max).exp()).sum();
@@ -78,16 +134,13 @@ fn log_probabilities_of_the_real_qwen4() {
     // Every thread, as `launch` gives it (threads change no bit: tests/qwen4.rs).
     // VORTEX_REAL_DENSE=1: every attention layer attends to every position (a check of how
     // much a difference owes to the positions sparse attention chose).
-    let mut be = if std::env::var("VORTEX_REAL_DENSE").is_ok_and(|v| v == "1") {
-        eprintln!("dense attention by request");
-        CpuBackend::with_dense_attention(weights, opts, SimdLevel::best(), default_threads())
-            .unwrap()
-    } else {
-        CpuBackend::new(weights, opts).unwrap()
-    };
-    let bytes = be.kv_layout().block_bytes();
+    let metal = std::env::var("VORTEX_REAL_BACKEND").is_ok_and(|v| v == "metal");
+    let dense = std::env::var("VORTEX_REAL_DENSE").is_ok_and(|v| v == "1");
+    assert!(!(metal && dense), "dense attention by request is the CPU's");
+    let mut be = Backend::new(metal, dense, weights, opts);
+    let bytes = be.block_bytes();
     let blocks = context.div_ceil(16) as u32 + 2;
-    be.alloc_kv_pool(blocks as usize, bytes).unwrap();
+    be.as_dyn().alloc_kv_pool(blocks as usize, bytes).unwrap();
     let mut driver = Driver::new(16, blocks);
     let mut seq = Seq {
         state_slot: Some(0),
@@ -95,7 +148,7 @@ fn log_probabilities_of_the_real_qwen4() {
     };
     let started = std::time::Instant::now();
     for chunk in prompt.chunks(256) {
-        driver.prompt_into(&mut be, &mut seq, chunk);
+        driver.prompt_into(be.as_dyn(), &mut seq, chunk);
     }
     let (choices, ties) = be.sparse_choices();
     eprintln!(
@@ -103,9 +156,10 @@ fn log_probabilities_of_the_real_qwen4() {
         prompt.len(),
         started.elapsed().as_secs_f64()
     );
+    eprintln!("on {}", be.as_dyn().name());
     let mut step = 0;
     loop {
-        let [a, b] = top_two(be.logits(0).unwrap());
+        let [a, b] = top_two(be.as_dyn().logits(0).unwrap());
         let next = follow.get(step).copied();
         let followed = next.map_or("null".to_owned(), |t| t.to_string());
         println!(
@@ -118,7 +172,7 @@ fn log_probabilities_of_the_real_qwen4() {
             a.1 - b.1
         );
         let Some(next) = next else { break };
-        driver.decode(&mut be, &mut seq, next);
+        driver.decode(be.as_dyn(), &mut seq, next);
         step += 1;
     }
     let (choices, ties) = be.sparse_choices();

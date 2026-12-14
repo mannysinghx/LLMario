@@ -84,6 +84,9 @@ pub struct TinySpec {
     pub head_width: Option<u32>,
     /// Mixture-of-experts feed-forwards, in place of the dense one.
     pub experts: Option<TinyExperts>,
+    /// The token embeddings' format, when it is not `dtype` (a table read on the host, as the
+    /// real Qwen4's IQ4_NL one; its own random values, so the other tensors are unchanged).
+    pub embed_dtype: Option<Dtype>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -121,6 +124,7 @@ impl TinySpec {
                 width: 32,
                 same_router_rows: false,
             }),
+            embed_dtype: None,
         }
     }
 
@@ -445,6 +449,16 @@ fn tensors(spec: &TinySpec, vector_dtype: Dtype) -> Vec<TensorData> {
             hidden,
             &mut rng,
         );
+    }
+    if let Some(dtype) = spec.embed_dtype {
+        let a = 1.7 / (hidden as f32).sqrt();
+        let mut rng = Rng::new(spec.seed + 101);
+        let t = out
+            .iter_mut()
+            .find(|t| t.names.0 == "token_embd.weight")
+            .expect("the embeddings");
+        t.dtype = dtype;
+        t.bytes = matrix_bytes(dtype, vocab, hidden, a, &mut rng);
     }
     if let Some(x) = spec.experts
         && x.same_router_rows
