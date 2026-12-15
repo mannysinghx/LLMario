@@ -13,8 +13,11 @@ use objc2_metal::{
     MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary,
     MTLResourceOptions, MTLSize,
 };
+use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 /// The kernels, in the order of [`KERNEL_NAMES`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,7 +68,7 @@ pub(super) enum Kernel {
     GemmQ6K,
 }
 
-const KERNEL_NAMES: [&str; 42] = [
+pub(super) const KERNEL_NAMES: [&str; 42] = [
     "fused_rmsnorm_residual",
     "rope_inplace",
     "kv_store",
@@ -153,6 +156,11 @@ pub(super) struct Gpu {
     pipelines: Vec<Pipeline>,
     name: String,
     page_size: usize,
+    /// The profile mode (stage 8 part A): every kernel call is its own command buffer, and
+    /// its GPU time is added to its kernel's row of `profile`.
+    profiling: AtomicBool,
+    /// Per kernel, in the order of [`KERNEL_NAMES`]: calls and GPU seconds.
+    profile: Mutex<Vec<(u64, f64)>>,
 }
 
 // SAFETY: devices, command queues and compute pipeline states are thread-safe objects (Apple's
@@ -228,6 +236,8 @@ impl Gpu {
             pipelines,
             name,
             page_size,
+            profiling: AtomicBool::new(false),
+            profile: Mutex::new(vec![(0, 0.0); KERNEL_NAMES.len()]),
         };
         gpu.check_half_conversion()?;
         Ok(gpu)
@@ -270,6 +280,24 @@ impl Gpu {
 
     pub(super) fn page_size(&self) -> usize {
         self.page_size
+    }
+
+    /// Turns the profile mode on or off, and clears the profile. Passes begun afterwards
+    /// follow the new mode. The mode changes the command buffers, never the kernels or their
+    /// order, so the results are the same bits.
+    pub(super) fn set_profiling(&self, on: bool) {
+        let mut table = self.profile.lock().unwrap_or_else(|e| e.into_inner());
+        table.fill((0, 0.0));
+        self.profiling.store(on, Ordering::Relaxed);
+    }
+
+    /// Calls and GPU seconds per kernel, in the order of [`KERNEL_NAMES`], since the profile
+    /// was last cleared.
+    pub(super) fn profile(&self) -> Vec<(u64, f64)> {
+        self.profile
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
     }
 
     /// Threads of one SIMD group of `kernel`.
@@ -351,8 +379,10 @@ impl Gpu {
             .ok_or_else(|| fault("the command buffer gave no compute encoder".into()))?;
         Ok(Pass {
             gpu: self,
-            commands,
-            encoder,
+            commands: RefCell::new(commands),
+            encoder: RefCell::new(encoder),
+            profiling: self.profiling.load(Ordering::Relaxed),
+            fault: RefCell::new(None),
         })
     }
 }
@@ -409,11 +439,33 @@ pub(super) enum Grid {
     Sized(usize, usize, usize, usize),
 }
 
-/// One command buffer being filled.
+/// One command buffer being filled; in the profile mode, one per kernel call.
 pub(super) struct Pass<'a> {
     gpu: &'a Gpu,
-    commands: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
-    encoder: Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>,
+    commands: RefCell<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
+    encoder: RefCell<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
+    /// The profile mode, as it was when the pass began.
+    profiling: bool,
+    /// The first failure of a profiled call's command buffer, reported by `finish`.
+    fault: RefCell<Option<EngineError>>,
+}
+
+/// Ends `commands`, runs it and waits for it: the seconds the GPU spent, or what went wrong.
+fn submit(
+    commands: &ProtocolObject<dyn MTLCommandBuffer>,
+    encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+) -> Result<f64> {
+    encoder.endEncoding();
+    commands.commit();
+    commands.waitUntilCompleted();
+    if commands.status() == MTLCommandBufferStatus::Error {
+        let reason = commands
+            .error()
+            .map(|e| describe(&e))
+            .unwrap_or_else(|| "no description".into());
+        return Err(fault(format!("the GPU reported an error: {reason}")));
+    }
+    Ok(commands.GPUEndTime() - commands.GPUStartTime())
 }
 
 impl Pass<'_> {
@@ -427,11 +479,12 @@ impl Pass<'_> {
         grid: Grid,
     ) {
         let pipeline = &self.gpu.pipelines[kernel as usize];
-        self.encoder.setComputePipelineState(&pipeline.state);
+        let encoder = self.encoder.borrow();
+        encoder.setComputePipelineState(&pipeline.state);
         // SAFETY: `params` is a live value of `size_of::<P>()` bytes, which Metal copies before
         // the call returns.
         unsafe {
-            self.encoder.setBytes_length_atIndex(
+            encoder.setBytes_length_atIndex(
                 NonNull::from(params).cast::<c_void>(),
                 size_of::<P>(),
                 0,
@@ -442,8 +495,7 @@ impl Pass<'_> {
             // SAFETY: the offset is inside the buffer, and the buffer outlives the command
             // buffer: the backend owns both and waits for the pass before it returns.
             unsafe {
-                self.encoder
-                    .setBuffer_offset_atIndex(Some(&buffer.raw), *offset, i + 1);
+                encoder.setBuffer_offset_atIndex(Some(&buffer.raw), *offset, i + 1);
             }
         }
         let group = MTLSize {
@@ -453,7 +505,7 @@ impl Pass<'_> {
         };
         match grid {
             Grid::Threads(width, height, depth) => {
-                self.encoder.dispatchThreads_threadsPerThreadgroup(
+                encoder.dispatchThreads_threadsPerThreadgroup(
                     MTLSize {
                         width,
                         height,
@@ -463,7 +515,7 @@ impl Pass<'_> {
                 );
             }
             Grid::Groups(width, height, depth) => {
-                self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                encoder.dispatchThreadgroups_threadsPerThreadgroup(
                     MTLSize {
                         width,
                         height,
@@ -473,7 +525,7 @@ impl Pass<'_> {
                 );
             }
             Grid::Sized(threads, width, height, depth) => {
-                self.encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                encoder.dispatchThreadgroups_threadsPerThreadgroup(
                     MTLSize {
                         width,
                         height,
@@ -487,22 +539,50 @@ impl Pass<'_> {
                 );
             }
         }
+        drop(encoder);
+        if self.profiling {
+            self.profile_call(kernel);
+        }
     }
 
-    /// Submits the calls and waits for them. Returns the seconds the GPU spent.
-    pub(super) fn finish(self) -> Result<f64> {
-        self.encoder.endEncoding();
-        self.commands.commit();
-        self.commands.waitUntilCompleted();
-        if self.commands.status() == MTLCommandBufferStatus::Error {
-            let reason = self
-                .commands
-                .error()
-                .map(|e| describe(&e))
-                .unwrap_or_else(|| "no description".into());
-            return Err(fault(format!("the GPU reported an error: {reason}")));
+    /// In the profile mode: runs the command buffer holding `kernel`'s call alone, adds its
+    /// GPU time to the profile, and goes on in a new command buffer. A failure is kept for
+    /// `finish`; the calls after it stay in the failed pass's last command buffer.
+    fn profile_call(&self, kernel: Kernel) {
+        if self.fault.borrow().is_some() {
+            return;
         }
-        Ok(self.commands.GPUEndTime() - self.commands.GPUStartTime())
+        let next = self.gpu.queue.commandBuffer().and_then(|c| {
+            let e = c.computeCommandEncoder()?;
+            Some((c, e))
+        });
+        let Some((commands, encoder)) = next else {
+            *self.fault.borrow_mut() = Some(fault(
+                "the queue gave no command buffer for a profiled call".into(),
+            ));
+            return;
+        };
+        let old_commands = self.commands.replace(commands);
+        let old_encoder = self.encoder.replace(encoder);
+        match submit(&old_commands, &old_encoder) {
+            Ok(seconds) => {
+                let mut table = self.gpu.profile.lock().unwrap_or_else(|e| e.into_inner());
+                let row = &mut table[kernel as usize];
+                row.0 += 1;
+                row.1 += seconds;
+            }
+            Err(e) => *self.fault.borrow_mut() = Some(e),
+        }
+    }
+
+    /// Submits the calls and waits for them. Returns the seconds the GPU spent (in the profile
+    /// mode, on the last, empty, command buffer only: the calls' times are in the profile).
+    pub(super) fn finish(self) -> Result<f64> {
+        let seconds = submit(&self.commands.borrow(), &self.encoder.borrow());
+        match self.fault.into_inner() {
+            Some(e) => Err(e),
+            None => seconds,
+        }
     }
 }
 
@@ -634,5 +714,196 @@ mod tests {
             checked += 1;
         }
         assert!(checked > N * 9 / 10);
+    }
+
+    /// Pages of `len` bytes at `ptr` that are in memory (`mincore`).
+    fn resident_pages(ptr: *mut u8, len: usize, page: usize) -> usize {
+        let mut flags = vec![0 as libc::c_char; len.div_ceil(page)];
+        // SAFETY: `ptr` is a live mapping of `len` bytes, and `flags` has a byte per page.
+        let rc = unsafe { libc::mincore(ptr.cast(), len, flags.as_mut_ptr()) };
+        assert_eq!(rc, 0, "mincore failed");
+        flags.iter().filter(|&&f| f & 1 != 0).count()
+    }
+
+    /// The machine's wired memory in bytes, from `vm_stat`.
+    fn wired_bytes() -> u64 {
+        let out = std::process::Command::new("vm_stat")
+            .output()
+            .expect("vm_stat");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let number = |key: &str| -> u64 {
+            let line = text.lines().find(|l| l.contains(key)).expect(key);
+            let digits: String = line
+                .rsplit(':')
+                .next()
+                .unwrap()
+                .chars()
+                .filter(char::is_ascii_digit)
+                .collect();
+            digits.parse().unwrap()
+        };
+        let page = text
+            .split("page size of ")
+            .nth(1)
+            .and_then(|r| r.split(' ').next())
+            .and_then(|n| n.parse::<u64>().ok())
+            .expect("page size");
+        number("Pages wired down") * page
+    }
+
+    /// One case of [`residency_of_a_bound_file_buffer`]: a fresh 2 GiB file, written uncached,
+    /// mapped and wrapped whole; a command buffer that binds it and reads its first `read`
+    /// bytes 200 times (none: it is bound to a kernel that does not read it). Prints the
+    /// file's pages in memory and the machine's wired memory at each step, as JSON lines.
+    fn residency_case(gpu: &Gpu, dir: &std::path::Path, read: usize) {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        const LEN: usize = 2 << 30;
+        let path = dir.join(format!(
+            "vortex-residency-{}-{read}.bin",
+            std::process::id()
+        ));
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            // SAFETY: a valid descriptor; F_NOCACHE takes an int.
+            let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+            assert_eq!(rc, 0);
+            let chunk: Vec<u8> = (0..8usize << 20).map(|i| (i % 251) as u8 | 1).collect();
+            for _ in 0..LEN / chunk.len() {
+                file.write_all(&chunk).unwrap();
+            }
+            file.sync_all().unwrap();
+        }
+        let file = std::fs::File::open(&path).unwrap();
+        // SAFETY: a read-only shared mapping of a file of LEN bytes, unmapped below.
+        let ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                LEN,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(ptr, libc::MAP_FAILED);
+        let ptr = ptr.cast::<u8>();
+        let page = gpu.page_size();
+        let wired_at_start = wired_bytes();
+        let report = |step: &str| {
+            println!(
+                "{{\"read_mib\": {}, \"step\": \"{step}\", \"file_mib_in_memory\": {}, \
+                 \"wired_change_mib\": {}}}",
+                read >> 20,
+                (resident_pages(ptr, LEN, page) * page) >> 20,
+                (wired_bytes() as i64 - wired_at_start as i64) >> 20
+            );
+        };
+        report("mapped");
+        // SAFETY: page-aligned, whole pages, mapped until the end of the case, never written.
+        let big = unsafe { gpu.wrap(NonNull::new(ptr).unwrap(), LEN) }.unwrap();
+        report("wrapped");
+        let cols = 4096;
+        let rows = (read / (cols * 4)).max(1);
+        let (x, y) = (
+            gpu.alloc(cols * 4).unwrap(),
+            gpu.alloc(rows.max(16) * 4).unwrap(),
+        );
+        let (vectors, picks) = (gpu.alloc(16).unwrap(), gpu.alloc(16).unwrap());
+        let pass = gpu.pass().unwrap();
+        if read == 0 {
+            // `swiglu` reads 16 floats of its two buffers; the file's buffer is set at the
+            // next index, which the kernel declares no argument for: bound, never read.
+            pass.run(
+                Kernel::Swiglu,
+                &16u32,
+                &[(&x, 0), (&y, 0), (&big, 0)],
+                Grid::Threads(16, 1, 1),
+            );
+        } else {
+            let kernel = Kernel::GemvF32;
+            let (group_rows, threads) =
+                super::super::gemv_shape(cols, gpu.width(kernel), gpu.max_group(kernel));
+            let params = super::super::GemvParams {
+                weight_offset: 0,
+                rows: rows as u32,
+                cols: cols as u32,
+                row_bytes: (cols * 4) as u32,
+                tokens: 1,
+                has_bias: 0,
+                bias_offset: 0,
+                group_rows: group_rows as u32,
+                threads: threads as u32,
+                expert_stride: 0,
+                x_div: 1,
+                indirect: 0,
+            };
+            for _ in 0..200 {
+                pass.run(
+                    kernel,
+                    &params,
+                    &[(&big, 0), (&x, 0), (&y, 0), (&vectors, 0), (&picks, 0)],
+                    Grid::Sized(threads, rows.div_ceil(group_rows), 1, 1),
+                );
+            }
+        }
+        let commands = pass.commands.borrow().clone();
+        let encoder = pass.encoder.borrow().clone();
+        encoder.endEncoding();
+        let done = AtomicBool::new(false);
+        let most_wired = std::thread::scope(|scope| {
+            let sampler = scope.spawn(|| {
+                let mut most = 0;
+                while !done.load(Ordering::Relaxed) {
+                    most = most.max(wired_bytes());
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                most
+            });
+            commands.commit();
+            commands.waitUntilCompleted();
+            done.store(true, Ordering::Relaxed);
+            sampler.join().unwrap()
+        });
+        assert_ne!(commands.status(), MTLCommandBufferStatus::Error);
+        println!(
+            "{{\"read_mib\": {}, \"step\": \"while running\", \"most_wired_change_mib\": {}}}",
+            read >> 20,
+            (most_wired as i64 - wired_at_start as i64) >> 20
+        );
+        report("completed");
+        drop((commands, encoder, pass));
+        drop(big);
+        report("buffer dropped");
+        // SAFETY: the mapping made above, which no buffer wraps any more.
+        unsafe { libc::munmap(ptr.cast(), LEN) };
+        println!(
+            "{{\"read_mib\": {}, \"step\": \"unmapped\", \"wired_change_mib\": {}}}",
+            read >> 20,
+            (wired_bytes() as i64 - wired_at_start as i64) >> 20
+        );
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        println!(
+            "{{\"read_mib\": {}, \"step\": \"2 s after unmapping\", \"wired_change_mib\": {}}}",
+            read >> 20,
+            (wired_bytes() as i64 - wired_at_start as i64) >> 20
+        );
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// Stage 8 part A: what macOS holds in memory for a GPU buffer that wraps a mapped file
+    /// (as the model's files are wrapped), bound but not read, read in part, and read in half.
+    /// The real Qwen4's run filled swap in stage 7 part E; this decides part D1.
+    ///
+    /// `VORTEX_RESIDENCY_DIR=<a directory with 2 GiB free>`: each case writes its own file
+    /// there uncached (`F_NOCACHE`) and removes it.
+    #[test]
+    #[ignore = "writes 2 GiB files: needs VORTEX_RESIDENCY_DIR"]
+    fn residency_of_a_bound_file_buffer() {
+        let dir = std::env::var("VORTEX_RESIDENCY_DIR").expect("set VORTEX_RESIDENCY_DIR");
+        let gpu = Gpu::new().unwrap();
+        for read in [0, 64 << 20, 1 << 30] {
+            residency_case(&gpu, std::path::Path::new(&dir), read);
+        }
     }
 }

@@ -10,6 +10,21 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-15, stage 8 parts A and D1 built (owner: "Yes, start A and D1"); committed
+  locally on `claude/vortex-stage8`, not pushed.**
+  - A1, the profile mode; A2, the residency experiment (a buffer over a mapped file is
+    wired whole once a kernel reads any of it); D1, only the ranges kernels read are
+    shared. Results and checks: MODEL_SUPPORT_PLAN.md, "Stage 8 parts A and D1".
+  - The outline's D1 estimate was wrong (36 → 24 GB); the run wires 24.7 GB today, and D1
+    makes it 23.8 GB on this file. Corrected in the outline.
+  - Checks: workspace 434 passed, 0 failed; the 160-case recording bit for bit; zero
+    allocations; mutations M312 and M318 to M322 caught; a review's six findings fixed.
+  - **Waiting for the owner:** the real-file runs (Docker stopped for them).
+  - **How to resume:** the profile, `real_logits.rs` with `VORTEX_REAL_BACKEND=metal
+    VORTEX_REAL_PROFILE=1 VORTEX_REAL_CHUNK=512`; the memory sample,
+    `python3 -I scripts/memory-sample.py real_logits &` beside the run, under
+    `scripts/swap-guard.sh`. Inputs: the id files listed in the stage 6 entry.
+
 - **2026-12-15, stage 8 outline written (owner: "Write the stage 8 outline"); no code.**
   - In MODEL_SUPPORT_PLAN.md, "Stage 8 outline": parts A (measure), B (prefill), C (decode),
     D (memory: bind only what kernels read, then an expert cache, toward ≤16 GB), E (prefix

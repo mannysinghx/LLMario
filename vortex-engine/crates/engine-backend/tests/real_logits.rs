@@ -83,6 +83,34 @@ impl Backend {
         }
     }
 
+    /// The profile mode (stage 8 part A; Metal only).
+    fn set_profile(&mut self, on: bool) {
+        match self {
+            Backend::Cpu(_) => assert!(!on, "the profile mode is Metal's"),
+            #[cfg(target_os = "macos")]
+            Backend::Metal(b) => b.set_profile(on),
+        }
+    }
+
+    /// Prints the GPU time of the batches since the profile was last set, and the profile, as
+    /// JSON lines on stderr; then clears them. Nothing on the CPU.
+    fn report(&mut self, label: &str, profiled: bool) {
+        match self {
+            Backend::Cpu(_) => {}
+            #[cfg(target_os = "macos")]
+            Backend::Metal(b) => {
+                eprintln!("{{\"{label}_gpu_seconds\": {}}}", b.gpu_seconds());
+                for k in b.profile() {
+                    eprintln!(
+                        "{{\"phase\": \"{label}\", \"kernel\": \"{}\", \"calls\": {}, \"seconds\": {}}}",
+                        k.kernel, k.calls, k.seconds
+                    );
+                }
+                b.set_profile(profiled);
+            }
+        }
+    }
+
     fn sparse_choices(&self) -> (u64, u64) {
         match self {
             Backend::Cpu(b) => b.sparse_choices(),
@@ -116,20 +144,26 @@ fn log_probabilities_of_the_real_qwen4() {
     let prompt = ids("VORTEX_REAL_PROMPT");
     let follow = ids("VORTEX_REAL_FOLLOW");
     let weights = Arc::new(ModelWeights::open(std::path::Path::new(&model)).unwrap());
+    // A model with no recurrent state (Qwen2.5, for the profile of stage 8 part A) takes no
+    // state slot.
+    let recurrent = weights.config().qwen4.is_some();
     // Past 2,048 tokens attention is sparse (stage 6): VORTEX_REAL_CONTEXT raises the limit.
     let context: usize = std::env::var("VORTEX_REAL_CONTEXT").map_or(2048, |c| c.parse().unwrap());
     assert!(
         prompt.len() + follow.len() <= context,
         "raise VORTEX_REAL_CONTEXT"
     );
-    // As `launch` runs it: half-float keys and values, one state slot.
+    // VORTEX_REAL_CHUNK: prompt tokens per batch (default 256; the server's chunk is 512).
+    let chunk: usize = std::env::var("VORTEX_REAL_CHUNK").map_or(256, |c| c.parse().unwrap());
+    // As `launch` runs it: half-float keys and values, one state slot (none for a model
+    // without recurrent state, which the slot book refuses one for).
     let opts = BackendOptions {
         block_tokens: 16,
         kv_dtype: KvDtype::F16,
-        max_batch_tokens: 256,
+        max_batch_tokens: chunk,
         max_batch_rows: 4,
         max_context: context,
-        state_slots: 1,
+        state_slots: usize::from(recurrent),
     };
     // Every thread, as `launch` gives it (threads change no bit: tests/qwen4.rs).
     // VORTEX_REAL_DENSE=1: every attention layer attends to every position (a check of how
@@ -143,12 +177,17 @@ fn log_probabilities_of_the_real_qwen4() {
     be.as_dyn().alloc_kv_pool(blocks as usize, bytes).unwrap();
     let mut driver = Driver::new(16, blocks);
     let mut seq = Seq {
-        state_slot: Some(0),
+        state_slot: recurrent.then_some(0),
         ..Seq::default()
     };
+    // VORTEX_REAL_PROFILE=1 (Metal): GPU time by kernel, for the prompt and for the steps
+    // after it, as JSON lines on stderr. Each kernel call then waits for the GPU, so the
+    // times printed beside it are not the engine's speed.
+    let profiled = std::env::var("VORTEX_REAL_PROFILE").is_ok_and(|v| v == "1");
+    be.set_profile(profiled);
     let started = std::time::Instant::now();
-    for chunk in prompt.chunks(256) {
-        driver.prompt_into(be.as_dyn(), &mut seq, chunk);
+    for part in prompt.chunks(chunk) {
+        driver.prompt_into(be.as_dyn(), &mut seq, part);
     }
     let (choices, ties) = be.sparse_choices();
     eprintln!(
@@ -157,6 +196,8 @@ fn log_probabilities_of_the_real_qwen4() {
         started.elapsed().as_secs_f64()
     );
     eprintln!("on {}", be.as_dyn().name());
+    be.report("prefill", profiled);
+    let decode_started = std::time::Instant::now();
     let mut step = 0;
     loop {
         let [a, b] = top_two(be.as_dyn().logits(0).unwrap());
@@ -175,6 +216,11 @@ fn log_probabilities_of_the_real_qwen4() {
         driver.decode(be.as_dyn(), &mut seq, next);
         step += 1;
     }
+    eprintln!(
+        "{step} steps after the prompt in {:.2} s",
+        decode_started.elapsed().as_secs_f64()
+    );
+    be.report("decode", false);
     let (choices, ties) = be.sparse_choices();
     eprintln!("in all: sparse choices {choices}, decided by ties {ties}");
 }

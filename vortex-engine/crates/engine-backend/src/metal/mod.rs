@@ -123,6 +123,39 @@ fn gemv_shape(cols: usize, width: usize, most_threads: usize) -> (usize, usize) 
     }
 }
 
+/// Matrices this close in a file share a GPU buffer: the bytes between them (norm vectors and
+/// the like, which the backend copies at start) are not worth a buffer boundary. A table read
+/// on the host, or a layer that is never run, is far larger.
+const SPAN_GAP: usize = 1 << 20;
+
+/// The ranges of the model's files to share with the GPU: `(file, start, end)` for each run of
+/// `ranges` (`(file, start, end)` of every matrix a kernel reads) no more than `gap` apart,
+/// widened to whole pages and no further than `mapped(file)`, the bytes mapped for that file.
+///
+/// macOS reads in and wires the whole of a buffer that wraps a mapped file as soon as a kernel
+/// reads any of it (stage 8 part A, `gpu.rs`'s `residency_of_a_bound_file_buffer`), so the
+/// bytes no kernel reads must lie outside every buffer.
+fn weight_spans(
+    mut ranges: Vec<(u32, usize, usize)>,
+    page: usize,
+    gap: usize,
+    mapped: impl Fn(u32) -> usize,
+) -> Vec<(u32, usize, usize)> {
+    ranges.sort_unstable();
+    let mut spans: Vec<(u32, usize, usize)> = Vec::new();
+    for (part, start, end) in ranges {
+        let (start, end) = (start / page * page, end.div_ceil(page) * page);
+        let end = end.min(mapped(part));
+        match spans.last_mut() {
+            Some(last) if last.0 == part && start <= last.2.saturating_add(gap) => {
+                last.2 = last.2.max(end);
+            }
+            _ => spans.push((part, start, end)),
+        }
+    }
+    spans
+}
+
 /// SIMD groups in a threadgroup of the norm kernel, at most (`NORM_GROUPS` in the shader).
 const NORM_GROUPS: usize = 32;
 
@@ -602,17 +635,33 @@ struct Buffers {
     counters: Buf,
 }
 
+/// One kernel's share of the GPU time, from the profile mode
+/// ([`MetalBackend::set_profile`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct KernelTime {
+    /// The kernel's name in `shaders/metal`.
+    pub kernel: &'static str,
+    pub calls: u64,
+    /// GPU seconds, from each call's command buffer: the kernel and the start of a command
+    /// buffer, which is small but not nothing.
+    pub seconds: f64,
+}
+
 pub struct MetalBackend {
     // The buffers that wrap memory owned further down are declared, and so dropped, first.
     pool_buf: Option<Buf>,
-    /// Each file of the model, shared as it is mapped: one buffer a file of a split set.
-    weights_bufs: Vec<Buf>,
+    /// The ranges of the model's files that hold matrices the kernels read, each shared as it
+    /// is mapped: `(file, start, end, buffer)`. Tables read on the host, and layers never run,
+    /// are outside them, so macOS never wires them (see [`weight_spans`]).
+    weights_bufs: Vec<(u32, usize, usize, Buf)>,
     bufs: Buffers,
     gpu: Gpu,
     pool: Option<SharedPool>,
     weights: Arc<ModelWeights>,
     opts: BackendOptions,
     layout: KvLayout,
+    /// GPU seconds of every pass since the backend was built or the profile was last set.
+    gpu_seconds: f64,
     layer_vectors: Vec<LayerVectors>,
     /// What the output projection reads: the final norm, or a hyper-connection mix.
     head_vectors: ConnectVectors,
@@ -753,18 +802,47 @@ impl MetalBackend {
                 gpu.max_group(Kernel::AttentionCombine)
             )));
         }
-        // The model's files, each shared as it is mapped. A mapping covers whole pages, so its
-        // length rounded up to a page is still mapped (the tail past the end of the file reads
-        // as zeros).
+        // The ranges of the model's files that hold the matrices the kernels read, each
+        // shared as it is mapped. A mapping covers whole pages, so a file's length rounded up
+        // to a page is still mapped (the tail past the end of the file reads as zeros).
         let page = gpu.page_size();
-        let mut weights_bufs = Vec::with_capacity(weights.part_count());
-        for part in 0..weights.part_count() {
-            let file = weights.part_file_bytes(part as u32);
+        let ranges = weights
+            .matrices()
+            .filter(|m| !host_table(m))
+            .map(|m| (m.part, m.offset, m.offset + m.len_bytes()))
+            .collect();
+        let mapped = |part: u32| weights.part_file_bytes(part).len().div_ceil(page) * page;
+        let mut weights_bufs = Vec::new();
+        for (part, start, end) in weight_spans(ranges, page, SPAN_GAP, mapped) {
+            let file = weights.part_file_bytes(part);
             let base = NonNull::new(file.as_ptr().cast_mut())
+                .and_then(|p| NonNull::new(p.as_ptr().wrapping_add(start)))
                 .ok_or_else(|| fault(format!("file {part} of the model is not mapped")))?;
-            // SAFETY: `weights` holds the mapping and is dropped after `weights_bufs` (field
-            // order); no kernel writes to these buffers.
-            weights_bufs.push(unsafe { gpu.wrap(base, file.len().div_ceil(page) * page)? });
+            // SAFETY: `weights` holds the mapping, which covers `start..end` (whole pages,
+            // within the mapped length), and is dropped after `weights_bufs` (field order); no
+            // kernel writes to these buffers.
+            let buf = unsafe { gpu.wrap(base, end - start)? };
+            weights_bufs.push((part, start, end, buf));
+        }
+        // An expert's matrices are read from the first expert's, at a stride: all of a layer's
+        // must lie in one buffer.
+        let span_of = |m: &Matrix| {
+            weights_bufs.iter().position(|(part, start, end, _)| {
+                *part == m.part && *start <= m.offset && m.offset + m.len_bytes() <= *end
+            })
+        };
+        for layer in weights.layers() {
+            if let FeedForward::Moe(moe) = &layer.ffn
+                && let (Some(first), Some(last)) = (moe.experts.first(), moe.experts.last())
+            {
+                for (a, b) in first.matrices().zip(last.matrices()) {
+                    if span_of(a).is_none() || span_of(a) != span_of(b) {
+                        return Err(fault(
+                            "a layer's experts are not in one range of the model file".into(),
+                        ));
+                    }
+                }
+            }
         }
 
         let hidden = cfg.hidden_size as usize;
@@ -997,6 +1075,7 @@ impl MetalBackend {
             weights,
             opts,
             layout,
+            gpu_seconds: 0.0,
             layer_vectors,
             head_vectors,
             qwen4,
@@ -1060,6 +1139,7 @@ impl MetalBackend {
         bias: Option<u32>,
         tokens: usize,
     ) -> Result<()> {
+        let (weights_buf, weight_offset) = self.weights_buf(m)?;
         let few = tokens <= GEMV_TOKENS;
         let kernel = if few {
             gemv_kernel(m.dtype)?
@@ -1076,7 +1156,7 @@ impl MetalBackend {
             (GEMM_ROWS, TILE_THREADS)
         };
         let params = GemvParams {
-            weight_offset: m.offset as u64,
+            weight_offset,
             rows: m.rows as u32,
             cols: m.cols as u32,
             row_bytes: m.row_bytes as u32,
@@ -1103,7 +1183,7 @@ impl MetalBackend {
             kernel,
             &params,
             &[
-                (self.weights_buf(m)?, 0),
+                (weights_buf, 0),
                 (x, 0),
                 (y, 0),
                 (&self.bufs.vectors, 0),
@@ -1129,6 +1209,7 @@ impl MetalBackend {
         rows: usize,
         x_div: usize,
     ) -> Result<()> {
+        let (weights_buf, weight_offset) = self.weights_buf(m)?;
         let kernel = gemv_kernel(m.dtype)?;
         let (group_rows, threads) = gemv_shape(
             m.cols,
@@ -1136,7 +1217,7 @@ impl MetalBackend {
             self.gpu.max_group(kernel).min(self.gemv_threads),
         );
         let params = GemvParams {
-            weight_offset: m.offset as u64,
+            weight_offset,
             rows: m.rows as u32,
             cols: m.cols as u32,
             row_bytes: m.row_bytes as u32,
@@ -1153,7 +1234,7 @@ impl MetalBackend {
             kernel,
             &params,
             &[
-                (self.weights_buf(m)?, 0),
+                (weights_buf, 0),
                 (x, 0),
                 (y, 0),
                 (&self.bufs.vectors, 0),
@@ -1292,11 +1373,70 @@ impl MetalBackend {
         (u64::from(c[0]), u64::from(c[1]))
     }
 
-    /// The buffer of the file that holds `m`.
-    fn weights_buf(&self, m: &Matrix) -> Result<&Buf> {
+    /// Turns the profile mode on or off (stage 8 part A), and clears the profile and
+    /// [`gpu_seconds`](Self::gpu_seconds). In the profile mode every kernel call is a command
+    /// buffer of its own, waited for, so a batch is much slower; the kernels, their order and
+    /// so the results are unchanged. A batch that fails part-way has run the calls before the
+    /// failure (with the mode off, a batch that fails while it is built runs none); a failed
+    /// batch leaves its state slots unusable in either mode.
+    pub fn set_profile(&mut self, on: bool) {
+        self.gpu.set_profiling(on);
+        self.gpu_seconds = 0.0;
+    }
+
+    /// GPU time by kernel since the profile was last set: the kernels called at least once,
+    /// the most time first. Empty unless the profile mode was on.
+    pub fn profile(&self) -> Vec<KernelTime> {
+        let mut rows: Vec<KernelTime> = self
+            .gpu
+            .profile()
+            .into_iter()
+            .zip(gpu::KERNEL_NAMES)
+            .filter(|((calls, _), _)| *calls > 0)
+            .map(|((calls, seconds), kernel)| KernelTime {
+                kernel,
+                calls,
+                seconds,
+            })
+            .collect();
+        rows.sort_by(|a, b| b.seconds.total_cmp(&a.seconds));
+        rows
+    }
+
+    /// GPU seconds of the batches run since the backend was built or the profile was last
+    /// set. In the profile mode the calls' times are in [`profile`](Self::profile) instead.
+    pub fn gpu_seconds(&self) -> f64 {
+        self.gpu_seconds
+    }
+
+    /// Bytes of the model's files shared with the GPU: the ranges that hold the matrices the
+    /// kernels read (stage 8 part D1). macOS wires each range whole once a kernel reads it.
+    pub fn shared_weight_bytes(&self) -> usize {
+        self.weights_bufs.iter().map(|(_, s, e, _)| e - s).sum()
+    }
+
+    /// The ranges of the model's files shared with the GPU: `(file, start, end)`.
+    pub fn shared_weight_ranges(&self) -> Vec<(u32, usize, usize)> {
         self.weights_bufs
-            .get(m.part as usize)
-            .ok_or_else(|| fault(format!("a matrix in file {} of the model", m.part)))
+            .iter()
+            .map(|&(part, start, end, _)| (part, start, end))
+            .collect()
+    }
+
+    /// The buffer that holds `m`, and `m`'s offset in it.
+    fn weights_buf(&self, m: &Matrix) -> Result<(&Buf, u64)> {
+        self.weights_bufs
+            .iter()
+            .find(|(part, start, end, _)| {
+                *part == m.part && *start <= m.offset && m.offset + m.len_bytes() <= *end
+            })
+            .map(|(_, start, _, buf)| (buf, (m.offset - start) as u64))
+            .ok_or_else(|| {
+                fault(format!(
+                    "a matrix at byte {} of file {} is in no range shared with the GPU",
+                    m.offset, m.part
+                ))
+            })
     }
 
     fn qwen4_dims(&self) -> Result<Qwen4Dims> {
@@ -1685,12 +1825,13 @@ impl MetalBackend {
             .as_ref()
             .ok_or_else(|| fault("the KV pool has not been allocated".to_owned()))?;
         // The pool releases the temporary objects Metal makes while a command buffer is built.
-        objc2::rc::autoreleasepool(|_| -> Result<()> {
+        let seconds = objc2::rc::autoreleasepool(|_| -> Result<f64> {
             let pass = self.gpu.pass()?;
             self.encode(&pass, batch, pool_buf)?;
-            pass.finish()?;
-            Ok(())
-        })
+            pass.finish()
+        })?;
+        self.gpu_seconds += seconds;
+        Ok(())
     }
 
     fn encode(&self, pass: &Pass<'_>, batch: &ExecutionBatch, pool_buf: &Buf) -> Result<()> {
@@ -2267,5 +2408,44 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn weight_spans_cover_the_matrices_in_whole_pages_and_skip_wide_gaps() {
+        const P: usize = 16384;
+        let mapped = |part: u32| [100 * P, 10 * P][part as usize];
+        // Two matrices a few bytes apart share a span; a gap wider than `gap` splits them;
+        // edges widen to pages; input order does not matter.
+        let ranges = vec![
+            (0, 50 * P + 10, 60 * P),
+            (0, 100, 5 * P + 3),
+            (0, 5 * P + 40, 8 * P),
+        ];
+        assert_eq!(
+            weight_spans(ranges, P, 4 * P, mapped),
+            vec![(0, 0, 8 * P), (0, 50 * P, 60 * P)]
+        );
+        // Within `gap` of each other they join, the bytes between included.
+        let ranges = vec![(0, 0, P), (0, 4 * P, 5 * P)];
+        assert_eq!(weight_spans(ranges, P, 3 * P, mapped), vec![(0, 0, 5 * P)]);
+        let ranges = vec![(0, 0, P), (0, 4 * P + 1, 5 * P)];
+        assert_eq!(
+            weight_spans(ranges, P, 2 * P, mapped),
+            vec![(0, 0, P), (0, 4 * P, 5 * P)]
+        );
+        // Files never share a span, and a span stops at what is mapped.
+        let ranges = vec![(1, 9 * P + 1, 10 * P - 5), (0, 99 * P, 100 * P)];
+        assert_eq!(
+            weight_spans(ranges, P, usize::MAX, mapped),
+            vec![(0, 99 * P, 100 * P), (1, 9 * P, 10 * P)]
+        );
+        // A range whose last page would pass the mapped length stops at it. The loaders
+        // refuse a tensor past the end of its file, so no real matrix gets here; the guard
+        // keeps a buffer inside the mapping all the same.
+        let ranges = vec![(1, 9 * P, 10 * P + 1)];
+        assert_eq!(weight_spans(ranges, P, 0, mapped), vec![(1, 9 * P, 10 * P)]);
+        // A matrix inside another's span changes nothing.
+        let ranges = vec![(0, 0, 10 * P), (0, 2 * P, 3 * P)];
+        assert_eq!(weight_spans(ranges, P, 0, mapped), vec![(0, 0, 10 * P)]);
     }
 }

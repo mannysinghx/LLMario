@@ -190,6 +190,67 @@ fn embeddings_read_on_the_host_may_be_in_any_format() {
     assert!(err.to_string().contains("iq4_nl"), "{err}");
 }
 
+/// Stage 8 part D1: a table read on the host lies outside every range of the file shared with
+/// the GPU (macOS would wire it whole once a kernel read the range), the matrices are inside
+/// them, and the results are the CPU's. Tied, the table is the output projection, and shared.
+#[test]
+fn a_table_read_on_the_host_is_not_shared_with_the_gpu() {
+    use common::parity::{Twin, options};
+    use common::{Rng, TinySpec, write_gguf};
+    use engine_backend::KvDtype;
+    use engine_core::ModelArch;
+    use engine_weights::Dtype;
+    // 8,192 rows of 64 floats: a 2 MiB table, wider than the gap matrices are joined across.
+    let spec = TinySpec {
+        vocab: 8192,
+        embed_dtype: Some(Dtype::F32),
+        ..TinySpec::small(ModelArch::Qwen25, Dtype::Q8_0)
+    };
+    for tied in [false, true] {
+        let model = write_gguf(&TinySpec { tied, ..spec });
+        let mut twin = Twin::<MetalBackend>::new(&model, options(16, KvDtype::F32), 1);
+        let prompt = Rng::new(model.spec.seed + 5).tokens(20, spec.vocab);
+        twin.prompt_and_decode(0, &prompt, 3);
+        assert!(
+            twin.worst_logit <= 1e-4,
+            "{}: {:e}",
+            twin.label,
+            twin.worst_logit
+        );
+        let weights = model.open();
+        let table = weights.embed();
+        let (a, b) = (table.offset, table.offset + table.len_bytes());
+        let ranges = twin.dev.shared_weight_ranges();
+        let page = 16384;
+        // Bytes of the table inside a shared range: at most the pages it shares with its
+        // neighbours, untied; all of it, tied.
+        let shared: usize = ranges
+            .iter()
+            .filter(|r| r.0 == table.part)
+            .map(|&(_, s, e)| e.min(b).saturating_sub(s.max(a)))
+            .sum();
+        if tied {
+            assert_eq!(shared, b - a, "{ranges:?}");
+        } else {
+            assert!(
+                shared <= 2 * page,
+                "{shared} bytes of the table shared: {ranges:?}"
+            );
+        }
+        for m in weights.matrices().filter(|m| tied || *m != table) {
+            let inside = ranges
+                .iter()
+                .any(|&(p, s, e)| p == m.part && s <= m.offset && m.offset + m.len_bytes() <= e);
+            assert!(inside, "a matrix at {} is outside {ranges:?}", m.offset);
+        }
+        assert_eq!(
+            twin.dev.shared_weight_bytes(),
+            ranges.iter().map(|r| r.2 - r.1).sum::<usize>()
+        );
+        twin.report();
+    }
+}
+
 /// A router that scores every expert the same: the tie rule alone chooses, and the earlier
 /// experts must win on Metal as on the CPU.
 #[test]
@@ -272,6 +333,69 @@ fn a_row_of_more_chunks_than_a_threadgroup_has_threads() {
         // The size of a threadgroup is not part of the result.
         assert!(logits[0] == logits[1], "{dtype}");
     }
+}
+
+/// The profile mode (stage 8 part A) changes the command buffers, not the kernels: the same
+/// logits bit for bit, a time for every kernel the batches called, and an empty profile once
+/// it is turned off.
+#[test]
+fn the_profile_mode_gives_the_same_bits_and_a_time_per_kernel() {
+    use common::parity::{Twin, options};
+    use common::*;
+    use engine_backend::KvDtype;
+    use engine_core::ModelArch;
+    use engine_weights::Dtype;
+    let model = write_gguf(&TinySpec::small(ModelArch::Qwen3Moe, Dtype::Q8_0));
+    let prompt = Rng::new(61).tokens(30, model.spec.vocab);
+    let mut logits: Vec<Vec<u32>> = Vec::new();
+    for profiled in [false, true] {
+        let mut twin = Twin::<MetalBackend>::new(&model, options(16, KvDtype::F16), 1);
+        twin.dev.set_profile(profiled);
+        twin.prompt_and_decode(0, &prompt, 4);
+        assert!(
+            twin.worst_logit <= 1e-3,
+            "{}: {:e}",
+            twin.label,
+            twin.worst_logit
+        );
+        logits.push(
+            twin.dev
+                .logits(0)
+                .unwrap()
+                .iter()
+                .map(|x| x.to_bits())
+                .collect(),
+        );
+        let profile = twin.dev.profile();
+        if profiled {
+            for name in [
+                "fused_rmsnorm_residual",
+                "moe_route",
+                "moe_combine",
+                "paged_attention_v2",
+            ] {
+                assert!(
+                    profile.iter().any(|k| k.kernel == name),
+                    "{name} not in {profile:?}"
+                );
+            }
+            for k in &profile {
+                assert!(k.calls > 0 && k.seconds > 0.0, "{k:?}");
+            }
+            // Most time first.
+            assert!(profile.windows(2).all(|w| w[0].seconds >= w[1].seconds));
+            twin.dev.set_profile(false);
+            assert!(twin.dev.profile().is_empty());
+            assert_eq!(twin.dev.gpu_seconds(), 0.0);
+        } else {
+            assert!(profile.is_empty(), "{profile:?}");
+            assert!(twin.dev.gpu_seconds() > 0.0);
+        }
+    }
+    assert!(
+        logits[0] == logits[1],
+        "the profile mode changed the logits"
+    );
 }
 
 /// Unified memory: the pool the kernels compute into is host memory the cache can address.

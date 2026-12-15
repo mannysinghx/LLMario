@@ -1322,6 +1322,10 @@ from the commit that records this outline.
 1. **Bind only what kernels read.** GPU buffers cover the ranges the matrices are in, not the
    host-read tables or the MTP layer. If part A shows bound buffers are held whole, this
    alone takes the run from 36 GB to about 24 GB, with no change in output.
+   **Corrected by part A (2026-12-15):** the file's second part (the 11.5 GB PLE table)
+   holds no matrix, so no kernel ever reads its buffer and it was never wired. The run
+   wired the first part whole, 24.7 GB. On this file D1 saves about 0.9 GB; on a one-file
+   copy of the same model it would save about 12 GB. See "Stage 8 parts A and D1".
 2. **An expert cache.**
    - **Slots:** a fixed GPU buffer of expert slots, its size set by an option (for example
      `--expert-cache-gb`). Everything else stays resident: about 2.4 GB plus the KV pool and
@@ -1397,6 +1401,76 @@ both local CI scripts and the owner's word.
 3. Speed targets. I suggest, on the real Qwen4 on Metal, prefill within 2 times and decode
    within 1.5 times of llama.cpp.
 4. The snapshot rule for prefix reuse (E).
+
+#### Stage 8 parts A and D1 (2026-12-15, owner: "Yes, start A and D1"); real-file runs waiting
+
+Branch `claude/vortex-stage8`, made from 56a38c0.
+
+**A1, the profile mode** (`metal/gpu.rs`, `metal/mod.rs`):
+- `MetalBackend::set_profile(on)` runs every kernel call in a command buffer of its own and
+  adds its GPU time to its kernel. `profile()` lists the kernels by time; `gpu_seconds()`
+  is the GPU time of the batches with the mode off.
+- The kernels and their order are unchanged, so the bits are too:
+  `the_profile_mode_gives_the_same_bits_and_a_time_per_kernel`. Off, a call costs one
+  flag check.
+- `real_logits.rs` prints both, for the prompt and the steps after it, with
+  `VORTEX_REAL_PROFILE=1`. `VORTEX_REAL_CHUNK` sets the prompt's chunk (the server's is 512).
+  A model without recurrent state (Qwen2.5) now runs there too.
+
+**A2, what macOS holds for a GPU buffer over a mapped file**
+(`residency_of_a_bound_file_buffer` in `metal/gpu.rs`, ignored; 2 GiB files written uncached
+on the build image, removed after):
+
+| A command buffer that binds the 2 GiB buffer and | file in memory | wired memory |
+|---|---:|---:|
+| reads none of it | 0 | +0 |
+| reads its first 64 MiB, 200 times | 2,048 MiB | +2,225 MiB |
+| reads its first 1 GiB, 200 times | 2,048 MiB | +2,219 MiB |
+
+- Once a kernel reads any of such a buffer, macOS reads in and wires all of it. It stays
+  wired while the buffer lives, and is released within 2 s of the buffer being dropped.
+- **So for the real Qwen4:** its first file (24.7 GB) is wired whole once the first kernel
+  runs. Its second file, the 11.5 GB PLE table, is read on the host only, so it is never
+  wired. Stage 7 part E's stop was 24.7 GB being wired while other programs (Docker's
+  15.6 GB virtual machine above all) held the rest; that is my reading, to be confirmed by
+  the real-file run below.
+- **For part D2:** wiring goes by buffer, not by page read, and ends when the buffer is
+  dropped. An expert cache can therefore hold its budget in buffers of its own; experts
+  shared from the file in one large buffer would all be wired.
+
+**D1, only the ranges kernels read are shared** (`metal/mod.rs`, `weight_spans`):
+- The matrices the kernels read are merged into ranges across gaps of at most 1 MiB and
+  widened to whole pages; each range is one buffer. Host-read tables and unused layers lie
+  outside them. A matrix call passes its offset within its range.
+- A layer's experts must lie in one range (they are read at a stride from the first); a
+  file where they do not is refused by name.
+- On the real file (from its header): two ranges, 23.8 GB, against the 24.7 GB of its first
+  file wired today. Not yet run on it.
+- Tests: `weight_spans_cover_the_matrices_in_whole_pages_and_skip_wide_gaps` (unit), and
+  `a_table_read_on_the_host_is_not_shared_with_the_gpu`, where the fixture now writes a
+  2 MiB host-read table between the matrices.
+
+**Review.** An adversarial review (four reviewers, each checked by a verifier) found six
+real issues, all fixed: `real_logits` asked a model without state for a state slot;
+`memory-sample.py` could match itself; the D1 test's table lay at the start of the file;
+the clamp to the mapped length had no test (mutation M321 survived); the residency
+experiment's unread case read past a 16-byte buffer; and the profile mode's behaviour when
+a batch fails part-way was not documented. Two further findings were refuted.
+
+**Checks** (after the fixes): fmt and clippy (Rust 1.100.1) clean; workspace 434 passed, 0
+failed, 47 ignored; the 160-case logits recording bit for bit (CPU, Metal, Vulkan through
+MoltenVK, Qwen2.5-0.5B); zero allocations; mutations M312 (rewritten for the ranges) and
+M318 to M322, all caught.
+
+**Qwen2.5-0.5B on Metal** (2,000-token prompt in chunks of 512, then 32 steps):
+- Prompt 0.6 s, of which the GPU 0.41 s. By kernel: Q5_0 tiles 47%, attention 22%, Q6_K
+  and Q4_K tiles 11% and 10%.
+- A step 3.75 ms, of which the GPU 2.9 ms, in 362 kernel calls. Matrix-vector products
+  73%, attention 14%, norms 5%.
+
+**Waiting for the owner:** the real-file runs of part A: the profile and the memory sample
+of vortex on Metal (a short prompt and the 2,000-token one), the same memory sample of
+llama.cpp, and D1's run (the same tokens as stage 7 part E). Each needs Docker stopped.
 
 ### Stage 9: more families
 

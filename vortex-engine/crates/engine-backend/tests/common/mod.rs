@@ -86,6 +86,8 @@ pub struct TinySpec {
     pub experts: Option<TinyExperts>,
     /// The token embeddings' format, when it is not `dtype` (a table read on the host, as the
     /// real Qwen4's IQ4_NL one; its own random values, so the other tensors are unchanged).
+    /// The table is then written between the matrices, not first, so a range of the file
+    /// shared with the GPU must leave out a table in its middle (stage 8 part D1).
     pub embed_dtype: Option<Dtype>,
 }
 
@@ -459,6 +461,12 @@ fn tensors(spec: &TinySpec, vector_dtype: Dtype) -> Vec<TensorData> {
             .expect("the embeddings");
         t.dtype = dtype;
         t.bytes = matrix_bytes(dtype, vocab, hidden, a, &mut rng);
+        let at = out
+            .iter()
+            .position(|t| t.names.0 == "token_embd.weight")
+            .expect("the embeddings");
+        let table = out.remove(at);
+        out.insert(out.len() / 2, table);
     }
     if let Some(x) = spec.experts
         && x.same_router_rows

@@ -703,7 +703,7 @@ M = [
  ("state slots: a slot started afresh keeps its old state", "engine-backend", BK+"state_slots.rs",
   "                clear(s);\n", "                let _ = s;\n"),
  ("metal split sets: every matrix is read from the first file", "engine-backend", BK+"metal/mod.rs",
-  "            .get(m.part as usize)", "            .get(0)", "metal"),
+  "            .find(|(part, start, end, _)| {\n                *part == m.part && *start", "            .find(|(part, start, end, _)| {\n                *part == *part && *start", "metal"),
  ("metal sparse: an equal score goes to the later group", "engine-backend", MTL+"sparse.metal",
   "            rank += (other > mine || (other == mine && o < g)) ? 1u : 0u;", "            rank += (other > mine || (other == mine && o > g)) ? 1u : 0u;", "metal"),
  ("metal sparse: pooled keys are not turned", "engine-backend", MTL+"sparse.metal",
@@ -714,6 +714,16 @@ M = [
   "        c.every = (len & EVERY_POSITION) != 0u;", "        c.every = true;", "metal"),
  ("metal sparse: a token within the budget reads an empty choice", "engine-backend", MTL+"sparse.metal",
   "            lens[token] = EVERY_POSITION | (pos + 1u);", "            lens[token] = pos + 1u;", "metal"),
+ ("metal profile: a call is not counted", "engine-backend", BK+"metal/gpu.rs",
+  "                row.0 += 1;", "                row.0 += 0;", "metal"),
+ ("metal profile: the profile mode never splits a pass", "engine-backend", BK+"metal/gpu.rs",
+  "        if self.profiling {", "        if false {", "metal"),
+ ("metal spans: every matrix of a file in one span, tables included", "engine-backend", BK+"metal/mod.rs",
+  "            Some(last) if last.0 == part && start <= last.2.saturating_add(gap) => {", "            Some(last) if last.0 == part => {", "metal"),
+ ("metal spans: a span runs past what is mapped", "engine-backend", BK+"metal/mod.rs",
+  "        let end = end.min(mapped(part));", "        let end = end.max(0);", "metal"),
+ ("metal spans: a matrix is read at its file offset, not its offset in the span", "engine-backend", BK+"metal/mod.rs",
+  "            .map(|(_, start, _, buf)| (buf, (m.offset - start) as u64))", "            .map(|(_, _start, _, buf)| (buf, m.offset as u64))", "metal"),
 ]
 only = set(sys.argv[1:])
 originals = {}
