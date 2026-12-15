@@ -17,8 +17,11 @@ existing engine under `crates/engine/`; two files were ported from it by copying
     mutations M110 and M337–M343 caught; mutation-check.py now sees failing should_panic
     tests.
   - The kernel alone: `attn_qkv_gate` 182 → 56 µs, the same as the 1 KiB build.
-  - **Next, waiting for the owner:** the real Qwen4 run (Docker stopped) to measure a
-    step and a prompt end to end; the push (both local CI scripts first).
+  - The real Qwen4 (10:02, Docker stopped and started again): 33 steps identical;
+    32 steps 1.23 → 0.69 s (26 → 46 tokens/s), the prompt's GPU time 18.9 → 8.5 s, wired
+    memory the same, swap flat.
+  - **Waiting for the owner:** the push (both local CI scripts first); what to speed up
+    next (the Q8_0 products, `delta_rule`, the prompt's 12 s outside the GPU).
   - Details: MODEL_SUPPORT_PLAN.md, "Stage 8: why the Q8_0 matrix-vector kernel".
 
 - **2026-12-15, the Q8_0 profile (owner: "Yes, profile Q8_0"); measured, no code changed;

@@ -1713,8 +1713,31 @@ what it uses.
 - **Measured, the kernel alone** (alternating with the 1 KiB build in one process, GPU
   warmed): the same speed within about 1%. `attn_qkv_gate` takes 56 µs (480 GB/s, 182 µs
   before), `attn_q` 39–40 µs, `ssm_out` 22 µs, hyper-connection up 5.3 µs.
-- **Not yet measured:** the real Qwen4 end to end (needs the owner's word). The estimate
-  above stands: a step from about 35 to about 20 ms of GPU time.
+- **The real Qwen4** (2026-12-15 10:02, owner: "Yes, run it"; Docker stopped; 2,000-token
+  prompt in 512-token chunks, then 32 steps; under the swap guard). Both runs gave the 33
+  steps of stage 7 part E exactly, and swap stayed at 3,799 MB.
+
+  | | Before (08:12) | Now |
+  |---|---:|---:|
+  | Prompt, wall clock | 31.8 s | 20.7 s |
+  | Prompt, GPU | 18.9 s | 8.5 s |
+  | 32 steps, wall clock | 1.23 s (26 tokens/s) | 0.69 s (46 tokens/s) |
+  | 32 steps, GPU | 1.11 s (34.8 ms a step) | 0.59 s (18.3 ms a step) |
+  | Wired memory rise | 23,201 MiB | 23,252 MiB |
+
+  - The profile (one command buffer per call, so small calls weigh more than in a plain
+    run):
+    - prompt: the expert products Q4_K 6.58 → 1.93 s, Q5_K 5.94 → 1.91 s, Q6_K 2.06 →
+      0.91 s;
+    - steps: Q8_0 551 → 302 ms, Q6_K 212 → 101, Q4_K 143 → 59, Q5_K 140 → 60.
+  - Now the most of a prompt: the expert products (56%), `delta_rule` (22%) and the
+    Q8_0 tile kernel (16%). The most of a step: the Q8_0 products (36%) and Q6_K (12%).
+  - About 12 s of the prompt's wall clock is outside the GPU, as before (31.8 s against
+    18.9 s of GPU). Not investigated.
+  - Peak footprint was 726 MiB. Runs of the same code earlier the same day gave 544 or
+    725–727 MiB, so the difference is not this change; the cause was not looked into.
+  - llama.cpp on the same machine (stage 8 part D1): 1,211 prompt tokens/s and 73.6
+    tokens/s generated; vortex is now at about 97 and 46 by wall clock.
 
 **Other findings, not checked further:**
 - The new `moe_shared_gate` holds 8 KiB of threadgroup memory the same way (3.5% of a
