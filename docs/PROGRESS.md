@@ -3,9 +3,10 @@
 Where the work stands, so any session or person can pick it up. Engine milestones and their
 measurements are in [engine/STATUS.md](engine/STATUS.md); side effects outside the working tree
 are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in that order, is in
-[engine/ROADMAP.md](engine/ROADMAP.md). The standalone `vortex-engine/` workspace (branch
-`claude/vortex-engine-llm-inference-d56b96`) keeps its own record in
-[../vortex-engine/docs/PROGRESS.md](../vortex-engine/docs/PROGRESS.md).
+[engine/ROADMAP.md](engine/ROADMAP.md). The standalone `vortex-engine/` workspace keeps its own record in
+[../vortex-engine/docs/PROGRESS.md](../vortex-engine/docs/PROGRESS.md); its "Start here"
+section is the place to resume from. Its latest work is on branch `claude/vortex-stage8`
+(2026-12-15), which holds every earlier vortex branch.
 
 ## Where it stopped (2026-12-10)
 

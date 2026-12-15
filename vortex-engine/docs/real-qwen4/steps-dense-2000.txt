@@ -1,0 +1,42 @@
+
+running 1 test
+test log_probabilities_of_the_real_qwen4 has been running for over 60 seconds
+prompt of 2000 tokens in 424.4 s; sparse choices 0, decided by ties 0
+{"step": 0, "top": 25, "top_logprob": -0.51693133260612, "second": 220, "second_logprob": -1.4661863222301434, "gap": 0.9492549896240234, "followed": 25}
+{"step": 1, "top": 220, "top_logprob": -0.027583848693005564, "second": 883, "second_logprob": -4.620275270201795, "gap": 4.592691421508789, "followed": 220}
+{"step": 2, "top": 19, "top_logprob": -0.5929159402683375, "second": 18, "second_logprob": -1.3887075662449, "gap": 0.7957916259765625, "followed": 19}
+{"step": 3, "top": 15, "top_logprob": -0.10125065113966869, "second": 11, "second_logprob": -2.8478651073164265, "gap": 2.746614456176758, "followed": 15}
+{"step": 4, "top": 13224, "top_logprob": -0.9909037603131843, "second": 11, "second_logprob": -1.8914774907819343, "gap": 0.90057373046875, "followed": 13224}
+{"step": 5, "top": 23985, "top_logprob": -0.3646141463699344, "second": 23437, "second_logprob": -1.9083725387039188, "gap": 1.5437583923339844, "followed": 23985}
+{"step": 6, "top": 220, "top_logprob": -0.026283836485728074, "second": 318, "second_logprob": -4.2280107499378765, "gap": 4.201726913452148, "followed": 220}
+{"step": 7, "top": 18, "top_logprob": -0.13993220645150117, "second": 16, "second_logprob": -2.5948138745423215, "gap": 2.4548816680908203, "followed": 18}
+{"step": 8, "top": 17, "top_logprob": -0.008902688140072001, "second": 15, "second_logprob": -6.108792443389095, "gap": 6.099889755249023, "followed": 17}
+{"step": 9, "top": 14208, "top_logprob": -0.6707362392917169, "second": 869, "second_logprob": -0.7649344662204278, "gap": 0.09419822692871094, "followed": 14208}
+{"step": 10, "top": 23985, "top_logprob": -0.0029209715279563397, "second": 318, "second_logprob": -7.0980328184517845, "gap": 7.095111846923828, "followed": 23985}
+{"step": 11, "top": 220, "top_logprob": -0.005135515057386186, "second": 318, "second_logprob": -5.613564470135511, "gap": 5.608428955078125, "followed": 220}
+{"step": 12, "top": 16, "top_logprob": -0.019807831096876782, "second": 21, "second_logprob": -4.518423095989455, "gap": 4.498615264892578, "followed": 16}
+{"step": 13, "top": 17, "top_logprob": -0.05799116394876336, "second": 21, "second_logprob": -2.904461043099154, "gap": 2.8464698791503906, "followed": 17}
+{"step": 14, "top": 23, "top_logprob": -0.0007228050824537036, "second": 11, "second_logprob": -7.577764431059016, "gap": 7.5770416259765625, "followed": 23}
+{"step": 15, "top": 23985, "top_logprob": -0.1251927689044372, "second": 17044, "second_logprob": -2.340629704329242, "gap": 2.2154369354248047, "followed": 23985}
+{"step": 16, "top": 220, "top_logprob": -0.00010607805282347726, "second": 318, "second_logprob": -9.623574477100675, "gap": 9.623468399047852, "followed": 220}
+{"step": 17, "top": 16, "top_logprob": -0.0019668481447538966, "second": 17, "second_logprob": -6.412256612549051, "gap": 6.410289764404297, "followed": 16}
+{"step": 18, "top": 17, "top_logprob": -0.000545455860955002, "second": 21, "second_logprob": -8.903138114857537, "gap": 8.902592658996582, "followed": 17}
+{"step": 19, "top": 23, "top_logprob": -0.00022825366279732862, "second": 24, "second_logprob": -9.180899945557329, "gap": 9.180671691894531, "followed": 23}
+{"step": 20, "top": 23985, "top_logprob": -0.1534036058109436, "second": 46303, "second_logprob": -3.6993726152103577, "gap": 3.545969009399414, "followed": 23985}
+{"step": 21, "top": 220, "top_logprob": -0.05358348446781491, "second": 426, "second_logprob": -3.1990150030225024, "gap": 3.1454315185546875, "followed": 220}
+{"step": 22, "top": 19, "top_logprob": -0.07923326212124948, "second": 17, "second_logprob": -2.631372544347812, "gap": 2.5521392822265625, "followed": 19}
+{"step": 23, "top": 5639, "top_logprob": -0.058533169734793944, "second": 417, "second_logprob": -3.1037258882406533, "gap": 3.0451927185058594, "followed": 5639}
+{"step": 24, "top": 283, "top_logprob": -0.47471377313953056, "second": 26, "second_logprob": -1.7370638555369915, "gap": 1.262350082397461, "followed": 283}
+{"step": 25, "top": 220, "top_logprob": -0.021959008266211555, "second": 2972, "second_logprob": -4.120135964442969, "gap": 4.098176956176758, "followed": 220}
+{"step": 26, "top": 23, "top_logprob": -0.07532830511965827, "second": 21, "second_logprob": -3.352937176579619, "gap": 3.277608871459961, "followed": 23}
+{"step": 27, "top": 15, "top_logprob": -0.14727455982963633, "second": 18, "second_logprob": -2.7126336754302223, "gap": 2.565359115600586, "followed": 15}
+{"step": 28, "top": 20112, "top_logprob": -0.044312106007151186, "second": 12954, "second_logprob": -3.2835851772962137, "gap": 3.2392730712890625, "followed": 20112}
+{"step": 29, "top": 33, "top_logprob": -0.0000013451802445274552, "second": 26, "second_logprob": -14.423800859950752, "gap": 14.423799514770508, "followed": 33}
+{"step": 30, "top": 26, "top_logprob": -1.130705717844421, "second": 11, "second_logprob": -1.2692822254127805, "gap": 0.13857650756835938, "followed": 26}
+{"step": 31, "top": 198, "top_logprob": -0.00957946166716539, "second": 279, "second_logprob": -6.569849771115408, "gap": 6.560270309448242, "followed": 198}
+{"step": 32, "top": 220, "top_logprob": -0.000585558951726739, "second": 262, "second_logprob": -7.5912456541665705, "gap": 7.590660095214844, "followed": null}
+in all: sparse choices 0, decided by ties 0
+test log_probabilities_of_the_real_qwen4 ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 465.96s
+

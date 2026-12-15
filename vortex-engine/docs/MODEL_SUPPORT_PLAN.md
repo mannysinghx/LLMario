@@ -6,8 +6,11 @@
 - **2026-12-13.** Capability targets against Ollama and Unsloth added, with stage 10 (owner:
   "Yes, add it").
 
-No engine code has been changed for this plan yet. The owner approves each stage before it
-starts. Finding 22 of [PROGRESS.md](PROGRESS.md) is where this began.
+**Status (2026-12-15):** stages 1 to 7 A-E are built and pushed; stage 8 is in progress. The
+current status of every stage is in [PROGRESS.md](PROGRESS.md), "Start here" §3. The paragraphs
+and the "Have it?" table just below describe the engine as it was before stage 1 (two recipes);
+the stage sections further down record what each stage built. The owner approves each stage
+before it starts. Finding 22 of [PROGRESS.md](PROGRESS.md) is where this began.
 
 ## The idea
 

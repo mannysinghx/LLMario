@@ -8,7 +8,342 @@ are logged in the repository's [docs/OPS_LOG.md](../../docs/OPS_LOG.md).
 "Standalone workspace"). It is not a member of the root workspace and shares no code with the
 existing engine under `crates/engine/`; two files were ported from it by copying (see Phase 1).
 
-## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
+## Start here (current as of 2026-12-15 15:15 PST)
+
+This section is the snapshot to resume from. Everything below it is history, newest first. The
+older sections near the end ("In flight", "Open findings", "Next steps", "How to resume") were
+written by 2026-12-12; where they disagree with this section, this section is right.
+
+### 1. Where it stopped
+
+- **Branch `claude/vortex-stage8`. HEAD is the commit that adds this section and
+  `docs/real-qwen4/` (its parent is 4ee9bf1). The working tree is clean after it.**
+  - On this Mac the branch is checked out in the worktree
+    `/Volumes/ARGUS5/PROJECTS/LLMario/.claude/worktrees/kind-easley-68624b`. The main checkout
+    `/Volumes/ARGUS5/PROJECTS/LLMario` stays on `main`.
+  - On GitHub it is at c44f2bf, pushed 2026-12-15 14:05 PST after both local CI scripts passed.
+  - **Five local commits are not pushed:** dfba3ed, 18c52b9, e811531, 4ee9bf1, and the commit
+    that adds this section. All of them are documents and measurement inputs only; no engine
+    code changed after c44f2bf.
+  - To confirm on resuming: `git fetch origin && git rev-parse origin/claude/vortex-stage8`
+    (expect c44f2bf, or the latest push in `docs/OPS_LOG.md`), and
+    `pgrep -fl 'real_logits|vortex|swap-guard'` (expect nothing).
+- **It is the tip of one straight line of branches.** Every other `claude/vortex-*` branch,
+  local or on GitHub, is an ancestor of it:
+  - `vortex-engine-llm-inference-d56b96` (Phases 1-4 and the speed work);
+  - `vortex-model-support` (stages 1-2);
+  - `vortex-stage3-blocks`, `vortex-stage3-part-b`;
+  - `vortex-stage4-qwen4`, `vortex-stage5-serve`, `vortex-stage6-sparse`, `vortex-stage7-gpu`;
+  - `vortex-stage8`.
+  - Each older local branch also has 1 to 4 record-only commits that its GitHub copy lacks;
+    `claude/vortex-stage8` carries all of them.
+- **Nothing is in `main`.** `origin/main` (9664ee1) is an ancestor; stage 8 is 131 commits
+  ahead (with the commit that adds this section) and 0 behind. Whether to open a pull request
+  into `main` is the owner's call; none is open.
+  - `main` has no `vortex-engine/`, and its `docs/PROGRESS.md` still names the oldest vortex
+    branch. Start from `claude/vortex-stage8`, not from `main`.
+- **Nothing is running.** No server, test or background job of this work is left. Docker
+  Desktop and its `forma-workflows-n8n-1` container were started again after the last real run
+  (docs/OPS_LOG.md, 14:47).
+- **In flight:** nothing is half-done. The latest piece, a design (section 4), waits for the
+  owner's word.
+
+### 2. What is built
+
+`vortex-engine/` is a standalone Rust 2024 workspace inside the LLMario repository, with its own
+`Cargo.lock`. It is not a member of the root workspace. Its specification is
+[../CLAUDE.md](../CLAUDE.md).
+
+| Crate | What it does |
+|---|---|
+| `engine-core` | `EngineError`; configs; the five model recipes (`ModelArch`: llama, qwen2, qwen3, qwen3moe, qwen4exp); `Qwen4Config`; the tokenizer (HF `tokenizers`, built from `tokenizer.json` or from the GGUF vocabulary). |
+| `engine-weights` | Zero-copy mmap readers for safetensors and GGUF, including split GGUF sets; quantised block layouts; the MoE expert-slice index. |
+| `engine-kv` | The paged KV cache: 64-byte `BlockMeta`; chained XXH3-128 prefix sharing; copy-on-write forks; three tiers (memory, pinned host, `kv_cache.bin` on NVMe with direct I/O); leaf-first LRU with watermarks; io_uring and thread-pool I/O. |
+| `engine-proto` | Two lock-free SPSC rings between the control and execution threads; recycled `ExecutionBatch` / `ExecutionResult`. |
+| `engine-backend` | The `ComputeBackend` trait; the model description (`ModelWeights`, `Layer`, `Mixer`, ...); three backends (below). |
+| `engine-scheduler` | Continuous batching, chunked prefill (512), admission with NVMe lookahead, preemption, n-gram speculation, the sampler; `launch()` from a model file to a running engine. |
+| `engine-server` | OpenAI-compatible HTTP on axum: `POST /v1/chat/completions` (JSON or SSE), `GET /v1/models`, `GET /health`, `GET /metrics`. HTTP/1.1 and cleartext HTTP/2, no TLS. |
+| `engine-cli` | The `vortex` binary: `serve`, `bench`, `inspect`, `help`. |
+
+**Backends and models:**
+
+| Family | CPU | Metal | Vulkan |
+|---|---|---|---|
+| llama, qwen2 (dense) | yes | yes | yes |
+| qwen3 | yes | yes | refused (query and key head norms, among others) |
+| qwen3moe | yes | yes | refused (head norms, experts) |
+| qwen4exp (Qwen4-35B-A3B) | yes | yes | refused (hyper-connections and the rest) |
+
+- **The CPU backend** is the numerical reference: NEON, several threads, the same bits for any
+  thread count.
+- **Metal** uses unified memory: the model's mapping is the weights buffer. It gives the same
+  bits whatever the batch, and has a profile mode.
+- **Vulkan** (1.3; MoltenVK on a Mac, Mesa in Linux CI) runs the dense llama and qwen2 models
+  only, and only from a single file: it refuses matrices in a later file of a split GGUF set
+  (`model.rs` `gpu_refusal`). Stage 7 part F would bring it the new blocks; not started.
+- **Weight formats:** F32, F16, BF16, Q4_0, Q5_0, Q8_0, Q4_K and Q6_K everywhere; Q5_K on the CPU
+  and Metal; IQ4_NL matrices on the CPU only. Embedding tables in any of these work on every
+  backend.
+- Qwen3, Qwen3-MoE and Qwen4 are read from GGUF only. The MTP layer of Qwen4 is not run.
+
+**The real Qwen4-35B-A3B** (Unsloth UD-Q4_K_XL, 36.2 GB in two files), against llama.cpp b13132:
+- **Correctness:**
+  - Greedy tokens match llama.cpp on the short chats, and on the long prompts up to a late
+    split: 2,000 tokens 32 of 32; 2,100 tokens 23 of 32; 7,957 tokens 23 of 38.
+  - The splits are a near-tie (2,100) and arithmetic drift between the two engines (7,957),
+    settled in MODEL_SUPPORT_PLAN.md, stage 6 part E.
+  - Metal gives the CPU's tokens, except one near-tie at step 30 of the 2,000-token prompt
+    (stage 7 part E).
+  - The 7,957-token prompt finds its hidden fact.
+- **Speed on Metal, 2,000-token prompt then 32 steps (stage 8):**
+  - decode about 50 tokens a second (0.635 s for 32 steps; 17.6 ms of GPU a step), against
+    llama.cpp's 73.6;
+  - prefill: 2,000 tokens in about 8.8 s of wall time with the model's pages warm (8.5 s of it
+    GPU), about 230 tokens a second; about 20.5 s (97 a second) when the pages are cold.
+    llama.cpp: 1,211 a second. Prefill is the big gap.
+  - Measured 2026-12-15 on the engine code of c44f2bf (the MoE overlap on), Apple M4 Max with
+    64 GB, Docker stopped, the prompt in chunks of 512; medians of 6 runs
+    (STAGE8_STEP_MEASUREMENTS.md, "The MoE overlap on the real Qwen4").
+- **Memory:** wired memory rises about 23,200 MiB (22.7 GiB; llama.cpp 23,433 MiB); peak
+  footprint about 0.5-0.9 GB across the recorded runs (MODEL_SUPPORT_PLAN.md, stage 8 D1). The
+  16 GB goal is not met; stage 8 part D2 is aimed at it.
+
+**Tests:** the last local CI pass, on c44f2bf, was macOS 488 passed / 0 failed / 48 ignored and
+Linux 424 / 0 / 50. `scripts/mutation-check.py` has 361 mutations.
+
+### 3. Stages and status
+
+The plan is `docs/MODEL_SUPPORT_PLAN.md`. Its opening paragraphs and its "Have it?" table
+predate stage 1; the stage sections further down are current.
+
+| Stage | What | Status |
+|---|---|---|
+| Phases 1-4 | the engine in CLAUDE.md §7: weights, KV cache, backends, scheduler, server, CLI | done and pushed. Gate 3 passed with recorded exceptions; Gate 4 passed, its Vulkan leg on MoltenVK only. |
+| Speed steps 1-6 | Metal, Vulkan and CPU-thread speed against llama.cpp | done and pushed |
+| 1 | split GGUF sets, Q5_K and IQ4_NL, the Qwen4 config, `vortex inspect` | done and pushed |
+| 2 | the forward pass as a list of blocks, bits unchanged | done and pushed |
+| 3 A, B | new CPU blocks (q/k norms, MoE, IMRoPE, gated attention, delta nets, hyper-connections, n-gram embeddings); llama.cpp parity harness | done and pushed |
+| 4 | the qwen4exp recipe on the CPU; recurrent state slots | done and pushed |
+| 5 | serving Qwen4: GGUF tokenizer, chat template, recurrent state in the scheduler; the real file on the CPU | done and pushed |
+| 6 | sparse attention past 2,048 tokens | done and pushed |
+| 7 A-E | the new blocks on Metal; the real file on Metal | done and pushed. **Part F (Vulkan) and IQ4_NL matrices on Metal: not started.** |
+| 8 | memory and speed | in progress, below |
+| 9, 10 | more families; features (structured output, tools, LoRA, ...) | plan only |
+
+**Stage 8, part by part:**
+- **A**, measure first: done.
+- **D1**, bind only the ranges kernels read: done.
+- **C**, decode: partly done.
+  - Done: a faster `moe_route`; a faster `moe_shared_gate`; matrix kernels that reserve only
+    the threadgroup memory they use; the MoE block's independent calls on a concurrent encoder
+    (0a005ee; design in `STAGE8_MOE_OVERLAP_DESIGN.md`).
+  - Not done: fused kernels; the delta rule.
+- **B** (prefill), **D2** (expert cache toward 16 GB), **E** (prefix reuse for recurrent
+  models), **F** (MTP speculation), **G** (benchmarks): not started.
+
+Where the time goes now is in `docs/STAGE8_STEP_MEASUREMENTS.md`:
+- **GPU, 17.6 ms a step** since the MoE overlap (18.3 ms before it). The breakdown, measured
+  before the overlap: Q8_0 products 5-7 ms, expert products 3-5 ms, the output head 1.5 ms.
+- **Host, 1.1 ms a step:** encoding 0.53, the wait 0.29, argmax 0.27.
+- **On new text, a further 2.5 ms a step:** cold n-gram table rows read one at a time.
+
+### 4. Waiting for the owner (nothing here is approved yet)
+
+Newest first.
+1. **Implement the row-advice design**, `docs/STAGE8_ROW_ADVICE_DESIGN.md` (4ee9bf1):
+   - hint each batch's n-gram and embedding rows to the OS with `madvise(MADV_WILLNEED)` right
+     after they are hashed;
+   - benchmark: 16 cold rows 1.8-2.1 ms → 0.37-0.39 ms;
+   - expected (estimates): new-text decode about 2 ms a step faster, and a 201-token prefill
+     467 ms → about 40 ms;
+   - its section 9 is the plan for the real-model run. That plan needs new prose each time
+     (`docs/stage8-host/`'s text has been run, so its rows are cached until the page cache
+     drops them), and per-step timers, which are not in git: rewrite them from the method
+     lists in STAGE8_STEP_MEASUREMENTS.md ("Where the host's time…" and "Whether new text
+     keeps paying…"), keep a copy of the untouched file, and restore it before committing.
+2. **Push** the local commits above. Both local CI scripts must pass on the new head first.
+3. **Other unapproved levers:**
+   - the step-time candidates in MODEL_SUPPORT_PLAN.md "Where a step's time goes": the
+     `moe_shared_gate` chunked order (changes bits), the `delta_rule` state layout, the output
+     head, the Q8_0 shapes;
+   - the host levers in STAGE8_STEP_MEASUREMENTS.md: indirect command buffers, a faster wait,
+     argmax on the GPU, starting the row reads as soon as the argmax returns, keeping the
+     token embedding resident;
+   - the dense-model speed items from before stage 8: "What is left on the CPU" (not started)
+     and "What is left on Metal" where stage 8 did not cover it (both in the log below).
+4. **Stage 8 part B** (prefill), then D2 and G, then E and F (the outline's order). The
+   owner has so far approved A, D1 and single part C items only. Outline decisions 1-4 have
+   no recorded answer:
+   - 1: memory (D) before speed (B, C), or the proposed order (also MODEL_SUPPORT_PLAN.md's
+     open decision 6);
+   - 2: may a chunked delta rule change a prefilled token's last bits?
+   - 3: speed targets;
+   - 4: the snapshot rule for prefix reuse.
+5. **Stage 7 part F** (Vulkan) and IQ4_NL matrices on Metal.
+6. **A pull request of `claude/vortex-stage8` into `main`.**
+7. **Pre-existing Metal hazard, medium severity:** an error between `gpu.pass()` and `finish()`
+   drops an encoder that was never ended, and Metal stops the process. The design documents
+   call it R10 / risk 8.
+8. **Older and still open:**
+   - findings 1, 2, 3, 4, 5, 7, 8, 9, 10, 13, 14, 16, 17, 18, 20, 21 (a driver limit), 23, 24
+     and 25. 6 is settled, 12 and 15 are for the record only, 11, 19 and 22 are overtaken by
+     later work, 26 and 27 are fixed. Findings 1-16, 22 and 23 are under "Open findings"
+     below; 17-21 and 24-27 come after it, under "Known limits of Phase 1";
+   - the dropped `</think>` in served replies (stage 10);
+   - MODEL_SUPPORT_PLAN.md's open decisions 3, 5, 6, 7 and 8 (1 and 2 are settled; 4 is the
+     standing rule to ask before each real-model run).
+
+### 5. Rules this work follows
+
+- **Approval:**
+  - Nothing is pushed, merged, run on the 36 GB model, or started on the next piece without the
+    owner's word for that action.
+  - Changes are proposed, approved, built, checked, committed locally, then pushed as one batch.
+  - Ask before stopping or restarting any service, Docker included.
+- **Activity log:** every action with a side effect outside the working tree gets one line in
+  the repository's [docs/OPS_LOG.md](../../docs/OPS_LOG.md): time · what · why · how to undo ·
+  verified. This covers pushes, Docker stops and starts, and real runs.
+- **Before every commit:**
+  - `cargo fmt --all -- --check`;
+  - `cargo +1.100.1 clippy --workspace --all-targets -- -D warnings` (CI uses 1.100.1, and this
+    Mac's default 1.92 misses lints);
+  - `cargo test --workspace`;
+  - the mutation entries for changed code.
+- **Before every push**, on the exact commit (a clean checkout, never the working tree):
+  - both local CI scripts (section 6);
+  - if `vortex-engine/Cargo.lock` changed, `cargo deny` by hand (section 6): neither script
+    audits this lockfile (finding 3);
+  - CI never runs on GitHub. Don't push for CI, and don't read GitHub checks.
+- **The repository is public:**
+  - commit as `mannysinghx <mannysinghx@users.noreply.github.com>`;
+  - before committing, scan the staged diff. This must print nothing:
+    `git diff --cached | grep -nE '/Users/|/home/|[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}|gh[pousr]_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|BEGIN [A-Z ]*PRIVATE KEY' | grep -v users.noreply.github.com`.
+    Also look for the owner's own names and accounts.
+- **Engine invariants (CLAUDE.md §4):**
+  - no allocation in the decode loop (`tests/zero_alloc.rs` counts it);
+  - no silent fallback: an explicit `EngineError`, or a `tracing::warn!`;
+  - open-source dependencies only: no CUDA, no closed runtimes, no Accelerate, no paid APIs.
+- **Large files** (models, downloads) live under `/Volumes/ARGUS5/AIPROJECTS`, never on the
+  internal disk. Downloading needs the owner's word.
+- **Real Qwen4 runs:**
+  - Stop Docker first (Metal needs about 36-40 GB free). Then check `sysctl vm.swapusage`,
+    `memory_pressure | tail -1` and, for a timing run, that the Mac is otherwise idle
+    (`top -l 1 | head`).
+  - Run under `scripts/swap-guard.sh`, which stops the run if swap grows by 2 GB.
+  - Afterwards: `docker desktop start`, then `docker start forma-workflows-n8n-1`.
+  - Log each step in OPS_LOG.
+- **`scripts/mutation-check.py`:**
+  - run it alone: no builds or edits meanwhile;
+  - afterwards `git status --short` must show nothing new; also remove any
+    `scripts/__pycache__` that a syntax check left.
+- **Temporary timing code** is restored from a saved copy afterwards and never committed.
+
+### 6. How to resume
+
+**On this Mac:**
+```bash
+cd /Volumes/ARGUS5/PROJECTS/LLMario/.claude/worktrees/kind-easley-68624b   # the branch is checked out here
+git status        # expect: On branch claude/vortex-stage8
+# The main checkout (/Volumes/ARGUS5/PROJECTS/LLMario) stays on main; git refuses a branch that
+# another worktree holds. For a new worktree, use a new branch name:
+#   git worktree add <path> -b <new-name> claude/vortex-stage8
+# Build output lives on an APFS image on the external drive; attach it if it isn't mounted:
+diskutil image attach --nobrowse /Volumes/ARGUS5/AIPROJECTS/LLMarioBuild.sparsebundle
+cd vortex-engine
+# `target` is a link into /Volumes/LLMarioBuild (not in git). In a new checkout or worktree:
+#   mkdir -p /Volumes/LLMarioBuild/<name>/vortex-engine-target
+#   ln -s /Volumes/LLMarioBuild/<name>/vortex-engine-target target
+cargo fmt --all -- --check
+cargo +1.100.1 clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+export VORTEX_VULKAN_LOADER=/opt/homebrew/lib/libvulkan.dylib   # brew install molten-vk vulkan-loader
+cargo test --release -p engine-backend --test zero_alloc -- --include-ignored   # Metal, plus the ignored Vulkan loop
+cargo test --release -p engine-scheduler --test zero_alloc
+# Dependency audit, by hand, when Cargo.lock changed (advisories fail on finding 2):
+cargo deny --manifest-path Cargo.toml --config ../deny.toml check licenses bans sources
+```
+
+**Local CI before a push** (Docker running; from the repository root; `<sha>` is the commit to
+push):
+```bash
+VORTEX_CI_CACHE=/Volumes/LLMarioBuild/vortex-ci vortex-engine/scripts/ci-local.sh <sha>
+LLMARIO_CI_NO_PULL=1 scripts/ci-local.sh <sha>
+```
+- The first script runs the engine on macOS and on Linux (arm64 Docker, Mesa Vulkan).
+- The second runs the rest of the repository. Keep `LLMARIO_CI_NO_PULL=1`, or it may pull a
+  newer `rust:1-bookworm`, which the first script would then use as its Rust version.
+- Results go to `$(git rev-parse --git-common-dir)/ci-local/` (on this Mac
+  `/Volumes/ARGUS5/PROJECTS/LLMario/.git/ci-local/`, also from a worktree). A full pass writes
+  `vortex-<sha>.pass` (engine) and `<sha>.pass` (repository). The commit passed only if both
+  files exist; a missing one means a failure or a partial run.
+
+**Push** (only with the owner's word, after both `.pass` files exist for the head):
+```bash
+git push origin claude/vortex-stage8            # a fast-forward; never --force
+git ls-remote origin refs/heads/claude/vortex-stage8   # must show the pushed sha
+```
+Then add an OPS_LOG line (time · pushed old..new · the owner's words · undo:
+`git push --force-with-lease origin <old>:refs/heads/claude/vortex-stage8` · verified), and
+commit it locally; that record goes out with the next push.
+
+**The real model:** `docs/real-qwen4/README.md` has the inputs, the reference outputs,
+`run-real.sh`, and how to tell that a run passed. Every stage 8 change was held to "the 33
+step lines identical to `steps-dense-2000-metal.txt`". `docs/stage8-host/` holds the text of
+the 2026-12-15 cold-row measurement; it has been run since, so it is no longer cold.
+Qwen2.5-0.5B
+(`/Volumes/ARGUS5/AIPROJECTS/vortex-models/qwen2.5-0.5b-instruct-q4_k_m.gguf`, with its
+`qwen2.5-0.5b-instruct-tokenizer/`) is the small model for quick checks; it needs no permission.
+
+**llama.cpp for comparisons:** `/Volumes/ARGUS5/AIPROJECTS/llama.cpp-b13132/build/bin/`
+(`llama-server`, `llama-tokenize`). Homebrew's build does not know Qwen4's pre-tokenizer.
+Always run llama.cpp with `--no-repack`; repacking filled swap.
+
+**On another machine or platform:**
+- **Get the code:** clone the repository and check out `claude/vortex-stage8`. GitHub has
+  c44f2bf; the local commits above exist only on this Mac until pushed. They add documents only,
+  so the code is the same.
+- **Needs:** Rust 1.100.1 with clippy and rustfmt; Docker for the Linux CI leg.
+  - macOS: Metal works as is; Vulkan through MoltenVK.
+  - Linux: the CPU and Vulkan backends. The packages are those of
+    `vortex-engine/scripts/ci-local.sh`'s Vulkan image: mesa-vulkan-drivers, libvulkan1,
+    vulkan-tools, glslang-tools, spirv-tools. Qwen4 runs only on the CPU there (Vulkan refuses
+    it).
+  - `docs/real-qwen4/run-real.sh`, `scripts/swap-guard.sh`, `scripts/memory-sample.py` and
+    `docs/stage8-host/fault_bench.rs` are macOS-only. On Linux run
+    `cargo test --release -p engine-backend --test real_logits -- --ignored --nocapture` with
+    the variables set by hand.
+  - On x86-64 nothing is CI-tested, and the CPU backend uses scalar code (finding 13).
+- **The models are not in git.** Qwen4-35B-A3B UD-Q4_K_XL comes from Unsloth's GGUF repository
+  on Hugging Face (two files: 24,719,106,144 and 11,520,258,240 bytes). Qwen2.5-0.5B-Instruct
+  Q4_K_M comes from `Qwen/Qwen2.5-0.5B-Instruct-GGUF` (SHA-256
+  `74a4da8c9fdbcd15bd1f6d01d621410d31c6fc00986f5eb687824e7b93d7a9db`).
+- The paths above are this Mac's. Override them with `VORTEX_QWEN4_MODEL` (the first file of
+  the Qwen4 set; `real_logits` also accepts Qwen2.5 through it), `VORTEX_TEST_MODEL` and
+  `VORTEX_TEST_TOKENIZER` (small-model tests), `VORTEX_LLAMA_TOKENIZE` and
+  `VORTEX_LLAMACPP_LOGITS` (llama.cpp tools), and `VORTEX_VULKAN_LOADER`. Each test's header
+  says what it reads.
+- The unit and integration tests need no model: they generate tiny ones.
+
+### 7. Map of the documents
+
+| Document | What it holds |
+|---|---|
+| this file | the snapshot above, then the dated log of every piece of work and how it was checked |
+| [../CLAUDE.md](../CLAUDE.md) | the specification: pillars, crates, invariants, phases and gates |
+| [MODEL_SUPPORT_PLAN.md](MODEL_SUPPORT_PLAN.md) | stages 1-10: plan, decisions, and the measured results of each stage |
+| [STAGE8_STEP_MEASUREMENTS.md](STAGE8_STEP_MEASUREMENTS.md) | where a decode step's time goes (GPU, host, cold rows), with how to measure again |
+| [STAGE8_MOE_OVERLAP_DESIGN.md](STAGE8_MOE_OVERLAP_DESIGN.md) | the MoE overlap: design, as built (§14), measured (§15) |
+| [STAGE8_ROW_ADVICE_DESIGN.md](STAGE8_ROW_ADVICE_DESIGN.md) | the row-advice design, waiting for approval |
+| [real-qwen4/](real-qwen4/README.md) | real-model inputs, reference outputs, the run script |
+| [stage8-host/](stage8-host/) | stage 8's fresh-text inputs, `fault_bench.rs`, `gguftensors.py` |
+| [../../docs/OPS_LOG.md](../../docs/OPS_LOG.md) | every side effect outside the working tree, with how to undo it |
+
+**Keeping this section current:** at every stopping point, update sections 1 and 4 (and the
+others if they changed), add a dated entry to the log below, and commit.
+
+## Log, newest first
+
+Each entry is one stopping point, as it was written then.
 
 - **2026-12-15, design: hint each batch's table rows to the OS before reading them (owner:
   "Yes, design it"); design only, recorded locally.**
@@ -2278,7 +2613,7 @@ Linux run above again (148 passed); the benchmark again on a free machine (scali
   scheduler placed them on the performance cores in these runs, which is observed, not
   arranged.
 
-## In flight / interrupted
+## In flight / interrupted (as of 2026-12-12; superseded by "Start here")
 
 **Nothing is half-written.** The speed plan's six steps are done and committed locally
 (Metal: 9af1007, 3e901a8, 2ace16f, 9e15322, e2a9a82; Vulkan: ef35195; CPU threads: 1def7c9,
@@ -2330,7 +2665,7 @@ The approved plan, in order. A step is done when it says so here.
 Left out by the plan: `opentelemetry`, `clap`, Jinja templates, a tokenizer built from GGUF
 metadata, TLS, tool calling.
 
-## Open findings and decisions (the owner decides each)
+## Open findings and decisions (the owner decides each; numbered by when found. "Start here" §4 says which are still open)
 
 1. **`io_uring` is not covered by CI** (low; was "has never run", settled by hand 2026-12-10).
    Docker's default seccomp profile refuses `io_uring_setup`, so the four `io_uring` tests stay
@@ -2645,7 +2980,7 @@ metadata, TLS, tool calling.
     checked to hold the new code); `cargo fmt --check`, clippy clean, `cargo test
     --workspace` 319 passed, 0 failed, 34 ignored.
 
-## Next steps, in order
+## Next steps, in order (as of 2026-12-12; superseded by "Start here" §4)
 
 1. Done 2026-12-11 06:25 PST: Phase 3 pushed to the branch on origin (56f5cbe). The record
    commit after it is local and goes out with the next approved push.
@@ -2671,7 +3006,7 @@ metadata, TLS, tool calling.
 6. If asked for: an AVX2 or AVX-512 path (finding 13); matrices split across buffers for
    small-limit Vulkan drivers (finding 14).
 
-## How to resume
+## How to resume: the full command list (Phases 1-4; for current use see "Start here" §6, and use `cargo +1.100.1 clippy`)
 
 ```bash
 # Build output goes to the external build image; attach it first (see docs/OPS_LOG.md).
@@ -2723,7 +3058,7 @@ cargo test -p engine-scheduler -p engine-server -p engine-cli
 cargo test -p engine-scheduler --test launch --test devices -- --ignored   # Vulkan; needs the loader variable above
 cargo test -p engine-server --test gate4                    # Gate 4 on the CPU and on Metal
 cargo test -p engine-server --test gate4 -- --ignored       # Gate 4 on Vulkan (MoltenVK; not Mesa 22's llvmpipe)
-scripts/mutation-check.py [numbers]                         # 317 in all; those tagged "glsl" (Vulkan kernels) need Docker
+scripts/mutation-check.py [numbers]                         # 361 in all (2026-12-15); those tagged "glsl" (Vulkan kernels) need Docker
 scripts/mutation-check.py $(seq 166 214)                    # the Vulkan barrier ones; about 20 minutes; edit no source meanwhile
 scripts/mutation-check.py $(seq 18 27) $(seq 215 235)       # the CPU backend and its threads; about 15 minutes
 target/release/vortex bench --backend cpu [--threads N] ...  # the CPU backend; without --threads, the performance cores
