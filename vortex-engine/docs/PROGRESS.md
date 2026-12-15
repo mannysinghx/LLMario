@@ -11,7 +11,9 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
 - **2026-12-15, the MoE overlap measured on the real Qwen4 (owner: "Yes, run it");
-  recorded locally, not pushed.**
+  pushed: `claude/vortex-stage8` is at c44f2bf (owner: "Yes, run and push"), after local
+  CI passed on c44f2bf (engine macOS 488 / 0 failed, Linux 424 / 0; repository: every job
+  passed). Not merged into main.**
   - Twelve runs, overlap on and off alternating (`VORTEX_REAL_CONCURRENCY=0`, added to
     `tests/real_logits.rs`); Docker stopped and started again (OPS_LOG).
   - Bits: all 33 steps identical to the stage 8 recording in every run.
