@@ -750,3 +750,32 @@ of the warm rerun's steps.
    and the reads can begin as soon as the argmax returns, before the batch is built.
 3. **Keep the token embedding resident** (273 MB), which would remove its occasional faults.
    Keeping the n-gram table resident (10.7 GiB) is against the 16 GB memory goal.
+
+## Reading cold table rows one after another or at once (2026-12-15, owner: "Yes, design it")
+
+**Benchmark:** `docs/stage8-host/fault_bench.rs`, built with `rustc -O --edition 2021`.
+- **What it reads:** the real n-gram table, read-only: part 2 of the model, from offset 192,
+  160,003,584 rows of 72 bytes.
+- **The rows:** each variant reads its own fresh random rows in every batch, so every read
+  is as cold as the page cache allows. The first batch is dropped.
+- **Machine:** Docker was running. The benchmark touches a few MB of the table and does not
+  run the model.
+
+µs a batch (median; per row in brackets):
+
+| | 16 rows (run 1) | 16 rows (run 2) | 1,024 rows |
+|---|---:|---:|---:|
+| one after another | 2,096 (131) | 1,787 (112) | 114,638 (112) |
+| `madvise(MADV_WILLNEED)` on every row first, then read | 390 (24) | 371 (23) | 11,182 (10.9) |
+| `fcntl(F_RDADVISE)` on every row first, then read | 384 (24) | 357 (22) | 11,131 (10.9) |
+| a new thread a row | 489 (31) | 434 (27) | 36,298 (35) |
+| a pool of threads, one row each | 517 (32) | 465 (29) | 36,300 (35) |
+| `pread` in a new thread a row | 412 (26) | 397 (25) | 36,058 (35) |
+
+**What this shows:**
+- One after another, a token's 16 rows take about 2 ms, as inside the engine (2.5 ms).
+- Advice on all of them first, then reading, takes 0.37–0.39 ms: about 5 times faster. At
+  1,024 rows it is about 10 times faster.
+- Threads do no better than advice, and at prefill sizes they are worse.
+- The two kinds of advice are equal. `madvise` is in `memmap2` (`Mmap::advise_range`) and
+  works on Linux too.

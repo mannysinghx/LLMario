@@ -10,6 +10,23 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-15, design: hint each batch's table rows to the OS before reading them (owner:
+  "Yes, design it"); design only, recorded locally.**
+  - **Benchmark** (`docs/stage8-host/fault_bench.rs`, the real table, fresh random rows):
+    - one after another, 16 rows take 1.8-2.1 ms;
+    - with `madvise(MADV_WILLNEED)` on all of them first, 0.37-0.39 ms;
+    - at 1,024 rows, 115 ms against 11.1 ms;
+    - threads do no better.
+  - **Design:** `docs/STAGE8_ROW_ADVICE_DESIGN.md`.
+    - Hint the n-gram and embedding rows right after they are hashed (Metal `run_batch`, CPU
+      `execute_batch_into`), through memmap2's `advise_range`, with one shared `row_span`.
+    - No reordering, because profile mode runs the kernels during encoding.
+    - Warn once; turn off after 64 refusals in a row.
+    - A hidden `set_row_advice` switch and `row_advice` counters.
+    - Expected: new-text decode 2.5 ms to about 0.45 ms of row reads a step; a 201-token
+      prefill 467 ms to about 40 ms (estimates).
+  - **Next is the owner's choice:** implement it.
+
 - **2026-12-15, new text pays for cold n-gram rows at every step (owner: "Yes, run it");
   measured with temporary timers, since removed; no code changed; recorded locally.**
   - On new text the n-gram rows cost a median of 2.5 ms a step, in 267 of 269 steps. Decode
