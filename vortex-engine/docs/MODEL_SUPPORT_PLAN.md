@@ -1841,6 +1841,35 @@ Unverified.
 5. **Q8_0 shapes and `hc_down_inject`:** up to about 0.5 ms, unconfirmed.
 6. **Find the 2 ms of host time:** a CPU profile of a real-model run (Docker stopped).
 
+#### Stage 8: a design to run the shared expert beside the routed experts (2026-12-15, owner: "Yes, design it"); not implemented
+
+The design is `docs/STAGE8_MOE_OVERLAP_DESIGN.md`. In short:
+- `Pass::concurrent(|| …)` opens a concurrent encoder for a section of calls, and
+  `pass.barrier()` separates its levels. Outside a section every pass stays serial, as
+  today.
+- Each kernel declares which of its buffers it writes. The host checks every call in a
+  section against the others in its level, at encode time with no allocation, and in
+  release builds too. A clash is an `EngineError` naming both kernels, and a barrier goes in
+  so the bits stay the serial ones.
+- Two independent tests prove the declarations: one parses the shader source, one runs each
+  kernel on canary buffers.
+- The MoE block gets three levels:
+  {router, shared gate, shared up} | {route, `moe_shared_gate`, shared swiglu} |
+  {experts' gate and up, shared down}. Then the experts' swiglu, down and `moe_combine` run
+  serially.
+- An on/off switch (`set_concurrency`) lets one build be compared with itself, for bits and
+  for time.
+
+Measured on synthetic weights at Qwen4's shapes:
+- the layout saves about 42 µs a layer (about 173 → 130 µs; three alternating rounds);
+- the encoder switches cost nothing measurable;
+- a barrier on named buffers waits for everything earlier, so levels with full barriers are
+  the only useful schedule on this GPU.
+
+Expected on the real Qwen4: 1.0–1.7 ms of a step's 18.3 ms of GPU time, an estimate until
+measured. Bits must not change; the tests compare the concurrent order with the serial order
+bit for bit, and the real Qwen4 must give its 33 steps unchanged.
+
 ### Stage 9: more families
 
 Each family is a recipe over existing blocks plus whatever it adds. Each is tested on a tiny

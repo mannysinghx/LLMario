@@ -346,3 +346,251 @@ fn main() {
 ```text
 top_two over 248,320 logits: 0.65 ms (best of 50) 0
 ```
+
+## `zz_overlap`: a simulated MoE block, serial against concurrent stages (design input)
+
+These are the measurements behind the design "Stage 8: run the shared expert beside the routed
+experts" in MODEL_SUPPORT_PLAN.md. Paste it into `mod tests` of `metal/gpu.rs`, with its
+helpers, and run `cargo test --release -p engine-backend --lib
+metal::gpu::tests::zz_overlap -- --nocapture`.
+
+- It uses synthetic weights at Qwen4's shapes and one token. A router per layer makes the
+  picks differ; one set of experts and one shared expert are reused.
+- The output checksum of the last layer is the same in every variant.
+- The "S" lines test whether a barrier on named buffers waits only for calls that touch
+  those buffers. The "X" lines test what switching encoders costs.
+
+```rust
+    fn zz_conc_pass(gpu: &Gpu) -> Pass<'_> {
+        use objc2_metal::MTLDispatchType;
+        let commands = gpu.queue.commandBuffer().unwrap();
+        let encoder = commands.computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent).unwrap();
+        Pass { gpu, commands: RefCell::new(commands), encoder: RefCell::new(encoder), profiling: false, fault: RefCell::new(None) }
+    }
+
+    fn zz_barrier(pass: &Pass<'_>) {
+        pass.encoder.borrow().memoryBarrierWithScope(objc2_metal::MTLBarrierScope::Buffers);
+    }
+
+    fn zz_barrier_on(pass: &Pass<'_>, bufs: &[&Buf]) {
+        let list: Vec<NonNull<ProtocolObject<dyn objc2_metal::MTLResource>>> = bufs
+            .iter()
+            .map(|b| NonNull::from(ProtocolObject::<dyn objc2_metal::MTLResource>::from_ref(&*b.raw)))
+            .collect();
+        unsafe { pass.encoder.borrow().memoryBarrierWithResources_count(NonNull::new(list.as_ptr() as *mut _).unwrap(), list.len()) };
+    }
+
+    fn zz_fill(gpu: &Gpu, bytes: usize, seed: u64) -> Buf {
+        let b = gpu.alloc(bytes.next_multiple_of(16384)).unwrap();
+        let mut s = seed | 1;
+        for x in unsafe { b.view_mut::<u8>(bytes) }.iter_mut() { s ^= s << 13; s ^= s >> 7; s ^= s << 17; *x = (s >> 40) as u8 & 0x3f; }
+        b
+    }
+
+    #[test]
+    fn zz_overlap() {
+        use super::super::{gemv_shape, gemv_shared_bytes, GemvParams, MoeParams};
+        let gpu = Gpu::new().unwrap();
+        {
+            let a = gpu.alloc(64 << 20).unwrap(); let b = gpu.alloc(64 << 20).unwrap();
+            for _ in 0..40 { let pass = gpu.pass().unwrap(); for _ in 0..50 { pass.run(Kernel::Swiglu, &((16u32 << 20) as u32), &[(&a, 0), (&b, 0)], Grid::Threads(16 << 20, 1, 1)); } pass.finish().unwrap(); }
+        }
+        const H: usize = 2048; const E: usize = 256; const K: usize = 8; const F: usize = 512; const LAYERS: usize = 40;
+        let q8 = |c: usize| c / 32 * 34; let k4 = |c: usize| c / 256 * 144; let k6 = |c: usize| c / 256 * 210;
+        // Weights: a router per layer (so the picks differ), one set of experts and shared expert.
+        let routers: Vec<Buf> = (0..LAYERS).map(|l| {
+            let b = gpu.alloc(E * H * 4).unwrap();
+            let mut s = 77u64 + l as u64 * 1000;
+            for v in unsafe { b.view_mut::<f32>(E * H) }.iter_mut() { s ^= s << 13; s ^= s >> 7; s ^= s << 17; *v = ((s >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 0.1; }
+            b
+        }).collect();
+        let eg = zz_fill(&gpu, E * F * k4(H), 1); let eu = zz_fill(&gpu, E * F * k4(H), 2); let ed = zz_fill(&gpu, E * H * k6(F), 3);
+        let sg = zz_fill(&gpu, F * q8(H), 4); let su = zz_fill(&gpu, F * q8(H), 5); let sd = zz_fill(&gpu, H * q8(F), 6);
+        let vectors = gpu.alloc(H * 4).unwrap();
+        for (i, v) in unsafe { vectors.view_mut::<f32>(H) }.iter_mut().enumerate() { *v = ((i * 31) % 100) as f32 / 1000.0 - 0.05; }
+        let n = gpu.alloc(H * 4).unwrap();
+        for (i, v) in unsafe { n.view_mut::<f32>(H) }.iter_mut().enumerate() { *v = ((i * 7919) % 1000) as f32 / 1000.0 - 0.5; }
+        let probs = gpu.alloc(E * 4).unwrap(); let picks = gpu.alloc(64).unwrap(); let pw = gpu.alloc(64).unwrap();
+        let x_gate = gpu.alloc(K * F * 4).unwrap(); let x_up = gpu.alloc(K * F * 4).unwrap(); let x_out = gpu.alloc(K * H * 4).unwrap();
+        let s_gate = gpu.alloc(F * 4).unwrap(); let s_up = gpu.alloc(F * 4).unwrap(); let s_out = gpu.alloc(H * 4).unwrap();
+        let s_gates = gpu.alloc(64).unwrap(); let proj = gpu.alloc(H * 4).unwrap();
+        let moe = MoeParams { experts: E as u32, k: K as u32, tokens: 1, hidden: H as u32, normalize: 1, scale: 1.0, has_shared: 1, shared_gate_offset: 0 };
+        let gemv = |pass: &Pass<'_>, kernel: Kernel, w: &Buf, rows: usize, cols: usize, row_bytes: usize, x: &Buf, y: &Buf, tokens: usize, x_div: usize, stride: usize, indirect: bool| {
+            let (gr, th) = gemv_shape(cols, gpu.width(kernel), gpu.max_group(kernel).min(1024));
+            let p = GemvParams { weight_offset: 0, rows: rows as u32, cols: cols as u32, row_bytes: row_bytes as u32, tokens: tokens as u32, has_bias: 0, bias_offset: 0, group_rows: gr as u32, threads: th as u32, expert_stride: stride as u64, x_div: x_div as u32, indirect: indirect as u32 };
+            pass.run(kernel, &p, &[(w, 0), (x, 0), (y, 0), (&vectors, 0), (&picks, 0)], Grid::Shared(th, gemv_shared_bytes(gr, cols), rows.div_ceil(gr), tokens, 1));
+        };
+        let router = |pass: &Pass<'_>, l: usize| gemv(pass, Kernel::GemvF32, &routers[l], E, H, H * 4, &n, &probs, 1, 1, 0, false);
+        let route = |pass: &Pass<'_>| pass.run(Kernel::MoeRoute, &moe, &[(&probs, 0), (&picks, 0), (&pw, 0)], Grid::Groups(1, 1, 1));
+        let ex_gate = |pass: &Pass<'_>| gemv(pass, Kernel::GemvQ4K, &eg, F, H, k4(H), &n, &x_gate, K, K, F * k4(H), true);
+        let ex_up = |pass: &Pass<'_>| gemv(pass, Kernel::GemvQ4K, &eu, F, H, k4(H), &n, &x_up, K, K, F * k4(H), true);
+        let ex_swiglu = |pass: &Pass<'_>| pass.run(Kernel::Swiglu, &((K * F) as u32), &[(&x_gate, 0), (&x_up, 0)], Grid::Threads(K * F, 1, 1));
+        let ex_down = |pass: &Pass<'_>| gemv(pass, Kernel::GemvQ6K, &ed, H, F, k6(F), &x_gate, &x_out, K, 1, H * k6(F), true);
+        let sh_gate = |pass: &Pass<'_>| gemv(pass, Kernel::GemvQ8_0, &sg, F, H, q8(H), &n, &s_gate, 1, 1, 0, false);
+        let sh_up = |pass: &Pass<'_>| gemv(pass, Kernel::GemvQ8_0, &su, F, H, q8(H), &n, &s_up, 1, 1, 0, false);
+        let sh_swiglu = |pass: &Pass<'_>| pass.run(Kernel::Swiglu, &(F as u32), &[(&s_gate, 0), (&s_up, 0)], Grid::Threads(F, 1, 1));
+        let sh_down = |pass: &Pass<'_>| gemv(pass, Kernel::GemvQ8_0, &sd, H, F, q8(F), &s_gate, &s_out, 1, 1, 0, false);
+        let sh_gatev = |pass: &Pass<'_>| pass.run(Kernel::MoeSharedGate, &moe, &[(&n, 0), (&vectors, 0), (&s_gates, 0)], Grid::Groups(1, 1, 1));
+        let combine = |pass: &Pass<'_>| pass.run(Kernel::MoeCombine, &moe, &[(&x_out, 0), (&pw, 0), (&s_out, 0), (&s_gates, 0), (&proj, 0)], Grid::Threads(H, 1, 1));
+        fn timed<'g>(label: &str, proj: &Buf, f: &dyn Fn() -> Pass<'g>) -> f64 {
+            const LAYERS: usize = 40;
+            const H: usize = 2048;
+            let mut best = f64::MAX;
+            for _ in 0..3 { f().finish().unwrap(); }
+            let mut out = Vec::new();
+            for _ in 0..7 { let p = f(); best = best.min(p.finish().unwrap()); out = unsafe { proj.view::<u32>(H) }.to_vec(); }
+            let sum: u64 = out.iter().map(|&v| v as u64).sum();
+            eprintln!("OVL {label:44} {:8.3} ms for {LAYERS} layers = {:6.1} us a layer  (proj checksum {sum})", best * 1e3, best * 1e6 / LAYERS as f64);
+            best
+        }
+        // V0: today, a serial encoder in today's order.
+        timed("V0 serial, today's order", &proj, &|| {
+            let pass = gpu.pass().unwrap();
+            for l in 0..LAYERS { router(&pass, l); route(&pass); ex_gate(&pass); ex_up(&pass); ex_swiglu(&pass); ex_down(&pass); sh_gate(&pass); sh_up(&pass); sh_swiglu(&pass); sh_down(&pass); sh_gatev(&pass); combine(&pass); }
+            pass
+        });
+        // V1: concurrent encoder, a full barrier after every call: serial semantics, the barrier's cost.
+        timed("V1 concurrent, barrier after every call", &proj, &|| {
+            let pass = zz_conc_pass(&gpu);
+            for l in 0..LAYERS {
+                router(&pass, l); zz_barrier(&pass); route(&pass); zz_barrier(&pass); ex_gate(&pass); zz_barrier(&pass); ex_up(&pass); zz_barrier(&pass); ex_swiglu(&pass); zz_barrier(&pass); ex_down(&pass); zz_barrier(&pass);
+                sh_gate(&pass); zz_barrier(&pass); sh_up(&pass); zz_barrier(&pass); sh_swiglu(&pass); zz_barrier(&pass); sh_down(&pass); zz_barrier(&pass); sh_gatev(&pass); zz_barrier(&pass); combine(&pass); zz_barrier(&pass);
+            }
+            pass
+        });
+        // V2: concurrent, levels: everything whose inputs are ready runs together; full barriers between levels.
+        timed("V2 concurrent, levels (gate in level 0)", &proj, &|| {
+            let pass = zz_conc_pass(&gpu);
+            for l in 0..LAYERS {
+                router(&pass, l); sh_gate(&pass); sh_up(&pass); sh_gatev(&pass); zz_barrier(&pass);
+                route(&pass); sh_swiglu(&pass); zz_barrier(&pass);
+                ex_gate(&pass); ex_up(&pass); sh_down(&pass); zz_barrier(&pass);
+                ex_swiglu(&pass); zz_barrier(&pass);
+                ex_down(&pass); zz_barrier(&pass);
+                combine(&pass); zz_barrier(&pass);
+            }
+            pass
+        });
+        timed("V3 concurrent, levels (gate beside route)", &proj, &|| {
+            let pass = zz_conc_pass(&gpu);
+            for l in 0..LAYERS {
+                router(&pass, l); sh_gate(&pass); sh_up(&pass); zz_barrier(&pass);
+                route(&pass); sh_gatev(&pass); sh_swiglu(&pass); zz_barrier(&pass);
+                ex_gate(&pass); ex_up(&pass); sh_down(&pass); zz_barrier(&pass);
+                ex_swiglu(&pass); zz_barrier(&pass);
+                ex_down(&pass); zz_barrier(&pass);
+                combine(&pass); zz_barrier(&pass);
+            }
+            pass
+        });
+        // V4: concurrent, levels only for the routed chain's pairs (gate/up), shared branch serial as today: what pairing alone gives.
+        timed("V4 concurrent, only pairs (gate|up) together", &proj, &|| {
+            let pass = zz_conc_pass(&gpu);
+            for l in 0..LAYERS {
+                router(&pass, l); zz_barrier(&pass); route(&pass); zz_barrier(&pass); ex_gate(&pass); ex_up(&pass); zz_barrier(&pass); ex_swiglu(&pass); zz_barrier(&pass); ex_down(&pass); zz_barrier(&pass);
+                sh_gate(&pass); sh_up(&pass); zz_barrier(&pass); sh_swiglu(&pass); zz_barrier(&pass); sh_down(&pass); zz_barrier(&pass); sh_gatev(&pass); zz_barrier(&pass); combine(&pass); zz_barrier(&pass);
+            }
+            pass
+        });
+        // V5: serial encoder, the shared gate moved next to the route (stand-in for fusing it into the route's dispatch: measured as both in one concurrent level, rest serial).
+        timed("V5 concurrent, only route|shared-gate together", &proj, &|| {
+            let pass = zz_conc_pass(&gpu);
+            for l in 0..LAYERS {
+                router(&pass, l); zz_barrier(&pass); route(&pass); sh_gatev(&pass); zz_barrier(&pass); ex_gate(&pass); zz_barrier(&pass); ex_up(&pass); zz_barrier(&pass); ex_swiglu(&pass); zz_barrier(&pass); ex_down(&pass); zz_barrier(&pass);
+                sh_gate(&pass); zz_barrier(&pass); sh_up(&pass); zz_barrier(&pass); sh_swiglu(&pass); zz_barrier(&pass); sh_down(&pass); zz_barrier(&pass); combine(&pass); zz_barrier(&pass);
+            }
+            pass
+        });
+        // Is a barrier on named buffers selective? A long call on other buffers, then a chain of 30 dependent tiny calls with barriers on the chain's buffers only.
+        let head = zz_fill(&gpu, 248320 * k6(H), 9); let head_out = gpu.alloc(248320 * 4).unwrap();
+        let chain_a = gpu.alloc(16384).unwrap(); let chain_b = gpu.alloc(16384).unwrap();
+        let long = |pass: &Pass<'_>| gemv(pass, Kernel::GemvQ6K, &head, 248320, H, k6(H), &n, &head_out, 1, 1, 0, false);
+        let tiny = |pass: &Pass<'_>| pass.run(Kernel::Swiglu, &1024u32, &[(&chain_a, 0), (&chain_b, 0)], Grid::Threads(1024, 1, 1));
+        let long_alone = timed("S0 the long call alone (x4)", &proj, &|| { let p = zz_conc_pass(&gpu); for _ in 0..4 { long(&p); zz_barrier(&p); } p });
+        let chain_alone = timed("S1 the chain alone (x4)", &proj, &|| { let p = zz_conc_pass(&gpu); for _ in 0..4 { for _ in 0..30 { tiny(&p); zz_barrier_on(&p, &[&chain_a, &chain_b]); } zz_barrier(&p); } p });
+        let mixed_res = timed("S2 long, then chain with resource barriers (x4)", &proj, &|| { let p = zz_conc_pass(&gpu); for _ in 0..4 { long(&p); for _ in 0..30 { tiny(&p); zz_barrier_on(&p, &[&chain_a, &chain_b]); } zz_barrier(&p); } p });
+        let mixed_full = timed("S3 long, then chain with full barriers (x4)", &proj, &|| { let p = zz_conc_pass(&gpu); for _ in 0..4 { long(&p); for _ in 0..30 { tiny(&p); zz_barrier(&p); } zz_barrier(&p); } p });
+        eprintln!("SEL long {:.3} chain {:.3} | resource barriers {:.3} (max {:.3}, sum {:.3}) | full barriers {:.3}", long_alone * 1e3, chain_alone * 1e3, mixed_res * 1e3, long_alone.max(chain_alone) * 1e3, (long_alone + chain_alone) * 1e3, mixed_full * 1e3);
+        // Encoder switch cost: 40 x (end serial, new concurrent, end, new serial) around 12 tiny calls.
+        let switch = |pass: &Pass<'_>, concurrent: bool| {
+            use objc2_metal::MTLDispatchType;
+            pass.encoder.borrow().endEncoding();
+            let e = if concurrent { pass.commands.borrow().computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent) } else { pass.commands.borrow().computeCommandEncoder() }.unwrap();
+            *pass.encoder.borrow_mut() = e;
+        };
+        timed("X0 480 tiny calls, one serial encoder", &proj, &|| { let p = gpu.pass().unwrap(); for _ in 0..480 { tiny(&p); } p });
+        timed("X1 the same, 80 encoder switches", &proj, &|| { let p = gpu.pass().unwrap(); for _ in 0..40 { for _ in 0..6 { tiny(&p); } switch(&p, true); for _ in 0..6 { tiny(&p); } switch(&p, false); } p });
+    }
+```
+
+```text
+OVL V0 serial, today's order                        6.403 ms for 40 layers =  160.1 us a layer  (proj checksum 4180508380762)
+OVL V1 concurrent, barrier after every call         6.466 ms for 40 layers =  161.7 us a layer  (proj checksum 4180508380762)
+OVL V2 concurrent, levels (gate in level 0)         5.290 ms for 40 layers =  132.3 us a layer  (proj checksum 4180508380762)
+OVL V3 concurrent, levels (gate beside route)       4.829 ms for 40 layers =  120.7 us a layer  (proj checksum 4180508380762)
+OVL V4 concurrent, only pairs (gate|up) together    6.148 ms for 40 layers =  153.7 us a layer  (proj checksum 4180508380762)
+OVL V5 concurrent, only route|shared-gate together    5.676 ms for 40 layers =  141.9 us a layer  (proj checksum 4180508380762)
+OVL S0 the long call alone (x4)                     5.782 ms for 40 layers =  144.5 us a layer  (proj checksum 4180508380762)
+OVL S1 the chain alone (x4)                         0.172 ms for 40 layers =    4.3 us a layer  (proj checksum 4180508380762)
+OVL S2 long, then chain with resource barriers (x4)    5.923 ms for 40 layers =  148.1 us a layer  (proj checksum 4180508380762)
+OVL S3 long, then chain with full barriers (x4)     5.921 ms for 40 layers =  148.0 us a layer  (proj checksum 4180508380762)
+SEL long 5.782 chain 0.172 | resource barriers 5.923 (max 5.782, sum 5.954) | full barriers 5.921
+OVL X0 480 tiny calls, one serial encoder           0.563 ms for 40 layers =   14.1 us a layer  (proj checksum 4180508380762)
+OVL X1 the same, 80 encoder switches                0.515 ms for 40 layers =   12.9 us a layer  (proj checksum 4180508380762)
+```
+
+### `zz_overlap` again, with the design's layout (V6)
+
+V6 is the layout in `docs/STAGE8_MOE_OVERLAP_DESIGN.md`: a concurrent encoder for the first
+three levels, then a serial one for the last three calls. Each round measures V0, V3 and V6
+in turn. Add this block to `zz_overlap` before `// V4`:
+
+```rust
+        let switch2 = |pass: &Pass<'_>, concurrent: bool| {
+            use objc2_metal::MTLDispatchType;
+            pass.encoder.borrow().endEncoding();
+            let e = if concurrent { pass.commands.borrow().computeCommandEncoderWithDispatchType(MTLDispatchType::Concurrent) } else { pass.commands.borrow().computeCommandEncoder() }.unwrap();
+            *pass.encoder.borrow_mut() = e;
+        };
+        for round in 0..3 {
+            timed(&format!("R{round} V0 serial, today's order"), &proj, &|| {
+                let pass = gpu.pass().unwrap();
+                for l in 0..LAYERS { router(&pass, l); route(&pass); ex_gate(&pass); ex_up(&pass); ex_swiglu(&pass); ex_down(&pass); sh_gate(&pass); sh_up(&pass); sh_swiglu(&pass); sh_down(&pass); sh_gatev(&pass); combine(&pass); }
+                pass
+            });
+            timed(&format!("R{round} V3 one concurrent encoder"), &proj, &|| {
+                let pass = zz_conc_pass(&gpu);
+                for l in 0..LAYERS {
+                    router(&pass, l); sh_gate(&pass); sh_up(&pass); zz_barrier(&pass);
+                    route(&pass); sh_gatev(&pass); sh_swiglu(&pass); zz_barrier(&pass);
+                    ex_gate(&pass); ex_up(&pass); sh_down(&pass); zz_barrier(&pass);
+                    ex_swiglu(&pass); zz_barrier(&pass); ex_down(&pass); zz_barrier(&pass); combine(&pass); zz_barrier(&pass);
+                }
+                pass
+            });
+            timed(&format!("R{round} V6 design: section of 3 levels, serial tail"), &proj, &|| {
+                let pass = gpu.pass().unwrap();
+                for l in 0..LAYERS {
+                    switch2(&pass, true);
+                    router(&pass, l); sh_gate(&pass); sh_up(&pass); zz_barrier(&pass);
+                    route(&pass); sh_gatev(&pass); sh_swiglu(&pass); zz_barrier(&pass);
+                    ex_gate(&pass); ex_up(&pass); sh_down(&pass);
+                    switch2(&pass, false);
+                    ex_swiglu(&pass); ex_down(&pass); combine(&pass);
+                }
+                pass
+            });
+        }
+```
+
+```text
+OVL R0 V0 serial, today's order                     6.975 ms for 40 layers =  174.4 us a layer  (proj checksum 4180508380762)
+OVL R0 V3 one concurrent encoder                    5.184 ms for 40 layers =  129.6 us a layer  (proj checksum 4180508380762)
+OVL R0 V6 design: section of 3 levels, serial tail    5.273 ms for 40 layers =  131.8 us a layer  (proj checksum 4180508380762)
+OVL R1 V0 serial, today's order                     6.936 ms for 40 layers =  173.4 us a layer  (proj checksum 4180508380762)
+OVL R1 V3 one concurrent encoder                    5.248 ms for 40 layers =  131.2 us a layer  (proj checksum 4180508380762)
+OVL R1 V6 design: section of 3 levels, serial tail    5.138 ms for 40 layers =  128.5 us a layer  (proj checksum 4180508380762)
+OVL R2 V0 serial, today's order                     6.916 ms for 40 layers =  172.9 us a layer  (proj checksum 4180508380762)
+OVL R2 V3 one concurrent encoder                    5.325 ms for 40 layers =  133.1 us a layer  (proj checksum 4180508380762)
+OVL R2 V6 design: section of 3 levels, serial tail    5.272 ms for 40 layers =  131.8 us a layer  (proj checksum 4180508380762)
+```

@@ -10,6 +10,17 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-15, design: run the shared expert beside the routed experts (owner: "Yes,
+  design it"); not implemented; the design committed locally.**
+  - `docs/STAGE8_MOE_OVERLAP_DESIGN.md`:
+    - checked concurrent sections in `Pass`, with levels and barriers;
+    - each kernel's write set, proved by a shader-source parse and canary runs;
+    - three levels in the MoE block;
+    - an on/off switch for comparing one build with itself.
+  - Measured (synthetic, Qwen4 shapes): about 42 µs a layer saved; encoder switches free;
+    barriers on named buffers not selective.
+  - **Waiting for the owner:** whether to implement it.
+
 - **2026-12-15, where a step's time goes (owner: "Profile step time"); measured, no code
   changed; the record committed locally, not pushed.**
   - Of the 18.3 ms of GPU time a step (estimates; the method's limits are written down):
