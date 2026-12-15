@@ -1612,7 +1612,17 @@ a call. It computes sigmoid(gate · x) per token as one fma chain in column orde
   - its "cancelling", subnormal and zero inputs gave gates of exactly 0, 0.5 or 1, so they
     could not tell one order of the sum from another;
   - one assertion could not fail.
-- Not yet run on the real file. It saves about 0.12 ms per MoE layer, about 5 ms a step.
+- **On the real Qwen4** (2026-12-15 08:12 to 08:13, owner: "Yes, run it"; Docker stopped,
+  swap flat at 3,807 MB): the 2,000-token prompt of stage 7 part E, then its 32 steps.
+  - All 33 step lines are identical to part E's Metal run, with profile mode off and on.
+  - Steps: 1.34 s → 1.23 s for 32 (about 24 → 26 tokens a second); their GPU time 1.23 s →
+    1.11 s. The prompt is unchanged (31.8 s, GPU 18.9 s). Footprint 544 MiB.
+  - Profiled, `moe_shared_gate` fell from 0.193 s to 0.047 s over the 32 steps (12.3% →
+    3.5%), 37 µs a call.
+  - A step's GPU time now goes to the matrix-vector products: Q8_0 41.3%, Q6_K 15.9%, Q4_K
+    10.7%, Q5_K 10.5%.
+  - Since part A, decode went from 2.15 s to 1.23 s for 32 steps: about 15 → 26 tokens a
+    second. llama.cpp gives 73.6 on this file.
 
 ### Stage 9: more families
 

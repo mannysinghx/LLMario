@@ -17,8 +17,11 @@ existing engine under `crates/engine/`; two files were ported from it by copying
     MODEL_SUPPORT_PLAN.md, "Stage 8: a faster `moe_shared_gate`".
   - Checks: workspace 437 passed, 0 failed; zero allocations; mutations M331 to M336
     caught; the review's two findings (both in the test) fixed.
-  - **Waiting for the owner:** a real-Qwen4 run (Docker stopped); part B; pushing (both
-    local CI scripts first).
+  - **Real Qwen4** (owner: "Yes, run it"; Docker stopped, then restarted with both
+    containers up): the 33 steps identical to part E's; 32 steps 1.34 s → 1.23 s (about
+    26 tokens a second; 15 at part A). The matrix-vector products are now 78% of a step.
+  - **Waiting for the owner:** the next step (the matrix-vector products, or part B);
+    pushing (both local CI scripts first).
 
 - **2026-12-15, a faster `moe_route` (owner: "Yes, moe_route first"); committed locally on
   `claude/vortex-stage8`, not pushed.**
