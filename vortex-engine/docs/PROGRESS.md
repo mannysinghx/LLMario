@@ -16,17 +16,17 @@ written by 2026-12-12; where they disagree with this section, this section is ri
 
 ### 1. Where it stopped
 
-- **Branch `claude/vortex-stage8`. HEAD is the commit that adds this section and
-  `docs/real-qwen4/` (its parent is 4ee9bf1). The working tree is clean after it.**
+- **Branch `claude/vortex-stage8`. Pushed to GitHub at 1c052e3 (2026-12-15 15:34 PST), after
+  both local CI scripts passed on it (engine macOS 488/0/48, Linux 424/0/50; repository all
+  pass). One local commit after it records the push (docs only, not pushed). The working tree
+  is clean.**
   - On this Mac the branch is checked out in the worktree
     `/Volumes/ARGUS5/PROJECTS/LLMario/.claude/worktrees/kind-easley-68624b`. The main checkout
     `/Volumes/ARGUS5/PROJECTS/LLMario` stays on `main`.
-  - On GitHub it is at c44f2bf, pushed 2026-12-15 14:05 PST after both local CI scripts passed.
-  - **Five local commits are not pushed:** dfba3ed, 18c52b9, e811531, 4ee9bf1, and the commit
-    that adds this section. All of them are documents and measurement inputs only; no engine
-    code changed after c44f2bf.
+  - No engine code changed after c44f2bf; everything since is documents and measurement
+    inputs. Another machine that fetches the branch has everything except the push record.
   - To confirm on resuming: `git fetch origin && git rev-parse origin/claude/vortex-stage8`
-    (expect c44f2bf, or the latest push in `docs/OPS_LOG.md`), and
+    (expect 1c052e3, or the latest push in `docs/OPS_LOG.md`), and
     `pgrep -fl 'real_logits|vortex|swap-guard'` (expect nothing).
 - **It is the tip of one straight line of branches.** Every other `claude/vortex-*` branch,
   local or on GitHub, is an ancestor of it:
@@ -37,8 +37,8 @@ written by 2026-12-12; where they disagree with this section, this section is ri
   - `vortex-stage8`.
   - Each older local branch also has 1 to 4 record-only commits that its GitHub copy lacks;
     `claude/vortex-stage8` carries all of them.
-- **Nothing is in `main`.** `origin/main` (9664ee1) is an ancestor; stage 8 is 131 commits
-  ahead (with the commit that adds this section) and 0 behind. Whether to open a pull request
+- **Nothing is in `main`.** `origin/main` (9664ee1) is an ancestor; stage 8 is 132 commits
+  ahead (with the push record) and 0 behind. Whether to open a pull request
   into `main` is the owner's call; none is open.
   - `main` has no `vortex-engine/`, and its `docs/PROGRESS.md` still names the oldest vortex
     branch. Start from `claude/vortex-stage8`, not from `main`.
@@ -161,7 +161,8 @@ Newest first.
      drops them), and per-step timers, which are not in git: rewrite them from the method
      lists in STAGE8_STEP_MEASUREMENTS.md ("Where the host's time…" and "Whether new text
      keeps paying…"), keep a copy of the untouched file, and restore it before committing.
-2. **Push** the local commits above. Both local CI scripts must pass on the new head first.
+2. **Push** any later local commits (now only the push record). Both local CI scripts must
+   pass on the new head first.
 3. **Other unapproved levers:**
    - the step-time candidates in MODEL_SUPPORT_PLAN.md "Where a step's time goes": the
      `moe_shared_gate` chunked order (changes bits), the `delta_rule` state layout, the output
@@ -344,6 +345,12 @@ others if they changed), add a dated entry to the log below, and commit.
 ## Log, newest first
 
 Each entry is one stopping point, as it was written then.
+
+- **2026-12-15 15:34, pushed `claude/vortex-stage8` c44f2bf..1c052e3 (owner: "Yes, CI then
+  push").** Local CI passed on 1c052e3: engine macOS 488 passed / 0 failed / 48 ignored, Linux
+  424 / 0 / 50; repository all jobs pass. Five commits, all documents and measurement inputs:
+  the host-time and cold-row records, the row-advice design, the "Start here" section and
+  `docs/real-qwen4/`. Logged in OPS_LOG.
 
 - **2026-12-15, design: hint each batch's table rows to the OS before reading them (owner:
   "Yes, design it"); design only, recorded locally.**
