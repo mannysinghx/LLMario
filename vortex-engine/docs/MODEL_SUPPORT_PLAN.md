@@ -1238,6 +1238,166 @@ refuses every block below by name (part F); Metal refuses none of them.
 - **Speculation.** Speculation with Qwen4's own MTP head.
 - **Benchmarks.** Against llama.cpp on the same machine.
 
+#### Stage 8 outline (2026-12-15, for the owner's approval; no code yet)
+
+Owner: "Write the stage 8 outline". It would go on a new branch, `claude/vortex-stage8`, made
+from the commit that records this outline.
+
+**Where it stands** (stage 7 part E, the real Qwen4 on this M4 Max, both engines on Metal):
+
+| | vortex | llama.cpp b13132 |
+|---|---:|---:|
+| Prefill, 2,000 tokens | 62 t/s | 1,216 t/s |
+| Decode | about 15 t/s | 74 t/s |
+| Memory the run needs free | about 36 GB (the whole file) | not measured |
+
+**What the real file holds** (from `vortex inspect --tensors`, header only):
+- **Routed experts: 21.4 GB.** 40 layers of 256 experts. One expert (gate, up and down) is
+  1.9 to 2.3 MB. A token uses 8 per layer, about 0.7 GB of expert weights a token.
+- **The two lookup tables: 11.8 GB** (`token_embd` and the PLE table, IQ4_NL). Each token
+  reads a few rows on the host.
+- **Everything else the GPU multiplies: 2.4 GB** (attention, delta net, shared experts,
+  hyper-connections, norms, and the 0.4 GB output matrix).
+- **Layer 40, the MTP block: 0.6 GB,** never run today.
+
+**What the code does today** (read from `metal/mod.rs`, `metal/gpu.rs`,
+`shaders/metal/qwen4.metal`):
+- **One command buffer per batch** and one wait. The time is in the kernels, not in round
+  trips to the host.
+- **Experts are multiplied one (token, choice) row at a time.** `gemv_experts` runs a
+  matrix-vector product for each of the batch's `tokens × 8` rows. Each row reads its
+  expert's weights again, so a 512-token chunk reads about 4,096 expert slices
+  (about 8.6 GB) per layer, where grouping rows by expert would read each slice it uses once.
+  This is the likely main cost of prefill (unverified until part A measures it).
+- **The delta rule runs one threadgroup per value head,** a thread per row of the head's
+  state, and walks the tokens one after another. Each token reads and writes the whole state
+  in device memory, twice. Neighbouring threads touch addresses a row apart (128 floats), so
+  their loads are not combined. Likely a large cost in both prefill and decode (unverified).
+- **Each file of the set is one GPU buffer,** tables and all. Stage 7 part E's stop suggests
+  macOS keeps a bound buffer resident in full (unverified). If so, the 11.8 GB of tables and
+  the 0.6 GB MTP layer are held in memory for no kernel.
+- **Kernels run one after another.** The encoder is serial, and a decode token is about
+  1,000 small kernel calls.
+
+**A. Measure first (no change in output).**
+- **A kernel profile.** A test-only mode runs every kernel call in its own command buffer
+  and adds the GPU time up by kernel kind. It runs on Qwen2.5-0.5B and on the tiny Qwen4,
+  then on the real file for one short and one 2,000-token prompt.
+- **What memory a run holds.** Wired and resident memory (`vm_stat`, `/usr/bin/footprint`)
+  before and during a run, for vortex and for llama.cpp.
+- **Settle the residency question:** a test that binds a large buffer no kernel reads, and
+  checks whether wired memory grows by its size.
+- **Done when** a table says where a prefill and a decode step spend their time, and
+  whether bound buffers are held whole. The rest of this outline is re-ordered by that table.
+
+**B. Prefill speed.**
+- **Experts grouped by expert.** The router's picks are counted and sorted by expert on the
+  GPU, in a fixed order. Then one tiled matrix product per expert runs over its tokens,
+  reading the expert's weights once per tile.
+  - A token's sums keep their order, so its bits do not depend on the batch. The gemv and
+    gemm families already give the same bits (stage 7 part A).
+- **A faster delta rule that keeps the bits:**
+  - the state laid out so neighbouring threads read neighbouring floats;
+  - each row held in registers across the batch's tokens, read once and written once;
+  - the gated norm moved to its own kernel, so a head's rows can be split over several
+    threadgroups.
+- **A chunked delta rule (the stage 8 note).** This is the form fast prefill usually takes.
+  But it adds in a different order from the one-token rule used at decode, so a token
+  prefilled and the same token decoded would differ in their last bits. Today they are
+  equal. **The owner decides** whether that is acceptable within the Gate 3 bar. I recommend
+  trying the bit-keeping kernel first and measuring.
+- **Matrix tiles on Apple's SIMD-group matrix instructions** (part of the Metal language), if
+  part A shows the dense matrices matter.
+
+**C. Decode speed.**
+- **Fewer, larger kernel calls:**
+  - gate and up read in one kernel;
+  - SwiGLU and the residual add done at the end of the product that feeds them;
+  - norms fused where they feed one product.
+- **Independent calls run side by side.** A concurrent encoder with explicit barriers, for
+  example the query, key and value products, or the shared and routed experts.
+- **The delta rule from B,** which decode uses once per token per layer.
+
+**D. Memory: weights resident by use, toward ≤16 GB.**
+1. **Bind only what kernels read.** GPU buffers cover the ranges the matrices are in, not the
+   host-read tables or the MTP layer. If part A shows bound buffers are held whole, this
+   alone takes the run from 36 GB to about 24 GB, with no change in output.
+2. **An expert cache.**
+   - **Slots:** a fixed GPU buffer of expert slots, its size set by an option (for example
+     `--expert-cache-gb`). Everything else stays resident: about 2.4 GB plus the KV pool and
+     the state slots.
+   - **Per MoE layer:**
+     - the router runs on the GPU, and the command buffer ends there;
+     - the host reads the picks and loads the missing experts into free slots, through
+       engine-kv's `F_NOCACHE` read pool (4 KiB-aligned reads), evicting the least recently
+       used and never a slot the batch uses;
+     - the next command buffer multiplies through a table of slots.
+   - **The price:** 40 waits per batch instead of one, and SSD reads on misses. A token that
+     missed every expert would read about 0.7 GB, about 0.1 s at 6 GB/s. The hit rate decides
+     the speed, so part D reports it.
+   - **Not silent:** a cache too small for one batch's experts is an error that names the
+     size it needs, not a slow fallback.
+   - **The CPU backend** maps the file. Its pages are clean and macOS can drop them, so it
+     may need no cache. Part A's memory measure says whether it does.
+3. **Done when** the real Qwen4 runs on Metal with at most 16 GB resident in all, with the
+   same tokens as today. Its speed and hit rate are reported at several cache sizes.
+
+**E. Prefix reuse for recurrent models.** Today prefix sharing is off for Qwen4: its
+delta-net state cannot be resumed from cached KV blocks.
+- **Snapshots** of the state are stored at chosen boundaries and kept in the KV tiers.
+- **The cost:** a snapshot is 63 MiB, so one per 16-token block is too many. I suggest one at
+  the end of each shared prefix the scheduler sees, as with a system prompt. **The owner
+  decides** the rule.
+- **Done when** Gate 4's test (8 streams sharing a 4k system prompt) passes on the tiny Qwen4,
+  with prefix hits, and outputs equal to runs without sharing.
+
+**F. Speculation with the MTP layer.**
+- **Layer 40 drafts tokens.** The n-gram speculation's rollback already exists for KV.
+- **Recurrent state cannot be rolled back,** so a draft step keeps a copy of the state to
+  return to.
+- This is the largest risk to the bits rule, so it comes last.
+
+**G. Benchmarks.**
+- **Same machine, two engines:** vortex against llama.cpp b13132, on CPU and Metal, with
+  Qwen2.5-0.5B and the real Qwen4.
+- **What is measured:**
+  - prefill at 512, 2,000 and 8,000 tokens;
+  - decode;
+  - footprint and wired memory;
+  - 8 concurrent streams (the engine's multi-agent mission).
+- A check of the Mac before each run, as before. The real file needs Docker stopped, on the
+  owner's word each time.
+
+**Checks for every part:**
+- fmt, clippy (Rust 1.100.1) and the workspace tests;
+- the 160-case logits recording, bit for bit;
+- a token's bits independent of its batch, on every new kernel;
+- the zero-allocation tests (the expert cache allocates only at start);
+- mutations for each new kernel;
+- the stage 7 real-file runs repeated (three short and three long prompts), with the same
+  tokens as stage 7 part E;
+- Qwen2.5-0.5B's speed against the stage 7 binary, so nothing regresses.
+
+**Out of scope:** Vulkan (stage 7 part F); new families (stage 9); features (stage 10).
+
+**Proposed order:** A, then D1 (cheap, and it may halve the memory), then B and C (the
+largest gap), then D2, G, E and F. Approval in steps, as in stage 7:
+1. A and D1;
+2. B and C;
+3. D2 and G;
+4. E and F.
+
+Each real-file run needs Docker stopped and the owner's word. Nothing is pushed without
+both local CI scripts and the owner's word.
+
+**Decisions for the owner:**
+1. The order: the one above, or memory (D) before speed (B, C).
+2. Whether a chunked delta rule may make a prefilled token differ in its last bits from the
+   same token decoded (B).
+3. Speed targets. I suggest, on the real Qwen4 on Metal, prefill within 2 times and decode
+   within 1.5 times of llama.cpp.
+4. The snapshot rule for prefix reuse (E).
+
 ### Stage 9: more families
 
 Each family is a recipe over existing blocks plus whatever it adds. Each is tested on a tiny
@@ -1281,7 +1441,7 @@ mission (specification §1).
    word.
 4. **Real-model runs in stage 5.** Each one loads 36 GB, and I ask before each.
 5. **Which families come after Qwen4** (stage 9), and the downloads they need.
-6. **Stage 8 order:** memory first (≤16 GB) or speed first.
+6. **Stage 8 order:** memory first (≤16 GB) or speed first. Proposed in the stage 8 outline.
 7. **Benchmarks against Ollama.** They mean starting or using the Ollama service on this Mac
    (by default it listens on port 11434). I ask before each such run, and I do not stop or
    reconfigure an Ollama instance that is already running.

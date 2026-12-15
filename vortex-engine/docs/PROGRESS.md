@@ -10,6 +10,14 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-15, stage 8 outline written (owner: "Write the stage 8 outline"); no code.**
+  - In MODEL_SUPPORT_PLAN.md, "Stage 8 outline": parts A (measure), B (prefill), C (decode),
+    D (memory: bind only what kernels read, then an expert cache, toward ≤16 GB), E (prefix
+    reuse for recurrent models), F (MTP speculation), G (benchmarks).
+  - Grounded in the code and the real file's header (experts 21.4 GB, tables 11.8 GB, the
+    rest 2.4 GB). Its cost estimates are marked unverified until part A measures them.
+  - **Waiting for the owner:** approval of A and D1, and the four decisions listed there.
+
 - **2026-12-15, stage 7 parts A to E pushed (owner: "Yes, CI then push").**
   - Pushed 0c50df8 to the new branch `claude/vortex-stage7-gpu` (no force). It carries the
     stage 6 record commit f25907a and every stage 7 commit up to the Docker restart.
