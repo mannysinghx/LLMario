@@ -20,8 +20,15 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   - The real Qwen4 (10:02, Docker stopped and started again): 33 steps identical;
     32 steps 1.23 → 0.69 s (26 → 46 tokens/s), the prompt's GPU time 18.9 → 8.5 s, wired
     memory the same, swap flat.
-  - **Waiting for the owner:** the push (both local CI scripts first); what to speed up
-    next (the Q8_0 products, `delta_rule`, the prompt's 12 s outside the GPU).
+  - **Pushed** (owner: "Yes, run and push"): GitHub's `claude/vortex-stage8` is at
+    7bcc86a. Local CI passed on it: engine macOS 477 passed, Linux 424 passed; the
+    repository's jobs all pass. The first CI run (on d9736a6) failed on two things from
+    part A, fixed in 7bcc86a: `real_logits.rs` had parameters unused on Linux, and the
+    Vulkan device step ran the Metal residency test, which needs VORTEX_RESIDENCY_DIR (now
+    skipped there and run by hand).
+  - This entry and the push's log line are committed locally after the push; not pushed.
+  - **Waiting for the owner:** what to speed up next (the Q8_0 products, `delta_rule`, the
+    prompt's 12 s outside the GPU); whether to open a pull request into main.
   - Details: MODEL_SUPPORT_PLAN.md, "Stage 8: why the Q8_0 matrix-vector kernel".
 
 - **2026-12-15, the Q8_0 profile (owner: "Yes, profile Q8_0"); measured, no code changed;
