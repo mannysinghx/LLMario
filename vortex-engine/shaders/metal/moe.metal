@@ -147,24 +147,65 @@ kernel void moe_route(
     }
 }
 
-// sigmoid(gate . x) per token: one thread per token, the dot product in column order.
+// Columns of x and of the gate vector held in threadgroup memory at a time (8 KiB).
+#define GATE_CHUNK 1024
+
+// sigmoid(gate . x) per token, one SIMD group per token (stage 8). The dot product is the same
+// fma chain, in column order, as the one-thread kernel it replaced (kept in
+// crates/engine-backend/src/metal/moe_shared_gate_serial.metal, which a test runs against this
+// one), so the gate has the same bits. The chain stays serial; what changed is the reading:
+//   - the lanes copy GATE_CHUNK columns of x and of the gate vector into threadgroup memory,
+//     side by side;
+//   - lane 0 runs the chain over them, reading 16 columns into registers before their 16
+//     steps, so no step waits on a read.
+// Faster for one token (a step: 2,048 columns, 151 -> 29 us) and for 512 (131 -> 52 us).
 kernel void moe_shared_gate(
     constant MoeParams &p [[buffer(0)]],
     device const float *x [[buffer(1)]],
     device const float *vectors [[buffer(2)]],
     device float *gates [[buffer(3)]],
-    uint id [[thread_position_in_grid]])
+    uint token [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint width [[threads_per_simdgroup]])
 {
-    if (id >= p.tokens) {
+    if (token >= p.tokens) {
         return;
     }
-    device const float *xt = x + ulong(id) * p.hidden;
+    device const float *xt = x + ulong(token) * p.hidden;
     device const float *g = vectors + p.shared_gate_offset;
+    threadgroup float sg[GATE_CHUNK];
+    threadgroup float sx[GATE_CHUNK];
     float dot = 0.0f;
-    for (uint i = 0; i < p.hidden; i++) {
-        dot = fma(g[i], xt[i], dot);
+    for (uint base = 0; base < p.hidden; base += GATE_CHUNK) {
+        const uint n = min(uint(GATE_CHUNK), p.hidden - base);
+        for (uint i = lane; i < n; i += width) {
+            sg[i] = g[base + i];
+            sx[i] = xt[base + i];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (lane == 0u) {
+            uint i = 0;
+            for (; i + 16u <= n; i += 16u) {
+                // Read first, then add: the same steps, in the same order.
+                float gv[16];
+                float xv[16];
+                for (uint u = 0; u < 16u; u++) {
+                    gv[u] = sg[i + u];
+                    xv[u] = sx[i + u];
+                }
+                for (uint u = 0; u < 16u; u++) {
+                    dot = fma(gv[u], xv[u], dot);
+                }
+            }
+            for (; i < n; i++) {
+                dot = fma(sg[i], sx[i], dot);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    gates[id] = 1.0f / (1.0f + exp(-dot));
+    if (lane == 0u) {
+        gates[token] = 1.0f / (1.0f + exp(-dot));
+    }
 }
 
 // out[t] = sum_j w[t][j] * expert_out[t * k + j] (+ gate[t] * shared[t]). One thread per

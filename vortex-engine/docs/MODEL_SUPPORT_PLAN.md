@@ -1569,6 +1569,51 @@ Part A found that `moe_route` took 40% of a step's GPU time on the real Qwen4: 0
   GPU gives 0 below it, and the test's comment says so.
 - `moe_shared_gate` (7.7% of a step) has the same one-thread shape. It was not changed.
 
+#### Stage 8: a faster `moe_shared_gate` (2026-12-15, owner: "Yes, do it")
+
+After the new `moe_route`, `moe_shared_gate` took 12.3% of a step on the real Qwen4: 151 µs
+a call. It computes sigmoid(gate · x) per token as one fma chain in column order.
+
+- **The bits forbid a parallel sum:** a chain of fmas has no reordering that gives the same
+  bits. So the chain stays serial and only the reading changes.
+  - One SIMD group per token copies up to 1,024 columns of x and of the gate vector into
+    threadgroup memory, side by side.
+  - Lane 0 then runs the same chain, reading 16 columns into registers before their 16
+    steps, so no step waits on a read.
+- **Steps tried** (GPU time a call for 2,048 columns, in profile mode):
+
+  | Kernel | 1 token | 512 tokens |
+  |---|---:|---:|
+  | one thread a token (before) | 151 µs | 131 µs |
+  | a SIMD group, values passed by `simd_shuffle` | 199 µs | 176 µs |
+  | a SIMD group, threadgroup memory, one column a step | 112 µs | 218 µs |
+  | the same, 8 columns read ahead | 35 µs | 62 µs |
+  | the same, 16 columns read ahead (kept) | 29 µs | 52 µs |
+
+  - The one-thread kernel's time for one token was 520 µs in the first, cold measurement
+    and 151 µs after; 151 µs is what the real Qwen4's profile showed.
+- **The same bits as before:**
+  - `the_simd_group_shared_gate_gives_the_bits_of_the_one_thread_gate` compiles the old
+    kernel (kept as `metal/moe_shared_gate_serial.metal`, test only) in its place and
+    compares the gates bit for bit. It covers 10 widths from 1 to 4,101 columns (a block of
+    16, a SIMD group and a chunk, each with and without a remainder) and a gate vector away
+    from the start of its buffer.
+  - Most of its tokens give gates that the order of the sum changes, which the test checks
+    on the host: spread values, products that cancel, and spread values mixed with
+    subnormals or zeros of both signs. The rest check a NaN, an infinity, any bit pattern
+    and a saturated gate.
+- **Checks:**
+  - fmt and clippy (Rust 1.100.1) clean;
+  - workspace 437 passed, 0 failed, 47 ignored;
+  - zero allocations;
+  - mutations M331 to M336, all caught.
+- **Review:** three reviewers, each checked by a verifier. Two confirmed findings, both in
+  the test, both fixed:
+  - its "cancelling", subnormal and zero inputs gave gates of exactly 0, 0.5 or 1, so they
+    could not tell one order of the sum from another;
+  - one assertion could not fail.
+- Not yet run on the real file. It saves about 0.12 ms per MoE layer, about 5 ms a step.
+
 ### Stage 9: more families
 
 Each family is a recipe over existing blocks plus whatever it adds. Each is tested on a tiny

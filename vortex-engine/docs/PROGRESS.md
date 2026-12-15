@@ -10,6 +10,16 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-15, a faster `moe_shared_gate` (owner: "Yes, do it"); committed locally on
+  `claude/vortex-stage8`, not pushed.**
+  - The same serial fma chain, so the same bits. It now reads through threadgroup memory,
+    16 columns ahead: 151 µs → 29 µs a call for one token, 131 µs → 52 µs for 512. Details:
+    MODEL_SUPPORT_PLAN.md, "Stage 8: a faster `moe_shared_gate`".
+  - Checks: workspace 437 passed, 0 failed; zero allocations; mutations M331 to M336
+    caught; the review's two findings (both in the test) fixed.
+  - **Waiting for the owner:** a real-Qwen4 run (Docker stopped); part B; pushing (both
+    local CI scripts first).
+
 - **2026-12-15, a faster `moe_route` (owner: "Yes, moe_route first"); committed locally on
   `claude/vortex-stage8`, not pushed.**
   - One SIMD group per token instead of one thread. The probabilities, picks and weights

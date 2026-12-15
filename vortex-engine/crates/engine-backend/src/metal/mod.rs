@@ -2187,7 +2187,7 @@ impl MetalBackend {
                             Kernel::MoeSharedGate,
                             &params,
                             &[(&b.n, 0), (&b.vectors, 0), (&b.shared_gates, 0)],
-                            Grid::Threads(t, 1, 1),
+                            Grid::Groups(t, 1, 1),
                         );
                     }
                     pass.run(
@@ -2515,6 +2515,142 @@ mod tests {
             }
         }
         assert_eq!(cases, 9 * 3 * 4);
+    }
+
+    /// The SIMD-group `moe_shared_gate` (stage 8) against the one-thread kernel it replaced
+    /// (`moe_shared_gate_serial.metal`): the gates, bit for bit, over widths below, at and
+    /// above a SIMD group, a block of 16 and a chunk, and a gate vector away from the start of
+    /// its buffer. Most tokens give gates the order of the sum changes (checked on the host
+    /// below): spread values, products that cancel, and spread values mixed with subnormals or
+    /// zeros of both signs. The others check the special values: a NaN, an infinity, any bit
+    /// pattern, and a gate that saturates.
+    #[test]
+    fn the_simd_group_shared_gate_gives_the_bits_of_the_one_thread_gate() {
+        let simd = Gpu::new().unwrap();
+        let serial = Gpu::with_source(
+            &(SHADER_SOURCE.replace(
+                "kernel void moe_shared_gate(",
+                "kernel void moe_shared_gate_simd(",
+            ) + include_str!("moe_shared_gate_serial.metal")),
+        )
+        .unwrap();
+        let width = simd.width(Kernel::MoeSharedGate);
+        const TOKENS: usize = 23;
+        const OFFSET: usize = 13;
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 32) as u32
+        };
+        let mut cases = 0;
+        for hidden in [1, 7, 16, width, width + 1, 100, 1000, 1024, 2048, 4101] {
+            // The gate vector: spread values, after OFFSET floats of something else.
+            let vectors: Vec<f32> = (0..OFFSET + hidden)
+                .map(|_| (next() as f32 / u32::MAX as f32 - 0.5) * 2.0)
+                .collect();
+            let g = &vectors[OFFSET..];
+            let x: Vec<f32> = (0..TOKENS)
+                .flat_map(|t| {
+                    let at = next() as usize % hidden;
+                    (0..hidden)
+                        .map(|i| {
+                            let b = next();
+                            let unit = b as f32 / u32::MAX as f32;
+                            let spread = (unit - 0.5) * 0.5;
+                            match t % 8 {
+                                // Products of about +1e4 and -1e4 in turn, which cancel to
+                                // their rounding errors: those depend on the order. A last
+                                // column without a partner is spread.
+                                1 if i % 2 == 0 && i + 1 < hidden => 1e4 / g[i],
+                                1 if i % 2 == 1 => -1e4 / g[i] + spread,
+                                2 if i == at => f32::NAN,
+                                3 if i == at => f32::INFINITY,
+                                4 if i % 3 == 0 => f32::MIN_POSITIVE * unit,
+                                5 if i % 2 == 0 => {
+                                    if b % 2 == 0 {
+                                        0.0
+                                    } else {
+                                        -0.0
+                                    }
+                                }
+                                // Any bit pattern.
+                                6 => f32::from_bits(b),
+                                // A gate past where sigmoid saturates.
+                                7 => (50.0 + unit) * g[i].signum(),
+                                _ => spread,
+                            }
+                        })
+                        .collect::<Vec<f32>>()
+                })
+                .collect();
+            // On the host, with the GPU's fma: the order-sensitive tokens give another sum in
+            // the reverse order, so a kernel that adds in any other order is likely seen.
+            let chain = |row: &[f32], reverse: bool| {
+                let mut dot = 0.0f32;
+                for j in 0..hidden {
+                    let i = if reverse { hidden - 1 - j } else { j };
+                    dot = g[i].mul_add(row[i], dot);
+                }
+                dot
+            };
+            if hidden >= 100 {
+                let row = &x[hidden..2 * hidden];
+                assert_ne!(chain(row, false), chain(row, true), "{hidden}: cancelling");
+            }
+            let params = MoeParams {
+                experts: 0,
+                k: 0,
+                tokens: TOKENS as u32,
+                hidden: hidden as u32,
+                normalize: 0,
+                scale: 1.0,
+                has_shared: 1,
+                shared_gate_offset: OFFSET as u32,
+            };
+            let run = |gpu: &Gpu, grid: Grid| {
+                let xs = gpu.alloc(x.len() * 4).unwrap();
+                let vs = gpu.alloc(vectors.len() * 4).unwrap();
+                let gates = gpu.alloc(TOKENS * 4).unwrap();
+                // SAFETY: fresh buffers, no kernel running.
+                unsafe {
+                    xs.view_mut::<f32>(x.len()).copy_from_slice(&x);
+                    vs.view_mut::<f32>(vectors.len()).copy_from_slice(&vectors);
+                }
+                let pass = gpu.pass().unwrap();
+                pass.run(
+                    Kernel::MoeSharedGate,
+                    &params,
+                    &[(&xs, 0), (&vs, 0), (&gates, 0)],
+                    grid,
+                );
+                pass.finish().unwrap();
+                // SAFETY: the pass has finished.
+                unsafe { gates.view::<u32>(TOKENS).to_vec() }
+            };
+            let want = run(&serial, Grid::Threads(TOKENS, 1, 1));
+            let got = run(&simd, Grid::Groups(TOKENS, 1, 1));
+            assert_eq!(got, want, "{hidden} columns");
+            // The cases reach what they are for: a NaN gate, a saturated gate of 1, and the
+            // order-sensitive tokens strictly between 0 and 1, away from 0.5 (with one column
+            // a subnormal or zero token is that value alone, so its gate is 0.5).
+            let gates: Vec<f32> = got.iter().map(|&b| f32::from_bits(b)).collect();
+            assert!(gates[2].is_nan(), "{hidden}: {gates:?}");
+            assert_eq!(gates[7], 1.0, "{hidden}: {gates:?}");
+            for t in [0, 1, 4, 5, 8, 9, 12, 13]
+                .into_iter()
+                .filter(|_| hidden > 1)
+            {
+                let gate = gates[t];
+                assert!(
+                    gate > 0.0 && gate < 1.0 && gate != 0.5,
+                    "{hidden}, token {t}: {gate}"
+                );
+            }
+            cases += 1;
+        }
+        assert_eq!(cases, 10);
     }
 
     #[test]

@@ -740,6 +740,18 @@ M = [
   "    if experts > 64 * width {", "    if experts > 65 * width {", "metal"),
  ("metal route: routed one thread per token", "engine-backend", BK+"metal/mod.rs",
   "                        &[(&b.probs, 0), (&b.picks, 0), (&b.pick_weights, 0)],\n                        Grid::Groups(t, 1, 1),", "                        &[(&b.probs, 0), (&b.picks, 0), (&b.pick_weights, 0)],\n                        Grid::Threads(t, 1, 1),", "metal"),
+ ("metal shared gate: a block of 16 columns is added last to first", "engine-backend", MTL+"moe.metal",
+  "                    dot = fma(gv[u], xv[u], dot);", "                    dot = fma(gv[15u - u], xv[15u - u], dot);", "metal"),
+ ("metal shared gate: the columns after the last block of 16 are left out", "engine-backend", MTL+"moe.metal",
+  "            for (; i < n; i++) {\n                dot = fma(sg[i], sx[i], dot);", "            for (; i < 0u; i++) {\n                dot = fma(sg[i], sx[i], dot);", "metal"),
+ ("metal shared gate: the gate vector is read from the start of its buffer", "engine-backend", MTL+"moe.metal",
+  "    device const float *g = vectors + p.shared_gate_offset;\n    threadgroup", "    device const float *g = vectors;\n    threadgroup", "metal"),
+ ("metal shared gate: every chunk reads the first chunk of the gate vector", "engine-backend", MTL+"moe.metal",
+  "            sg[i] = g[base + i];", "            sg[i] = g[i];", "metal"),
+ ("metal shared gate: every other column is not copied", "engine-backend", MTL+"moe.metal",
+  "        for (uint i = lane; i < n; i += width) {\n            sg[i]", "        for (uint i = lane; i < n; i += 2u * width) {\n            sg[i]", "metal"),
+ ("metal shared gate: one thread per token", "engine-backend", BK+"metal/mod.rs",
+  "                            &[(&b.n, 0), (&b.vectors, 0), (&b.shared_gates, 0)],\n                            Grid::Groups(t, 1, 1),", "                            &[(&b.n, 0), (&b.vectors, 0), (&b.shared_gates, 0)],\n                            Grid::Threads(t, 1, 1),", "metal"),
 ]
 only = set(sys.argv[1:])
 originals = {}
