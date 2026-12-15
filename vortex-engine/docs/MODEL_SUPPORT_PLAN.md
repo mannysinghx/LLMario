@@ -1687,20 +1687,34 @@ temporary tests, removed after):
   would let `gemv_shape` write past the array: 4,864 columns ask for 608 floats.
 - Lowering both to 256 would refuse rows wider than 16,384 columns (262,144 today).
 
-**The proposed fix (not made; needs the owner's word):** each dispatch reserves only what it
-uses.
-- The kernel takes `part` as a `threadgroup(0)` argument.
-- `Pass::run` gets a grid kind that sets its length per dispatch
-  (`setThreadgroupMemoryLength`), with `group_rows × chunks × 4` bytes rounded up to 16.
-- `GEMV_PARTS` stays the most a dispatch may ask for, so the 262,144-column limit stays.
-- Tests:
-  - the bits, bit for bit, against today's kernel;
-  - the widest row (4,096 parts);
-  - the rounding of the length.
-- Expected, from the measurements above (an estimate, not measured end to end):
-  - Q8_0 7 ms less per step, and the experts' products about 2.5× faster;
-  - a step from about 35 ms to about 20 ms on the GPU;
-  - the prompt's expert products about 3.5× faster.
+**The fix (made 2026-12-15, owner: "Yes, implement it"):** each dispatch reserves only
+what it uses.
+- The kernel takes `part` as a `threadgroup(0)` argument (`fused_dequant_gemv.metal`).
+- `Grid::Shared(threads, bytes, x, y, z)` in `Pass::run` sets the length per call with
+  `setThreadgroupMemoryLength`, rounded up to 16 bytes. `gemv` and `gemv_experts` pass
+  `gemv_shared_bytes(group_rows, cols)`: `group_rows × chunks × 4`.
+- `threadgroup_memory` panics if a grid sets memory for a kernel that takes none, or sets
+  none for one of the nine that take it, or asks for more than the device allows less what
+  the kernel declares (stored per pipeline when it is built).
+- `GEMV_PARTS` (4,096) stays the most a call may ask for, so the 262,144-column limit
+  stays. A device giving a threadgroup less than 16 KiB is refused when the backend is made.
+- Checks:
+  - the bits: new tests sum rows of 1 to 262,144 columns (4,096 chunks) and compare them
+    bit for bit with the documented order on the host; the 160-case logits recording has
+    0 mismatches; the Qwen2.5 Metal run gives the same 33 steps;
+  - the workspace's 443 tests pass, clippy 1.100.1 is clean, zero_alloc passes;
+  - 8 mutations (M110, M337–M343) are all caught;
+  - `mutation-check.py` missed every failing `should_panic` test (its pattern did not
+    allow " - should panic"); fixed;
+  - an independent review (three readers, each checked by a verifier) found no defect.
+    Its confirmed nits were fixed, except one left open: no mutation changes the
+    `setThreadgroupMemoryLength` call itself, since too little memory is undefined
+    behaviour that a test cannot reliably catch.
+- **Measured, the kernel alone** (alternating with the 1 KiB build in one process, GPU
+  warmed): the same speed within about 1%. `attn_qkv_gate` takes 56 µs (480 GB/s, 182 µs
+  before), `attn_q` 39–40 µs, `ssm_out` 22 µs, hyper-connection up 5.3 µs.
+- **Not yet measured:** the real Qwen4 end to end (needs the owner's word). The estimate
+  above stands: a step from about 35 to about 20 ms of GPU time.
 
 **Other findings, not checked further:**
 - The new `moe_shared_gate` holds 8 KiB of threadgroup memory the same way (3.5% of a

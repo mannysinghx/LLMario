@@ -148,6 +148,9 @@ struct Pipeline {
     width: usize,
     /// The most threads a threadgroup of the kernel may have.
     max_group: usize,
+    /// The threadgroup memory a call may set ([`Grid::Shared`]): the device's limit less
+    /// what the kernel declares itself, in bytes.
+    max_shared: usize,
 }
 
 pub(super) struct Gpu {
@@ -222,10 +225,14 @@ impl Gpu {
                 })?;
             let width = state.threadExecutionWidth();
             let max_group = state.maxTotalThreadsPerThreadgroup();
+            let max_shared = device
+                .maxThreadgroupMemoryLength()
+                .saturating_sub(state.staticThreadgroupMemoryLength());
             pipelines.push(Pipeline {
                 state,
                 width,
                 max_group,
+                max_shared,
             });
         }
         // SAFETY: `sysconf` with a valid name has no preconditions.
@@ -280,6 +287,12 @@ impl Gpu {
 
     pub(super) fn page_size(&self) -> usize {
         self.page_size
+    }
+
+    /// The most threadgroup memory a call of `kernel` may set ([`Grid::Shared`]): the device's
+    /// limit less what the kernel declares itself.
+    pub(super) fn max_shared(&self, kernel: Kernel) -> usize {
+        self.pipelines[kernel as usize].max_shared
     }
 
     /// Turns the profile mode on or off, and clears the profile. Passes begun afterwards
@@ -437,6 +450,49 @@ pub(super) enum Grid {
     Groups(usize, usize, usize),
     /// One threadgroup of the given number of threads per point of a `(x, y, z)` grid.
     Sized(usize, usize, usize, usize),
+    /// As `Sized`, with the given bytes of threadgroup memory as the kernel's
+    /// `[[threadgroup(0)]]` argument (rounded up to the 16 bytes Metal sets lengths in). The
+    /// small-batch matrix kernels take it, and only they.
+    Shared(usize, usize, usize, usize, usize),
+}
+
+impl Kernel {
+    /// Whether the kernel takes threadgroup memory of a length set for each call
+    /// ([`Grid::Shared`]).
+    pub(super) fn takes_shared(self) -> bool {
+        matches!(
+            self,
+            Kernel::GemvF32
+                | Kernel::GemvF16
+                | Kernel::GemvBf16
+                | Kernel::GemvQ4_0
+                | Kernel::GemvQ5_0
+                | Kernel::GemvQ8_0
+                | Kernel::GemvQ4K
+                | Kernel::GemvQ5K
+                | Kernel::GemvQ6K
+        )
+    }
+}
+
+/// The threadgroup memory to set for a call of `kernel` with `grid`: for [`Grid::Shared`], its
+/// bytes rounded up to 16, at most `most`. Panics if the grid sets memory for a kernel that
+/// takes none or sets none for one that takes it, or if it asks for more than `most`.
+fn threadgroup_memory(kernel: Kernel, grid: Grid, most: usize) -> Option<usize> {
+    assert_eq!(
+        matches!(grid, Grid::Shared(..)),
+        kernel.takes_shared(),
+        "{kernel:?} is called with threadgroup memory set for it exactly when it takes it"
+    );
+    let Grid::Shared(_, bytes, ..) = grid else {
+        return None;
+    };
+    let bytes = bytes.next_multiple_of(16);
+    assert!(
+        bytes <= most,
+        "{bytes} bytes of threadgroup memory asked for {kernel:?}; it may have {most}"
+    );
+    Some(bytes)
 }
 
 /// One command buffer being filled; in the profile mode, one per kernel call.
@@ -479,6 +535,7 @@ impl Pass<'_> {
         grid: Grid,
     ) {
         let pipeline = &self.gpu.pipelines[kernel as usize];
+        let shared = threadgroup_memory(kernel, grid, self.gpu.max_shared(kernel));
         let encoder = self.encoder.borrow();
         encoder.setComputePipelineState(&pipeline.state);
         // SAFETY: `params` is a live value of `size_of::<P>()` bytes, which Metal copies before
@@ -522,6 +579,24 @@ impl Pass<'_> {
                         depth,
                     },
                     group,
+                );
+            }
+            Grid::Shared(threads, _, width, height, depth) => {
+                let bytes = shared.expect("set for a Shared grid");
+                // SAFETY: index 0 is the kernel's one threadgroup argument, and the length is
+                // a multiple of 16 within the device's limit (`threadgroup_memory`).
+                unsafe { encoder.setThreadgroupMemoryLength_atIndex(bytes, 0) };
+                encoder.dispatchThreadgroups_threadsPerThreadgroup(
+                    MTLSize {
+                        width,
+                        height,
+                        depth,
+                    },
+                    MTLSize {
+                        width: threads,
+                        height: 1,
+                        depth: 1,
+                    },
                 );
             }
             Grid::Sized(threads, width, height, depth) => {
@@ -613,6 +688,89 @@ mod tests {
             EngineError::ShaderCompile { kernel, .. } => assert_eq!(kernel, "swiglu"),
             other => panic!("{other}"),
         }
+    }
+
+    // A panic inside a pass would drop a Metal encoder that was never ended, which Metal
+    // stops the process for; the rule is tested on its own.
+    #[test]
+    fn threadgroup_memory_is_set_for_the_kernels_that_take_it_rounded_to_16() {
+        let shared = |bytes| Grid::Shared(32, bytes, 1, 1, 1);
+        assert_eq!(
+            threadgroup_memory(Kernel::GemvQ8_0, shared(128), 32768),
+            Some(128)
+        );
+        assert_eq!(
+            threadgroup_memory(Kernel::GemvF32, shared(4), 32768),
+            Some(16)
+        );
+        assert_eq!(
+            threadgroup_memory(Kernel::GemvQ6K, shared(17), 32768),
+            Some(32)
+        );
+        assert_eq!(
+            threadgroup_memory(Kernel::GemvF32, shared(16384), 16384),
+            Some(16384)
+        );
+        let sized = Grid::Sized(32, 1, 1, 1);
+        assert_eq!(threadgroup_memory(Kernel::GemmQ8_0, sized, 32768), None);
+        assert_eq!(
+            threadgroup_memory(Kernel::Swiglu, Grid::Threads(1, 1, 1), 0),
+            None
+        );
+        // Every small-batch kernel takes it; the tile kernels and the others do not.
+        let gemv = [
+            Kernel::GemvF32,
+            Kernel::GemvF16,
+            Kernel::GemvBf16,
+            Kernel::GemvQ4_0,
+            Kernel::GemvQ5_0,
+            Kernel::GemvQ8_0,
+            Kernel::GemvQ4K,
+            Kernel::GemvQ5K,
+            Kernel::GemvQ6K,
+        ];
+        for k in gemv {
+            assert!(k.takes_shared(), "{k:?}");
+            assert!(
+                KERNEL_NAMES[k as usize].starts_with("fused_dequant_gemv_"),
+                "{k:?}"
+            );
+        }
+        let named = KERNEL_NAMES
+            .iter()
+            .filter(|n| n.starts_with("fused_dequant_gemv_"));
+        assert_eq!(named.count(), gemv.len());
+        for k in [
+            Kernel::GemmF32,
+            Kernel::GemmQ6K,
+            Kernel::MoeRoute,
+            Kernel::Norm,
+        ] {
+            assert!(!k.takes_shared(), "{k:?}");
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "exactly when it takes it")]
+    fn a_small_batch_matrix_kernel_called_without_its_threadgroup_memory_panics() {
+        threadgroup_memory(Kernel::GemvQ8_0, Grid::Sized(32, 1, 1, 1), 32768);
+    }
+
+    #[test]
+    #[should_panic(expected = "exactly when it takes it")]
+    fn threadgroup_memory_set_for_a_kernel_that_takes_none_panics() {
+        threadgroup_memory(Kernel::Swiglu, Grid::Shared(32, 16, 1, 1, 1), 32768);
+    }
+
+    #[test]
+    #[should_panic(expected = "bytes of threadgroup memory asked for")]
+    fn more_threadgroup_memory_than_the_kernel_may_have_panics() {
+        // One 16-byte step past the limit.
+        threadgroup_memory(
+            Kernel::GemvF32,
+            Grid::Shared(32, 16384 + 16, 1, 1, 1),
+            16384,
+        );
     }
 
     #[test]
@@ -843,7 +1001,13 @@ mod tests {
                     kernel,
                     &params,
                     &[(&big, 0), (&x, 0), (&y, 0), (&vectors, 0), (&picks, 0)],
-                    Grid::Sized(threads, rows.div_ceil(group_rows), 1, 1),
+                    Grid::Shared(
+                        threads,
+                        super::super::gemv_shared_bytes(group_rows, cols),
+                        rows.div_ceil(group_rows),
+                        1,
+                        1,
+                    ),
                 );
             }
         }

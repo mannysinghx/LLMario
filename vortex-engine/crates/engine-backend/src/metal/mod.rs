@@ -83,8 +83,8 @@ const GEMM_TOKENS: usize = 32;
 /// kernels, and 22 ms for anything up to a tile's 32 tokens with the tile kernels.
 const GEMV_TOKENS: usize = 24;
 
-/// Chunk sums a threadgroup of the small-batch kernels has room for (`GEMV_PARTS` in the
-/// shader), and the columns of a chunk (`CHUNK`).
+/// Chunk sums a threadgroup of the small-batch kernels may hold (the threadgroup memory a call
+/// sets for them, `gemv_shared_bytes`), and the columns of a chunk (`CHUNK` in the shaders).
 const GEMV_PARTS: usize = 4096;
 const CHUNK: usize = 64;
 
@@ -121,6 +121,13 @@ fn gemv_shape(cols: usize, width: usize, most_threads: usize) -> (usize, usize) 
         None if chunks <= GEMV_PARTS => (1, most_threads),
         None => (0, 0),
     }
+}
+
+/// Bytes of threadgroup memory a small-batch matrix call of `group_rows` rows of `cols` columns
+/// uses: a float for each (row, chunk of the row), rounded up to the 16 bytes Metal sets lengths
+/// in. At most `GEMV_PARTS` floats, which `gemv_shape` keeps to.
+fn gemv_shared_bytes(group_rows: usize, cols: usize) -> usize {
+    (group_rows * cols.div_ceil(CHUNK) * 4).next_multiple_of(16)
 }
 
 /// Matrices this close in a file share a GPU buffer: the bytes between them (norm vectors and
@@ -804,6 +811,16 @@ impl MetalBackend {
                 )));
             }
         }
+        // The small-batch matrix kernels ask for up to GEMV_PARTS floats of threadgroup memory.
+        let most_shared = gpu.max_shared(Kernel::GemvF32);
+        if most_shared < GEMV_PARTS * 4 {
+            return Err(EngineError::Unsupported(format!(
+                "`{}` gives a threadgroup {most_shared} bytes of threadgroup memory; the Metal \
+                 matrix kernels need up to {}",
+                gpu.name(),
+                GEMV_PARTS * 4
+            )));
+        }
         let combine_width = gpu.width(Kernel::AttentionCombine);
         let combine_threads = (cfg.head_dim() as usize).div_ceil(combine_width) * combine_width;
         if combine_threads > gpu.max_group(Kernel::AttentionCombine) {
@@ -1184,7 +1201,13 @@ impl MetalBackend {
             indirect: 0,
         };
         let grid = if few {
-            Grid::Sized(threads, m.rows.div_ceil(group_rows), tokens, 1)
+            Grid::Shared(
+                threads,
+                gemv_shared_bytes(group_rows, m.cols),
+                m.rows.div_ceil(group_rows),
+                tokens,
+                1,
+            )
         } else {
             Grid::Sized(
                 TILE_THREADS,
@@ -1254,7 +1277,13 @@ impl MetalBackend {
                 (&self.bufs.vectors, 0),
                 (&self.bufs.picks, 0),
             ],
-            Grid::Sized(threads, m.rows.div_ceil(group_rows), rows, 1),
+            Grid::Shared(
+                threads,
+                gemv_shared_bytes(group_rows, m.cols),
+                m.rows.div_ceil(group_rows),
+                rows,
+                1,
+            ),
         );
         Ok(())
     }
@@ -2375,6 +2404,111 @@ impl ComputeBackend for MetalBackend {
 mod tests {
     use super::gpu::SHADER_SOURCE;
     use super::*;
+
+    #[test]
+    fn a_small_batch_matrix_call_sets_the_threadgroup_memory_it_uses() {
+        // A float per (row, chunk), rounded up to 16 bytes.
+        assert_eq!(gemv_shared_bytes(1, 2048), 32 * 4);
+        assert_eq!(gemv_shared_bytes(8, 256), 8 * 4 * 4);
+        assert_eq!(gemv_shared_bytes(1, 33), 16);
+        assert_eq!(gemv_shared_bytes(1, 65), 16);
+        assert_eq!(gemv_shared_bytes(3, 64 * 5), 64);
+        assert_eq!(gemv_shared_bytes(8, 4864), 8 * 76 * 4);
+        // What gemv_shape picks fits what is set, up to the widest row (16 KiB).
+        assert_eq!(gemv_shared_bytes(1, GEMV_PARTS * CHUNK), GEMV_PARTS * 4);
+        for cols in (1..=GEMV_PARTS * CHUNK).step_by(97) {
+            let (rows, _) = gemv_shape(cols, 32, 1024);
+            let bytes = gemv_shared_bytes(rows, cols);
+            assert!(
+                bytes >= rows * cols.div_ceil(CHUNK) * 4 && bytes % 16 == 0,
+                "{cols}"
+            );
+            assert!(bytes <= GEMV_PARTS * 4, "{cols}");
+        }
+    }
+
+    /// The small-batch kernel with the threadgroup memory set per call, from rows of one chunk
+    /// to the widest row it takes (4,096 chunks, 16 KiB), several rows a threadgroup or one row
+    /// in turns: each row's sum is the documented one (shaders/metal/dequant.metal: each
+    /// chunk's columns by fma in order from +0, the chunks added in order from +0), computed on
+    /// the host, bit for bit.
+    #[test]
+    fn the_small_batch_kernel_adds_as_documented_up_to_the_widest_row() {
+        let gpu = Gpu::new().unwrap();
+        let kernel = Kernel::GemvF32;
+        let mut state = 0x1234_5678_9ABC_DEF1u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 40) as f32 / (1u64 << 24) as f32 - 0.5) * 2.0
+        };
+        for cols in [1usize, 33, 2048, 4864, 64 * 1025, GEMV_PARTS * CHUNK] {
+            let rows = 9;
+            let w: Vec<f32> = (0..rows * cols).map(|_| next()).collect();
+            let x: Vec<f32> = (0..cols).map(|_| next()).collect();
+            let want: Vec<u32> = w
+                .chunks(cols)
+                .map(|row| {
+                    let mut acc = 0.0f32;
+                    for (wc, xc) in row.chunks(CHUNK).zip(x.chunks(CHUNK)) {
+                        let mut sum = 0.0f32;
+                        for (a, b) in wc.iter().zip(xc) {
+                            sum = a.mul_add(*b, sum);
+                        }
+                        acc += sum;
+                    }
+                    acc.to_bits()
+                })
+                .collect();
+            let wb = gpu.alloc(w.len() * 4).unwrap();
+            let xb = gpu.alloc(cols * 4).unwrap();
+            let yb = gpu.alloc(rows * 4).unwrap();
+            let vectors = gpu.alloc(16).unwrap();
+            let picks = gpu.alloc(16).unwrap();
+            // SAFETY: fresh buffers, no kernel running.
+            unsafe {
+                wb.view_mut::<f32>(w.len()).copy_from_slice(&w);
+                xb.view_mut::<f32>(cols).copy_from_slice(&x);
+            }
+            let (group_rows, threads) = gemv_shape(
+                cols,
+                gpu.width(kernel),
+                gpu.max_group(kernel).min(GEMV_THREADS),
+            );
+            let params = GemvParams {
+                weight_offset: 0,
+                rows: rows as u32,
+                cols: cols as u32,
+                row_bytes: (cols * 4) as u32,
+                tokens: 1,
+                has_bias: 0,
+                bias_offset: 0,
+                group_rows: group_rows as u32,
+                threads: threads as u32,
+                expert_stride: 0,
+                x_div: 1,
+                indirect: 0,
+            };
+            let pass = gpu.pass().unwrap();
+            pass.run(
+                kernel,
+                &params,
+                &[(&wb, 0), (&xb, 0), (&yb, 0), (&vectors, 0), (&picks, 0)],
+                Grid::Shared(
+                    threads,
+                    gemv_shared_bytes(group_rows, cols),
+                    rows.div_ceil(group_rows),
+                    1,
+                    1,
+                ),
+            );
+            pass.finish().unwrap();
+            // SAFETY: the pass has finished.
+            let got = unsafe { yb.view::<u32>(rows) }.to_vec();
+            assert_eq!(got, want, "{cols} columns, {group_rows} rows a threadgroup");
+        }
+    }
 
     #[test]
     fn the_routing_kernel_takes_up_to_64_experts_a_thread() {

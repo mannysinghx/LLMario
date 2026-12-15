@@ -15,8 +15,11 @@
 // output row t uses the expert picks[t] and the input row t / x_div. The sums are those of a
 // plain call on that expert and token, so a row does not depend on the others.
 
-// Chunk sums in threadgroup memory: group_rows * chunks of a row.
-#define GEMV_PARTS 4096
+// The chunk sums go to threadgroup memory, `part`: group_rows * chunks floats. The backend
+// sets its length for each call (stage 8): a fixed array large enough for the widest row
+// (16 KiB) took that much of a GPU core's threadgroup memory for every threadgroup whatever it
+// used, so few threadgroups ran at once: Qwen4's largest Q8_0 matrices read memory at 147 GB/s
+// with it and 495 GB/s without (docs/MODEL_SUPPORT_PLAN.md, stage 8).
 
 #define GEMV_KERNEL(NAME, DEQ)                                                             \
 kernel void NAME(                                                                          \
@@ -26,10 +29,10 @@ kernel void NAME(                                                               
     device float *y [[buffer(3)]],                                                         \
     device const float *vectors [[buffer(4)]],                                             \
     device const uint *picks [[buffer(5)]],                                                \
+    threadgroup float *part [[threadgroup(0)]],                                            \
     uint3 group [[threadgroup_position_in_grid]],                                          \
     ushort thread_id [[thread_index_in_threadgroup]])                                      \
 {                                                                                          \
-    threadgroup float part[GEMV_PARTS];                                                    \
     uint chunks = (p.cols + CHUNK - 1u) / CHUNK;                                           \
     uint r0 = group.x * p.group_rows;                                                      \
     uint nr = min(p.rows - r0, p.group_rows);                                              \

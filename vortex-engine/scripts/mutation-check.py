@@ -288,7 +288,7 @@ M = [
  ("metal gemv: a chunk's columns are taken four at a time from the last four", "engine-backend", MTL+"fused_dequant_gemv.metal",
   "                for (uint i = 0; i < 8u; i++) {", "                for (uint i = 7u; i < 8u; i--) {", "metal"),
  ("metal gemv: the rows past the last whole threadgroup are not computed", "engine-backend", BK+"metal/mod.rs",
-  "            Grid::Sized(threads, m.rows.div_ceil(group_rows), tokens, 1)", "            Grid::Sized(threads, m.rows / group_rows, tokens, 1)", "metal"),
+  "                m.rows.div_ceil(group_rows),\n                tokens,", "                m.rows / group_rows,\n                tokens,", "metal"),
  ("metal gemv: the threads are told there are twice as many of them", "engine-backend", BK+"metal/mod.rs",
   "            threads: threads as u32,", "            threads: 2 * threads as u32,", "metal"),
  ("metal gemv: a row with more chunks than the kernel has room for is accepted", "engine-backend", BK+"metal/mod.rs",
@@ -752,6 +752,20 @@ M = [
   "        for (uint i = lane; i < n; i += width) {\n            sg[i]", "        for (uint i = lane; i < n; i += 2u * width) {\n            sg[i]", "metal"),
  ("metal shared gate: one thread per token", "engine-backend", BK+"metal/mod.rs",
   "                            &[(&b.n, 0), (&b.vectors, 0), (&b.shared_gates, 0)],\n                            Grid::Groups(t, 1, 1),", "                            &[(&b.n, 0), (&b.vectors, 0), (&b.shared_gates, 0)],\n                            Grid::Threads(t, 1, 1),", "metal"),
+ ("metal threadgroup memory: the length is not rounded up to 16", "engine-backend", BK+"metal/gpu.rs",
+  "    let bytes = bytes.next_multiple_of(16);", "    let bytes = bytes;", "metal"),
+ ("metal threadgroup memory: the Q6_K small-batch kernel is not given its memory", "engine-backend", BK+"metal/gpu.rs",
+  "                | Kernel::GemvQ5K\n                | Kernel::GemvQ6K\n", "                | Kernel::GemvQ5K\n", "metal"),
+ ("metal threadgroup memory: 16 bytes past the limit are allowed", "engine-backend", BK+"metal/gpu.rs",
+  "        bytes <= most,", "        bytes <= most + 16,", "metal"),
+ ("metal threadgroup memory: a part chunk of a row is not counted", "engine-backend", BK+"metal/mod.rs",
+  "    (group_rows * cols.div_ceil(CHUNK) * 4).next_multiple_of(16)", "    (group_rows * (cols / CHUNK) * 4).next_multiple_of(16)", "metal"),
+ ("metal threadgroup memory: a plain call sets one row's", "engine-backend", BK+"metal/mod.rs",
+  "                gemv_shared_bytes(group_rows, m.cols),\n                m.rows.div_ceil(group_rows),\n                tokens,", "                gemv_shared_bytes(1, m.cols),\n                m.rows.div_ceil(group_rows),\n                tokens,", "metal"),
+ ("metal threadgroup memory: an experts' call sets one row's", "engine-backend", BK+"metal/mod.rs",
+  "                gemv_shared_bytes(group_rows, m.cols),\n                m.rows.div_ceil(group_rows),\n                rows,", "                gemv_shared_bytes(1, m.cols),\n                m.rows.div_ceil(group_rows),\n                rows,", "metal"),
+ ("metal threadgroup memory: a device with enough is refused", "engine-backend", BK+"metal/mod.rs",
+  "        if most_shared < GEMV_PARTS * 4 {", "        if most_shared < GEMV_PARTS * 16 {", "metal"),
 ]
 only = set(sys.argv[1:])
 originals = {}
@@ -822,7 +836,8 @@ try:
             first = next((l for l in text.splitlines() if l.startswith("error")), "")
             record(f"M{n:02} DID NOT COMPILE ({first[:120]}): {name}")
             continue
-        failed = sorted(set(re.findall(r"^test (\S+) \.\.\. FAILED", text, re.M)))
+        # A should_panic test that fails reads "test name - should panic ... FAILED".
+        failed = sorted(set(re.findall(r"^test (\S+)(?: - should panic)? \.\.\. FAILED", text, re.M)))
         passed = sum(int(x) for x in re.findall(r"^test result: \w+\. (\d+) passed", text, re.M))
         verdict = "CAUGHT" if failed else "NOT CAUGHT"
         record(f"M{n:02} {verdict} by {len(failed)} tests ({passed} still pass): {name}" + ("\n      " + ", ".join(failed[:8]) + (" ..." if len(failed) > 8 else "") if failed else ""))
