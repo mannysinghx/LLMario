@@ -96,7 +96,10 @@ impl Backend {
     /// JSON lines on stderr; then clears them. Nothing on the CPU.
     fn report(&mut self, label: &str, profiled: bool) {
         match self {
-            Backend::Cpu(_) => {}
+            // Both are used only by the Metal arm, which exists only on macOS.
+            Backend::Cpu(_) => {
+                let _ = (label, profiled);
+            }
             #[cfg(target_os = "macos")]
             Backend::Metal(b) => {
                 eprintln!("{{\"{label}_gpu_seconds\": {}}}", b.gpu_seconds());

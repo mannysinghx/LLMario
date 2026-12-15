@@ -23,7 +23,9 @@
 #   the Vulkan device tests, which `cargo test` leaves ignored: the backend's own, its parity
 #       with the CPU reference, its zero-allocation decode loop, the engine and the launcher on
 #       Vulkan; and, on the Mac only, the Gate 4 test (8 concurrent streams sharing a 4k-token
-#       prompt) on Vulkan: Mesa's software driver cannot compute a context that long
+#       prompt) on Vulkan: Mesa's software driver cannot compute a context that long. The
+#       library's one ignored Metal test, residency_of_a_bound_file_buffer, is skipped there:
+#       it writes 2 GiB files to the folder VORTEX_RESIDENCY_DIR names and is run by hand
 # The Linux leg also runs scripts/build-shaders.sh --check (the committed SPIR-V is what the
 # kernels' sources compile to). Vulkan on Linux is Mesa's software driver, in the image
 # vortex-ci-vulkan:<version>. On the Mac it is MoltenVK through the loader VORTEX_VULKAN_LOADER
@@ -58,7 +60,7 @@ STEPS=(
   'cargo test --release -p engine-scheduler --locked --test zero_alloc'
 )
 VULKAN_STEPS=(
-  'cargo test -p engine-backend --locked --lib --test vulkan_parity -- --ignored --test-threads=1'
+  'cargo test -p engine-backend --locked --lib --test vulkan_parity -- --ignored --test-threads=1 --skip residency_of_a_bound_file_buffer'
   'cargo test --release -p engine-backend --locked --test zero_alloc -- --ignored'
   'cargo test -p engine-scheduler --locked --test launch --test devices -- --ignored'
 )
