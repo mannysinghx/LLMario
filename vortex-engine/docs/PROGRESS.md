@@ -21,7 +21,10 @@ existing engine under `crates/engine/`; two files were ported from it by copying
     - both allocation tests;
     - the logits recording: 152 cases, 0 mismatched against 1055b63;
     - clippy 1.100.1;
-    - mutations M330, M336 and M344–M361 all caught.
+    - mutations M330, M336 and M344–M361 all caught;
+    - local CI on 0a005ee: the engine passed (macOS 488 passed / 0 failed / 48 ignored,
+      Linux 424 / 0 / 50); the repository passed (linux-test 493, macos-test 514, the
+      engines' 4 each, desktop 32, licenses ok).
   - "As implemented" and what the review found: section 14 of
     `docs/STAGE8_MOE_OVERLAP_DESIGN.md`.
   - **Next, needs the owner's word:** the real Qwen4's 33 steps, plain and with the
