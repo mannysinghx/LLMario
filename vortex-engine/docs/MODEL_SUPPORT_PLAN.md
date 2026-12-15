@@ -1402,7 +1402,7 @@ both local CI scripts and the owner's word.
    within 1.5 times of llama.cpp.
 4. The snapshot rule for prefix reuse (E).
 
-#### Stage 8 parts A and D1 (2026-12-15, owner: "Yes, start A and D1"); real-file runs waiting
+#### Stage 8 parts A and D1 (2026-12-15, owner: "Yes, start A and D1"): done
 
 Branch `claude/vortex-stage8`, made from 56a38c0.
 
@@ -1432,8 +1432,8 @@ on the build image, removed after):
 - **So for the real Qwen4:** its first file (24.7 GB) is wired whole once the first kernel
   runs. Its second file, the 11.5 GB PLE table, is read on the host only, so it is never
   wired. Stage 7 part E's stop was 24.7 GB being wired while other programs (Docker's
-  15.6 GB virtual machine above all) held the rest; that is my reading, to be confirmed by
-  the real-file run below.
+  15.6 GB virtual machine above all) held the rest. The real-file runs below agree: wired
+  memory rose by about 23 GiB, not 34.
 - **For part D2:** wiring goes by buffer, not by page read, and ends when the buffer is
   dropped. An expert cache can therefore hold its budget in buffers of its own; experts
   shared from the file in one large buffer would all be wired.
@@ -1468,9 +1468,55 @@ M318 to M322, all caught.
 - A step 3.75 ms, of which the GPU 2.9 ms, in 362 kernel calls. Matrix-vector products
   73%, attention 14%, norms 5%.
 
-**Waiting for the owner:** the real-file runs of part A: the profile and the memory sample
-of vortex on Metal (a short prompt and the 2,000-token one), the same memory sample of
-llama.cpp, and D1's run (the same tokens as stage 7 part E). Each needs Docker stopped.
+**The real Qwen4 on Metal** (2026-12-15 06:04 to 06:06, owner: "Yes, run them"; Docker
+stopped, swap flat at 4,023 MB in every run; `memory-sample.py` beside each):
+
+- **D1 on the real file:** the 2,000-token prompt of stage 7 part E (chunks of 256), then its
+  32 steps. All 33 step lines are identical to part E's Metal run. Prompt 31.2 s (GPU
+  19.3 s); 32 steps 2.15 s (GPU 2.03 s), about 15 tokens a second, as before.
+- **Memory:**
+
+  | Run | Wired memory, rise at peak | Footprint at peak |
+  |---|---:|---:|
+  | vortex, 2,000 tokens, profile off | 23,213 MiB | 544 MiB |
+  | vortex, 2,000 tokens, profile on | 23,407 MiB | 725 MiB |
+  | vortex, 32 tokens, profile on | 23,819 MiB | 724 MiB |
+  | llama.cpp b13132, `llama-bench -p 2000 -n 32 -r 1` | 23,433 MiB | 482 MiB |
+
+  - The rise is the machine's wired memory, so other programs move it by a few hundred MiB;
+    the runs are alike within that. The model's ranges are 22,726 MiB; the rest is the KV
+    cache, the state and the scratch buffers.
+  - vortex now wires what llama.cpp wires. The run before D1 was not sampled, so D1's
+    saving here (the ranges against the whole first file, about 0.8 GiB) is from the
+    header, not measured.
+  - llama.cpp on this run: 1,211 tokens a second for the prompt, 73.6 for the steps.
+- **Where the GPU time goes** (profile mode, chunks of 512):
+
+  | 2,000-token prompt, 18.6 s of GPU time | share | | a step after it, 79 ms | share |
+  |---|---:|---|---|---:|
+  | experts' matrix-vector, Q4_K | 35.5% | | `moe_route` | 40.4% |
+  | experts' matrix-vector, Q5_K | 32.0% | | matrix-vector, Q8_0 (412 a step) | 22.9% |
+  | experts' matrix-vector, Q6_K | 11.1% | | matrix-vector, Q6_K | 8.3% |
+  | `delta_rule` | 9.8% | | `moe_shared_gate` | 7.7% |
+  | tiles, Q8_0 | 7.4% | | matrix-vector, Q4_K and Q5_K | 11.8% |
+  | everything else | 4.2% | | everything else | 8.9% |
+
+  - **The prompt:** the experts are multiplied one (token, choice) row at a time, so each
+    expert's weights are read once per token that chose it: 79% of the time. Grouping the
+    tokens by expert and using tiles (part B) is the first change.
+  - **A step:** `moe_route` takes 0.8 ms a call, 32 ms of each 63 ms step on the GPU. It
+    runs one thread per token, which walks the 256 experts once for the softmax and then
+    again for each of the k choices, checking the earlier choices each time. A routing
+    kernel that uses a threadgroup per token is the first change; the outline did not name
+    it, and it belongs in part C; `moe_shared_gate`
+    (0.15 ms a call) is the same shape.
+  - The 32-token prompt's steps give the same table within 1%.
+  - Profile mode adds a command buffer per call: its totals are 25% above the GPU time of a
+    normal step and 4% below a normal prompt's (chunks of 256 there). The shares, not the
+    sums, are the result.
+- **Inputs:** the prompt and its steps are the ids of stage 7 part E
+  (`scripts/long-prompts-qwen4.py`, the dense 2,000-token prompt); the 32-token prompt is
+  its first 32 ids.
 
 ### Stage 9: more families
 

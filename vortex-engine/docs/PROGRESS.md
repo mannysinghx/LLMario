@@ -19,7 +19,12 @@ existing engine under `crates/engine/`; two files were ported from it by copying
     makes it 23.8 GB on this file. Corrected in the outline.
   - Checks: workspace 434 passed, 0 failed; the 160-case recording bit for bit; zero
     allocations; mutations M312 and M318 to M322 caught; a review's six findings fixed.
-  - **Waiting for the owner:** the real-file runs (Docker stopped for them).
+  - **Real-file runs done** (owner: "Yes, run them"; Docker stopped, then restarted with
+    both containers up): D1's 33 steps are identical to part E's; wired memory rose
+    23.2 GiB for vortex and 23.4 GiB for llama.cpp. In a step, `moe_route` takes 40% of
+    the GPU time; in a prompt, the experts' row-at-a-time products take 79%.
+  - **Next (needs the owner's word):** part B (experts grouped by expert, in tiles); a
+    faster `moe_route`, which the outline did not name (it would go in part C); pushing this branch (both local CI scripts first).
   - **How to resume:** the profile, `real_logits.rs` with `VORTEX_REAL_BACKEND=metal
     VORTEX_REAL_PROFILE=1 VORTEX_REAL_CHUNK=512`; the memory sample,
     `python3 -I scripts/memory-sample.py real_logits &` beside the run, under
