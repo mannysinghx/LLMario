@@ -1747,6 +1747,100 @@ what it uses.
 - The tile kernel's threadgroup reads may conflict on banks (Apple does not document its
   banking).
 
+#### Stage 8: where a step's time goes (2026-12-15, owner: "Profile step time"); measured, no code changed
+
+**The starting point:**
+- The real Qwen4 after the threadgroup-memory change: 18.3 ms of GPU time a step, 21.6 ms
+  by wall clock (46 tokens/s). That is one plain run, not repeated.
+- A step is one command buffer of 1,343 kernel calls, all on one serial encoder.
+- The tests and raw output are in `docs/STAGE8_STEP_MEASUREMENTS.md`.
+- An independent check (three readers, each checked by a verifier) corrected the first
+  draft; its corrections are in what follows.
+
+**The GPU's 18.3 ms.** These are estimates from two methods that do not fully agree:
+- *Kernel alone:* synthetic weights, one buffer reused. It gives a lower bound, because a
+  buffer of a few MB may stay in the GPU's caches, while a real step reads about 3.1 GB of
+  distinct weights once.
+- *Real weights, profiled:* one command buffer per call. Its extra cost per call is not
+  constant: 5.8 µs on average, at most about 3.2 µs for the smallest calls. So subtracting
+  it is only approximate.
+
+| Part of a step | Calls | Kernel alone | From the real profile |
+|---|---:|---:|---:|
+| Q8_0 products (attention, delta net, shared expert, hyper-connections) | 412 | 5.3 ms | up to 7.0 ms |
+| Expert products (Q4_K, Q5_K, Q6_K; 8 picks each) | 120 | about 3.1 ms | about 4.7 ms |
+| Output head (Q6_K, 248,320 × 2,048, 417 MB) | 1 | 1.46 ms (285 GB/s) | 1.46 ms |
+| `moe_shared_gate`, `delta_rule`, `moe_route`, `delta_l2` | 140 | | 4.6–5.0 ms together |
+| Router (f32), paged attention, PLE (bf16) | 62 | | about 1.4 ms |
+| Small element-wise calls (norms, hyper-connection mixing, swiglu, …) | 618 | about 0.7 ms at 1.1 µs a call | |
+
+**What each part is bound by:**
+- **The output head:**
+  - nothing overlaps it, since the next step needs its logits;
+  - at 285 GB/s it is well below the 480–570 GB/s the largest Q8_0 matrices reach;
+  - at about 500 GB/s it would take about 0.83 ms, a saving of about 0.6 ms (an estimate;
+    not measured for Q6_K);
+  - a wider threadgroup shape, (16 rows, 512 threads), measured 1,464 → 1,295 µs, in
+    either order.
+- **`moe_shared_gate`:**
+  - one SIMD group per token, and lane 0 runs a single 2,048-step fma chain;
+  - that chain keeps the bits of the old one-thread GPU kernel. It is not the order
+    `dequant.metal` documents for products (64-column chunks added in order). The CPU
+    reference uses its own NEON dot (4 × 4 accumulators), so this kernel's bits match
+    neither the CPU nor the chunked order;
+  - it reads only the FFN norm's output, so it, and the whole shared-expert branch, could
+    run beside the routed experts. Today all of it is encoded after them.
+- **`moe_route`:** on the critical path (router → route → expert products need its picks).
+  Its only possible partner is the shared-expert branch.
+- **`delta_rule`:**
+  - not a serial chain: 32 threadgroups of 128 threads, each thread with 2 × 128 fmas;
+  - it reads and writes about 2.1 MB of state a layer twice;
+  - thread j's state row is 512 bytes from thread j+1's, so a SIMD group's load touches 32
+    cache lines. That gives about 78–155 GB/s, so the access pattern is the likely limit
+    (not measured alone).
+- **The Q8_0 products:**
+  - the largest run at 460–480 GB/s at today's shape (kernel alone);
+  - `hc_down_inject` (260 × 8,192, 80 a step) runs at 165 GB/s, 1.1 ms;
+  - one sweep found shapes up to 16% faster (`attn_qkv_gate` 55.9 → 46.8 µs at (8, 512)).
+    It was not repeated in alternating order, so the gains are unconfirmed.
+- **The expert products:** about 200 GB/s. Shape changes were inside the noise
+  (repeated in alternating order, 3 samples each).
+- **Dispatch:**
+  - a tiny dependent call costs about 1.1 µs on the serial encoder; the smallest product
+    about 2.5 µs;
+  - on a concurrent encoder, calls that do not depend on each other cost 0.33 µs (tiny)
+    and run 1.8× faster (small Q8_0 products);
+  - the saving in a real step depends on how many calls are independent (q/k/v, the
+    gate/up pairs, the shared-expert branch beside the routed one). Not counted yet.
+
+**The 3.2 ms a step spends outside the GPU:**
+- The harness's `top_two` (a double-precision log-softmax over 248,320 logits) takes
+  0.65–0.76 ms alone. That is the test harness, not the engine.
+- Encoding a step-sized pass takes about 0.2 ms, and commit to done 0.2–0.5 ms (synthetic
+  calls).
+- About 2 ms is unexplained. It needs a CPU profile of a real-model run.
+
+**Compared with llama.cpp:** its 73.6 tokens/s (13.6 ms a step) is from an empty context,
+one repetition. Vortex's figures are after a 2,000-token prompt, so they are not like for
+like. Paged attention is about 0.5 ms a step, so the difference is probably small.
+Unverified.
+
+**What could be done next (each needs the owner's word; savings are estimates):**
+1. **Run the shared-expert branch and `moe_shared_gate` beside the routed experts.**
+   - This needs a concurrent encoder with barriers, or a second queue. It is the largest
+     independent block: about 0.6 ms of Q8_0 products, 40 swiglu and 1.2–1.6 ms of the
+     gate.
+   - It keeps every bit.
+2. **Give `moe_shared_gate` the documented chunked order.** It would then parallelise
+   like any other product, but it **changes bits** against today's GPU output. The owner
+   decides.
+3. **Lay out `delta_rule`'s state so a SIMD group reads contiguous memory.** Keeps bits if
+   each thread's sum order is unchanged. Up to about 1 ms.
+4. **The output head:** about 0.6 ms if it reached the big Q8_0 matrices' bandwidth; 0.16
+   ms measured from shape alone.
+5. **Q8_0 shapes and `hc_down_inject`:** up to about 0.5 ms, unconfirmed.
+6. **Find the 2 ms of host time:** a CPU profile of a real-model run (Docker stopped).
+
 ### Stage 9: more families
 
 Each family is a recipe over existing blocks plus whatever it adds. Each is tested on a tiny

@@ -10,6 +10,21 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-15, where a step's time goes (owner: "Profile step time"); measured, no code
+  changed; the record committed locally, not pushed.**
+  - Of the 18.3 ms of GPU time a step (estimates; the method's limits are written down):
+    - the Q8_0 products 5.3–7.0 ms; the expert products 3.1–4.7 ms; the output head
+      1.46 ms;
+    - `moe_shared_gate`, `delta_rule`, `moe_route` and `delta_l2` 4.6–5.0 ms;
+    - 618 small calls about 0.7 ms.
+  - Outside the GPU, 3.2 ms a step: the harness's `top_two` 0.65–0.76 ms; about 2 ms
+    unexplained.
+  - The candidates, with what each would save, are in MODEL_SUPPORT_PLAN.md, "Stage 8:
+    where a step's time goes". The tests and raw output are in
+    `docs/STAGE8_STEP_MEASUREMENTS.md`.
+  - **Waiting for the owner:** which to do. Only "give `moe_shared_gate` the chunked
+    order" changes bits.
+
 - **2026-12-15, the small-batch matrix kernels reserve only the threadgroup memory they
   use (owner: "Yes, implement it"); committed locally, not pushed.**
   - `Grid::Shared` sets the length per call; same bits (new widest-row test against the
