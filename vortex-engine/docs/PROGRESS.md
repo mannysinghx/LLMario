@@ -10,8 +10,20 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-15, stage 7 parts A to E pushed (owner: "Yes, CI then push").**
+  - Pushed 0c50df8 to the new branch `claude/vortex-stage7-gpu` (no force). It carries the
+    stage 6 record commit f25907a and every stage 7 commit up to the Docker restart.
+  - Local CI on 0c50df8, clean checkouts: engine CI PASS (macOS 465 passed, Linux 424, 0
+    failed, 0 warning lines, Vulkan tests run); repository CI PASS (linux-test 493,
+    macos-test 514, both engine e2e 4, desktop 32, licences ok; Windows not reproducible on
+    a Mac). Records under `.git/ci-local/`.
+  - This record commit is local and not pushed.
+  - Docker is running again with both containers up (owner: "Yes, restart Docker").
+  - **Next, waiting for the owner:** stage 8 (memory and speed; recommended first, given the
+    gap to llama.cpp below), part F (Vulkan), IQ4_NL matrices (not needed by the real file).
+
 - **2026-12-14 20:30, stage 7 part E done: the real Qwen4 runs on Metal (owner: "go ahead and
-  stop the docker for now and do the thing").** Committed locally, not pushed.
+  stop the docker for now and do the thing").** Pushed with the entry above.
   - Docker Desktop is stopped (owner's word; in OPS_LOG). To undo: start Docker Desktop, then
     `docker start forma-workflows-n8n-1` (threatclaw-decoy restarts by itself).
   - Swap did not move in any run (2 GB guard). Short prompts: all three are the CPU's tokens.
@@ -23,8 +35,6 @@ existing engine under `crates/engine/`; two files were ported from it by copying
   - Inputs and outputs (scratchpad, not kept): the prompt and id files listed below, and
     `metal-real.jsonl`, `metal-long.jsonl`, `steps-dense-2000-metal.txt`,
     `llama-bench-metal.txt`.
-  - **Waiting for the owner:** restarting Docker; IQ4_NL matrices now or later; part F
-    (Vulkan); pushing (both local CI scripts first).
 
 - **2026-12-14 17:29, stage 7 part E on the real file: on hold (owner: "Hold the run").**
   - The owner chose to free memory first ("I'll free memory"). The check at 17:29 found
