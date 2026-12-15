@@ -1175,7 +1175,7 @@ refuses every block below by name (part F); Metal refuses none of them.
 - part F (Vulkan);
 - IQ4_NL matrices.
 
-#### Stage 7 part E: the real Qwen4 on Metal (2026-12-14, owner: "Yes, run part E"); stopped
+#### Stage 7 part E: the real Qwen4 on Metal (2026-12-14, owner: "Yes, run part E"); done
 
 - **How it is run.** `real_qwen4.rs` and `real_logits.rs` take `VORTEX_REAL_BACKEND=metal`
   (default `cpu`), so Metal runs the same prompts the same way as the CPU did in stages 5
@@ -1196,10 +1196,37 @@ refuses every block below by name (part F); Metal refuses none of them.
   engine. llama.cpp's Metal backend wraps the file the same way, so it would pay the same.
   Stage 8's "experts resident by use" is the fix for this; until then the real file on Metal
   needs 36 GB of free memory.
-- **Waiting for the owner:** how to go on (see PROGRESS.md).
 - **On hold (owner, 2026-12-14 17:29: "Hold the run").** After the owner freed memory, the
   check found 14.5 GB free or reclaimable and swap at 14.8 of 16 GB; Docker's virtual machine
   had grown to 15.6 GB. The run needs about 40 GB free. Nothing was run.
+- **Third try: done (owner, 20:12: "go ahead and stop the docker for now and do the thing").**
+  Docker Desktop was stopped (logged in OPS_LOG with how to undo it). At 20:20, 34.9 GB was
+  free or reclaimable, the compressor held 3.2 GB and swap 5.2 GB. Every run below was under
+  the 2 GB guard, and swap did not move in any of them (5,151 to 5,155 MB at start, end and
+  peak). So the second try's stop came from memory held by other programs, Docker above all.
+- **The three short prompts** (stage 5's): Metal's tokens are the CPU's in all three, id for
+  id (23, 32 and 32 tokens), and the same again on a second run.
+- **The long prompts** (stage 6's, context 8,192):
+  - 2,100 tokens: 32 of 32 the CPU's; 7,957 tokens: 38 of 38, and the answer "4719";
+  - 2,000 tokens: 30 of 32, then a near-tie. `real_logits` on Metal, following the CPU's
+    tokens: at step 30 three tokens are within 0.3 of each other on both backends (the
+    CPU's top is at −1.13, Metal's at −1.10; Metal's first choice, 6891, is third on the
+    CPU). Over the 32 steps, the chosen token's log-probability differs from the CPU's by
+    0.016 on average and 0.19 at most (at that step). For scale, the CPU and llama.cpp
+    differed by 0.02 to 0.07 on average and 0.24 at most in stage 6. Not a fault.
+- **Speed and memory on Metal** (one run each; warm, after a first run paged the file in):
+
+  | | vortex | llama.cpp b13132 |
+  |---|---:|---:|
+  | Prefill, 2,000 tokens | 62 t/s (32.2 s to the first token) | 1,216 t/s (`llama-bench pp2000`) |
+  | Decode | 14.5 to 15.3 t/s (short prompts) | 73.7 t/s (`tg32`) |
+  | Footprint at peak (`/usr/bin/footprint`, 2 s samples, mapped weights not counted) | 878 MB | 482 MB |
+
+  Vortex's prefill is about 20 times slower and its decode about 5 times slower; vortex's
+  numbers include tokenizing and sampling, llama-bench's do not, so the decode gap is a
+  little smaller than shown. The first, cold run decoded at about 7 t/s while the file was
+  paged in. Against the CPU (stage 5 and 6 runs), Metal is 2.3 times faster at prefill and
+  3 times faster at decode. Closing the gap with llama.cpp is stage 8's work.
 
 ### Stage 8: memory and speed
 

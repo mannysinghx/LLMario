@@ -10,6 +10,22 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-14 20:30, stage 7 part E done: the real Qwen4 runs on Metal (owner: "go ahead and
+  stop the docker for now and do the thing").** Committed locally, not pushed.
+  - Docker Desktop is stopped (owner's word; in OPS_LOG). To undo: start Docker Desktop, then
+    `docker start forma-workflows-n8n-1` (threatclaw-decoy restarts by itself).
+  - Swap did not move in any run (2 GB guard). Short prompts: all three are the CPU's tokens.
+    Long prompts: 2,100 and 7,957 tokens match the CPU fully ("4719"); 2,000 tokens matches
+    30 of 32, then a three-way near-tie (log-probabilities within 0.016 of the CPU on
+    average, 0.19 at most). Details: MODEL_SUPPORT_PLAN.md, "Stage 7 part E".
+  - Speed against llama.cpp b13132 on Metal: prefill 62 against 1,216 t/s, decode about 15
+    against 74 t/s; footprint 878 against 482 MB. Stage 8's work.
+  - Inputs and outputs (scratchpad, not kept): the prompt and id files listed below, and
+    `metal-real.jsonl`, `metal-long.jsonl`, `steps-dense-2000-metal.txt`,
+    `llama-bench-metal.txt`.
+  - **Waiting for the owner:** restarting Docker; IQ4_NL matrices now or later; part F
+    (Vulkan); pushing (both local CI scripts first).
+
 - **2026-12-14 17:29, stage 7 part E on the real file: on hold (owner: "Hold the run").**
   - The owner chose to free memory first ("I'll free memory"). The check at 17:29 found
     14.5 GB free or reclaimable and swap at 14.8 of 16 GB, short of the ~40 GB the run needs.
