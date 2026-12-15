@@ -724,6 +724,22 @@ M = [
   "        let end = end.min(mapped(part));", "        let end = end.max(0);", "metal"),
  ("metal spans: a matrix is read at its file offset, not its offset in the span", "engine-backend", BK+"metal/mod.rs",
   "            .map(|(_, start, _, buf)| (buf, (m.offset - start) as u64))", "            .map(|(_, _start, _, buf)| (buf, m.offset as u64))", "metal"),
+ ("metal route: within a lane an equal probability goes to the later expert", "engine-backend", MTL+"moe.metal",
+  "            if (!isnan(v) && (best == NONE || v > best_p)) {", "            if (!isnan(v) && (best == NONE || v >= best_p)) {", "metal"),
+ ("metal route: a NaN first expert is not taken", "engine-backend", MTL+"moe.metal",
+  "        const bool take_first = isnan(first_all_p);", "        const bool take_first = false;", "metal"),
+ ("metal route: the softmax's sum is added lanes last to first", "engine-backend", MTL+"moe.metal",
+  "            sum += simd_shuffle(v, ushort(l));", "            sum += simd_shuffle(v, ushort(width - 1u - l));", "metal"),
+ ("metal route: a pick is never marked taken", "engine-backend", MTL+"moe.metal",
+  "            taken |= 1ul << (pick / width);", "            taken |= 0ul;", "metal"),
+ ("metal route: each lane takes its own largest score", "engine-backend", MTL+"moe.metal",
+  "    const float max_score = simd_max(local_max);", "    const float max_score = local_max;", "metal"),
+ ("metal route: a pick's weight is lane 0's best", "engine-backend", MTL+"moe.metal",
+  "            pw[j] = take_first ? first_all_p : best_all_p;", "            pw[j] = take_first ? first_all_p : best_p;", "metal"),
+ ("metal route: more experts allowed than a lane's mask holds", "engine-backend", BK+"metal/mod.rs",
+  "    if experts > 64 * width {", "    if experts > 65 * width {", "metal"),
+ ("metal route: routed one thread per token", "engine-backend", BK+"metal/mod.rs",
+  "                        &[(&b.probs, 0), (&b.picks, 0), (&b.pick_weights, 0)],\n                        Grid::Groups(t, 1, 1),", "                        &[(&b.probs, 0), (&b.picks, 0), (&b.pick_weights, 0)],\n                        Grid::Threads(t, 1, 1),", "metal"),
 ]
 only = set(sys.argv[1:])
 originals = {}

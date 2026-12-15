@@ -22,50 +22,99 @@ struct MoeParams {
     uint shared_gate_offset;  // in floats, into the vectors buffer
 };
 
-// One thread per token.
+// One SIMD group per token (stage 8). The same results, bit for bit, as the one-thread kernel
+// it replaced (kept in crates/engine-backend/src/metal/moe_route_serial.metal, which a test
+// runs against this one):
+//   - the largest score: fmax, which ignores NaNs, in any order (only a zero's sign can depend
+//     on the order, and exp(x - 0) does not);
+//   - the softmax's sum added in increasing expert order, each lane adding every value through
+//     simd_shuffle, so all lanes hold the same sum;
+//   - each of the k picks as the old scan made it: the first expert not yet taken if its
+//     probability is a NaN, otherwise the largest probability that is not a NaN, ties to the
+//     lower index;
+//   - the weights normalised, scaled and sorted by lane 0, as before.
+// A lane holds experts lane, lane + width, ...; which of them are taken is a bit each in a
+// 64-bit mask, so a model may have at most 64 * width experts (checked when the backend loads).
 kernel void moe_route(
     constant MoeParams &p [[buffer(0)]],
     device float *probs [[buffer(1)]],
     device uint *picks [[buffer(2)]],
     device float *pick_weights [[buffer(3)]],
-    uint id [[thread_position_in_grid]])
+    uint token [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]],
+    uint width [[threads_per_simdgroup]])
 {
-    if (id >= p.tokens) {
+    if (token >= p.tokens) {
         return;
     }
-    device float *pr = probs + ulong(id) * p.experts;
-    float max_score = -INFINITY;
-    for (uint e = 0; e < p.experts; e++) {
-        max_score = fmax(max_score, pr[e]);
+    const uint experts = p.experts;
+    device float *pr = probs + ulong(token) * experts;
+    float local_max = -INFINITY;
+    for (uint e = lane; e < experts; e += width) {
+        local_max = fmax(local_max, pr[e]);
     }
+    const float max_score = simd_max(local_max);
     float sum = 0.0f;
-    for (uint e = 0; e < p.experts; e++) {
-        float v = exp(pr[e] - max_score);
-        pr[e] = v;
-        sum += v;
+    for (uint base = 0; base < experts; base += width) {
+        const uint e = base + lane;
+        float v = 0.0f;
+        if (e < experts) {
+            v = exp(pr[e] - max_score);
+            pr[e] = v;
+        }
+        for (uint l = 0; l < width && base + l < experts; l++) {
+            sum += simd_shuffle(v, ushort(l));
+        }
     }
-    float inv = 1.0f / sum;
-    for (uint e = 0; e < p.experts; e++) {
+    const float inv = 1.0f / sum;
+    for (uint e = lane; e < experts; e += width) {
         pr[e] *= inv;
     }
-    device uint *pk = picks + ulong(id) * p.k;
-    device float *pw = pick_weights + ulong(id) * p.k;
+    device uint *pk = picks + ulong(token) * p.k;
+    device float *pw = pick_weights + ulong(token) * p.k;
+    // An index no expert has.
+    const uint NONE = 0xFFFFFFFFu;
+    ulong taken = 0;
     for (uint j = 0; j < p.k; j++) {
-        int best = -1;
-        for (uint e = 0; e < p.experts; e++) {
-            bool taken = false;
-            for (uint i = 0; i < j; i++) {
-                taken = taken || pk[i] == e;
-            }
-            if (taken) {
+        uint first = NONE;
+        float first_p = 0.0f;
+        uint best = NONE;
+        float best_p = -INFINITY;
+        uint slot = 0;
+        for (uint e = lane; e < experts; e += width, slot++) {
+            if (((taken >> slot) & 1ul) != 0ul) {
                 continue;
             }
-            if (best < 0 || pr[e] > pr[uint(best)]) {
-                best = int(e);
+            const float v = pr[e];
+            if (first == NONE) {
+                first = e;
+                first_p = v;
+            }
+            if (!isnan(v) && (best == NONE || v > best_p)) {
+                best = e;
+                best_p = v;
             }
         }
-        pk[j] = uint(best);
-        pw[j] = pr[uint(best)];
+        const uint first_all = simd_min(first);
+        const float top = simd_max(best == NONE ? -INFINITY : best_p);
+        const uint best_all = simd_min(best != NONE && best_p == top ? best : NONE);
+        // The values come from the lanes that hold them (a lane's first and best are the
+        // group's when the index is), not from memory other lanes wrote, and keep their bits
+        // (simd_max may give +0 where the expert holds -0).
+        const float first_all_p = simd_shuffle(first_p, ushort(first_all % width));
+        const float best_all_p = simd_shuffle(best_p, ushort(best_all % width));
+        const bool take_first = isnan(first_all_p);
+        const uint pick = take_first ? first_all : best_all;
+        if (pick % width == lane) {
+            taken |= 1ul << (pick / width);
+        }
+        if (lane == 0u) {
+            pk[j] = pick;
+            pw[j] = take_first ? first_all_p : best_all_p;
+        }
+    }
+    if (lane != 0u) {
+        return;
     }
     if (p.normalize != 0u) {
         float total = 0.0f;

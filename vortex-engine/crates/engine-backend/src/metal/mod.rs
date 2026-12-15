@@ -267,6 +267,19 @@ struct GemvParams {
     indirect: u32,
 }
 
+/// Whether `moe_route` can route among `experts`: a lane of its SIMD group (of `width`) holds
+/// every `width`-th expert and marks the ones taken in a 64-bit mask.
+fn route_fits(experts: usize, width: usize) -> Result<()> {
+    if experts > 64 * width {
+        return Err(EngineError::Unsupported(format!(
+            "a mixture of {experts} experts; the Metal routing kernel handles at most {} \
+             (64 for each of a SIMD group's {width} threads)",
+            64 * width
+        )));
+    }
+    Ok(())
+}
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct MoeParams {
@@ -863,6 +876,7 @@ impl MetalBackend {
                 m.expert_intermediate_size as usize,
             )
         });
+        route_fits(moe_experts, gpu.width(Kernel::MoeRoute))?;
         let kv_dim = layout.token_elems();
         let t = opts.max_batch_tokens;
         let rows = opts.max_batch_rows;
@@ -2135,7 +2149,7 @@ impl MetalBackend {
                         Kernel::MoeRoute,
                         &params,
                         &[(&b.probs, 0), (&b.picks, 0), (&b.pick_weights, 0)],
-                        Grid::Threads(t, 1, 1),
+                        Grid::Groups(t, 1, 1),
                     );
                     let e0 = &m.experts[0];
                     let rows = t * k;
@@ -2359,7 +2373,149 @@ impl ComputeBackend for MetalBackend {
 
 #[cfg(test)]
 mod tests {
+    use super::gpu::SHADER_SOURCE;
     use super::*;
+
+    #[test]
+    fn the_routing_kernel_takes_up_to_64_experts_a_thread() {
+        assert!(route_fits(0, 32).is_ok());
+        assert!(route_fits(256, 32).is_ok());
+        assert!(route_fits(2048, 32).is_ok());
+        assert!(matches!(
+            route_fits(2049, 32),
+            Err(EngineError::Unsupported(m)) if m.contains("2049") && m.contains("2048")
+        ));
+        assert!(route_fits(1024, 16).is_ok());
+        assert!(route_fits(1025, 16).is_err());
+    }
+
+    /// Scores for one token of `experts`, of kind `kind` (see the match).
+    fn route_scores(kind: usize, experts: usize, state: &mut u64) -> Vec<f32> {
+        let mut next = || {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            (*state >> 32) as u32
+        };
+        let unit = |b: u32| b as f32 / u32::MAX as f32;
+        let at = next() as usize % experts;
+        (0..experts)
+            .map(|e| {
+                let b = next();
+                match kind {
+                    // Spread scores, as a router gives.
+                    0 => (unit(b) - 0.5) * 8.0,
+                    // All the same: the tie rule alone chooses.
+                    1 => 0.5,
+                    // A few values, so many ties.
+                    2 => ((unit(b) - 0.5) * 4.0).round(),
+                    // One NaN: every probability is a NaN.
+                    3 if e == at => f32::NAN,
+                    3 => unit(b),
+                    // All NaNs, all minus infinity (then every probability is a NaN too).
+                    4 => f32::NAN,
+                    5 => f32::NEG_INFINITY,
+                    // One infinity.
+                    6 if e == at => f32::INFINITY,
+                    6 => unit(b),
+                    // Zeros of both signs.
+                    7 => {
+                        if b % 2 == 0 {
+                            0.0
+                        } else {
+                            -0.0
+                        }
+                    }
+                    // One large score, the rest 110 to 120 below it: their probabilities
+                    // are 0 (exp gives 0 below about -103.3), so the picks after the first
+                    // are ties.
+                    8 if e == at => 100.0,
+                    8 => -10.0 - unit(b) * 10.0,
+                    // One score of 0, the rest 80 to 95 below it, across the smallest normal
+                    // float (exp(-87.3)): those above it stay, those below it come out as 0
+                    // on Apple GPUs (measured on an M-series GPU, 2026-12-15).
+                    9 if e == at => 0.0,
+                    9 => -80.0 - unit(b) * 15.0,
+                    // Any bit pattern.
+                    _ => f32::from_bits(b),
+                }
+            })
+            .collect()
+    }
+
+    /// The SIMD-group `moe_route` (stage 8) against the one-thread kernel it replaced
+    /// (`moe_route_serial.metal`): the probabilities, picks and weights, bit for bit, over
+    /// expert counts below, at and above a SIMD group and up to the most it takes, and scores
+    /// with ties, NaNs, infinities, zeros of both signs and probabilities that underflow to 0.
+    #[test]
+    fn the_simd_group_route_gives_the_bits_of_the_one_thread_route() {
+        let simd = Gpu::new().unwrap();
+        let serial = Gpu::with_source(
+            &(SHADER_SOURCE.replace("kernel void moe_route(", "kernel void moe_route_simd(")
+                + include_str!("moe_route_serial.metal")),
+        )
+        .unwrap();
+        let width = simd.width(Kernel::MoeRoute);
+        const TOKENS: usize = 23;
+        const KINDS: usize = 11;
+        let mut state = 0x2545_F491_4F6C_DD1Du64;
+        let mut cases = 0;
+        for experts in [1, 7, width, width + 1, 60, 128, 256, 257, 64 * width] {
+            for k in [1, experts.min(8), experts.min(64)] {
+                for (normalize, scale) in [(0u32, 1.0f32), (1, 1.0), (1, 2.5), (0, 0.75)] {
+                    let input: Vec<f32> = (0..TOKENS)
+                        .flat_map(|t| route_scores((t + cases) % KINDS, experts, &mut state))
+                        .collect();
+                    let params = MoeParams {
+                        experts: experts as u32,
+                        k: k as u32,
+                        tokens: TOKENS as u32,
+                        hidden: 0,
+                        normalize,
+                        scale,
+                        has_shared: 0,
+                        shared_gate_offset: 0,
+                    };
+                    let run = |gpu: &Gpu, grid: Grid| {
+                        let probs = gpu.alloc(input.len() * 4).unwrap();
+                        let picks = gpu.alloc(TOKENS * k * 4).unwrap();
+                        let weights = gpu.alloc(TOKENS * k * 4).unwrap();
+                        // SAFETY: a fresh buffer, no kernel running.
+                        unsafe { probs.view_mut::<f32>(input.len()) }.copy_from_slice(&input);
+                        let pass = gpu.pass().unwrap();
+                        pass.run(
+                            Kernel::MoeRoute,
+                            &params,
+                            &[(&probs, 0), (&picks, 0), (&weights, 0)],
+                            grid,
+                        );
+                        pass.finish().unwrap();
+                        // SAFETY: the pass has finished.
+                        unsafe {
+                            (
+                                probs.view::<u32>(input.len()).to_vec(),
+                                picks.view::<u32>(TOKENS * k).to_vec(),
+                                weights.view::<u32>(TOKENS * k).to_vec(),
+                            )
+                        }
+                    };
+                    let want = run(&serial, Grid::Threads(TOKENS, 1, 1));
+                    let got = run(&simd, Grid::Groups(TOKENS, 1, 1));
+                    let what = format!("{experts} experts, k {k}, normalize {normalize}");
+                    assert_eq!(got.0, want.0, "probabilities: {what}");
+                    assert_eq!(got.1, want.1, "picks: {what}");
+                    assert_eq!(got.2, want.2, "weights: {what}");
+                    // The picks are k different experts, in increasing order.
+                    for row in got.1.chunks(k) {
+                        assert!(row.windows(2).all(|w| w[0] < w[1]), "{what}: {row:?}");
+                        assert!(row.iter().all(|&e| (e as usize) < experts), "{what}");
+                    }
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 9 * 3 * 4);
+    }
 
     #[test]
     fn the_norm_kernel_is_given_a_thread_an_element_where_it_can_be() {

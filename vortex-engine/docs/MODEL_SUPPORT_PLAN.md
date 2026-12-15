@@ -1518,6 +1518,50 @@ stopped, swap flat at 4,023 MB in every run; `memory-sample.py` beside each):
   (`scripts/long-prompts-qwen4.py`, the dense 2,000-token prompt); the 32-token prompt is
   its first 32 ids.
 
+#### Stage 8: a faster `moe_route` (2026-12-15, owner: "Yes, moe_route first")
+
+Part A found that `moe_route` took 40% of a step's GPU time on the real Qwen4: 0.8 ms a call.
+
+- **The kernel** (`shaders/metal/moe.metal`) now runs one SIMD group per token instead of
+  one thread:
+  - each lane holds every 32nd expert;
+  - the largest score is `simd_max` of each lane's `fmax`;
+  - the softmax's sum is still added in increasing expert order, every lane adding all the
+    values through `simd_shuffle`;
+  - each of the k picks is a `simd_max` and `simd_min` over the lanes, with the old rule
+    kept: the first untaken expert if its probability is a NaN, otherwise the largest that
+    is not, ties to the lower index. The values come from the lanes that hold them, so they
+    keep their bits.
+  - A lane marks its taken experts in a 64-bit mask, so a model may have at most 64 × 32 =
+    2,048 experts. More is refused by name when the backend loads (`route_fits`). The
+    real Qwen4 has 256.
+- **The same bits as before:** `the_simd_group_route_gives_the_bits_of_the_one_thread_route`
+  compiles the old kernel (kept as `metal/moe_route_serial.metal`, used only by this test) in
+  its place. Over 108 cases (1 to 2,048 experts, k from 1 to 64, with ties, NaNs,
+  infinities, zeros of both signs and probabilities that come out as 0), the probabilities,
+  picks and weights are the same bits.
+- **Speed** (256 experts, k = 8, GPU time a call in profile mode):
+
+  | Tokens | One thread a token | One SIMD group a token |
+  |---:|---:|---:|
+  | 1 (a step) | 996 µs | 25 µs |
+  | 512 (a prompt chunk) | 696 µs | 34 µs |
+
+  - For the 40 MoE layers of the real Qwen4, that is about 39 ms less GPU time per step,
+    out of 63 ms. Not yet run on the real file: that needs Docker stopped and the owner's
+    word.
+- **Checks:**
+  - fmt and clippy (Rust 1.100.1) clean;
+  - workspace 436 passed, 0 failed, 47 ignored;
+  - the 160-case logits recording bit for bit, and zero allocations (neither has an MoE
+    model; the Metal MoE parity tests do);
+  - mutations M323 to M330, all caught.
+- **Review:** three reviewers (exact results, Metal execution, Rust and tests), each checked
+  by a verifier. One confirmed finding, in the test: a case said to give probabilities below
+  the smallest normal float did not. It now spans that boundary. A measurement showed this
+  GPU gives 0 below it, and the test's comment says so.
+- `moe_shared_gate` (7.7% of a step) has the same one-thread shape. It was not changed.
+
 ### Stage 9: more families
 
 Each family is a recipe over existing blocks plus whatever it adds. Each is tested on a tiny

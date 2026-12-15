@@ -10,6 +10,17 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-15, a faster `moe_route` (owner: "Yes, moe_route first"); committed locally on
+  `claude/vortex-stage8`, not pushed.**
+  - One SIMD group per token instead of one thread. The probabilities, picks and weights
+    are the same bits as before. GPU time per call: 996 µs → 25 µs for one token, 696 µs →
+    34 µs for 512. Details: MODEL_SUPPORT_PLAN.md, "Stage 8: a faster `moe_route`".
+  - Checks: workspace 436 passed, 0 failed; the recording bit for bit; zero allocations;
+    mutations M323 to M330 caught; the review's one finding (a test case) fixed.
+  - **Waiting for the owner:** a real-Qwen4 run to measure the step (Docker stopped);
+    `moe_shared_gate`, which has the same shape; part B; pushing (both local CI scripts
+    first).
+
 - **2026-12-15, stage 8 parts A and D1 built (owner: "Yes, start A and D1"); committed
   locally on `claude/vortex-stage8`, not pushed.**
   - A1, the profile mode; A2, the residency experiment (a buffer over a mapped file is
