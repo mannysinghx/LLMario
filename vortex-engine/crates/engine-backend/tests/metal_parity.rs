@@ -398,6 +398,59 @@ fn the_profile_mode_gives_the_same_bits_and_a_time_per_kernel() {
     );
 }
 
+/// The MoE block's concurrent sections (stage 8) give the bits of the same calls run one after
+/// another: Qwen3Moe experts at prompt lengths on both sides of the small-batch limit, and
+/// Qwen4's, with a shared expert in every layer, in both tensor layouts (a 49-token batch,
+/// then two-token decodes). The concurrent runs are repeated, to catch a result that depends
+/// on how the GPU happens to schedule them.
+#[test]
+fn the_concurrent_moe_gives_the_serial_bits() {
+    use common::parity::{Twin, options};
+    use common::qwen4::*;
+    use common::*;
+    use engine_backend::{BackendOptions, ComputeBackend, KvDtype};
+    use engine_core::ModelArch;
+    use engine_weights::Dtype;
+    const REPEATS: usize = 6;
+    let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<u32>>();
+    let model = write_gguf(&TinySpec::small(ModelArch::Qwen3Moe, Dtype::Q8_0));
+    for t in [1usize, 3, 24, 25, 40] {
+        let prompt = Rng::new(70 + t as u64).tokens(t + 1, model.spec.vocab);
+        let run = |concurrent: bool| {
+            let mut twin = Twin::<MetalBackend>::new(&model, options(16, KvDtype::F16), 1);
+            twin.dev.set_concurrency(concurrent);
+            twin.prompt_and_decode(0, &prompt, 4);
+            bits(twin.dev.logits(0).unwrap())
+        };
+        let serial = run(false);
+        for repeat in 0..REPEATS {
+            assert!(run(true) == serial, "Qwen3Moe, {t} tokens, repeat {repeat}");
+        }
+    }
+    let opts = BackendOptions {
+        block_tokens: 16,
+        kv_dtype: KvDtype::F32,
+        max_batch_tokens: 64,
+        max_batch_rows: 4,
+        max_context: TOP_K as usize,
+        state_slots: 2,
+    };
+    for spec in [Qwen4Spec::joined(), Qwen4Spec::split()] {
+        let weights = Arc::new(write_qwen4(&spec).open());
+        let run = |concurrent: bool| {
+            let mut metal = MetalBackend::new(weights.clone(), opts).unwrap();
+            metal.set_concurrency(concurrent);
+            let bytes = metal.kv_layout().block_bytes();
+            metal.alloc_kv_pool(8, bytes).unwrap();
+            bits(&fixture_engine(&mut metal))
+        };
+        let serial = run(false);
+        for repeat in 0..REPEATS {
+            assert!(run(true) == serial, "{spec:?}, repeat {repeat}");
+        }
+    }
+}
+
 /// Unified memory: the pool the kernels compute into is host memory the cache can address.
 #[test]
 fn the_pool_is_host_memory() {

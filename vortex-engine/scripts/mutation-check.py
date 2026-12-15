@@ -739,7 +739,7 @@ M = [
  ("metal route: more experts allowed than a lane's mask holds", "engine-backend", BK+"metal/mod.rs",
   "    if experts > 64 * width {", "    if experts > 65 * width {", "metal"),
  ("metal route: routed one thread per token", "engine-backend", BK+"metal/mod.rs",
-  "                        &[(&b.probs, 0), (&b.picks, 0), (&b.pick_weights, 0)],\n                        Grid::Groups(t, 1, 1),", "                        &[(&b.probs, 0), (&b.picks, 0), (&b.pick_weights, 0)],\n                        Grid::Threads(t, 1, 1),", "metal"),
+  "                            &[(&b.probs, 0), (&b.picks, 0), (&b.pick_weights, 0)],\n                            Grid::Groups(t, 1, 1),", "                            &[(&b.probs, 0), (&b.picks, 0), (&b.pick_weights, 0)],\n                            Grid::Threads(t, 1, 1),", "metal"),
  ("metal shared gate: a block of 16 columns is added last to first", "engine-backend", MTL+"moe.metal",
   "                    dot = fma(gv[u], xv[u], dot);", "                    dot = fma(gv[15u - u], xv[15u - u], dot);", "metal"),
  ("metal shared gate: the columns after the last block of 16 are left out", "engine-backend", MTL+"moe.metal",
@@ -751,7 +751,7 @@ M = [
  ("metal shared gate: every other column is not copied", "engine-backend", MTL+"moe.metal",
   "        for (uint i = lane; i < n; i += width) {\n            sg[i]", "        for (uint i = lane; i < n; i += 2u * width) {\n            sg[i]", "metal"),
  ("metal shared gate: one thread per token", "engine-backend", BK+"metal/mod.rs",
-  "                            &[(&b.n, 0), (&b.vectors, 0), (&b.shared_gates, 0)],\n                            Grid::Groups(t, 1, 1),", "                            &[(&b.n, 0), (&b.vectors, 0), (&b.shared_gates, 0)],\n                            Grid::Threads(t, 1, 1),", "metal"),
+  "                                &[(&b.n, 0), (&b.vectors, 0), (&b.shared_gates, 0)],\n                                Grid::Groups(t, 1, 1),", "                                &[(&b.n, 0), (&b.vectors, 0), (&b.shared_gates, 0)],\n                                Grid::Threads(t, 1, 1),", "metal"),
  ("metal threadgroup memory: the length is not rounded up to 16", "engine-backend", BK+"metal/gpu.rs",
   "    let bytes = bytes.next_multiple_of(16);", "    let bytes = bytes;", "metal"),
  ("metal threadgroup memory: the Q6_K small-batch kernel is not given its memory", "engine-backend", BK+"metal/gpu.rs",
@@ -766,6 +766,42 @@ M = [
   "                gemv_shared_bytes(group_rows, m.cols),\n                m.rows.div_ceil(group_rows),\n                rows,", "                gemv_shared_bytes(1, m.cols),\n                m.rows.div_ceil(group_rows),\n                rows,", "metal"),
  ("metal threadgroup memory: a device with enough is refused", "engine-backend", BK+"metal/mod.rs",
   "        if most_shared < GEMV_PARTS * 4 {", "        if most_shared < GEMV_PARTS * 16 {", "metal"),
+ ("metal concurrency: a barrier is not encoded", "engine-backend", BK+"metal/gpu.rs",
+  "        if self.overlap {\n            self.encoder\n                .borrow()\n                .memoryBarrierWithScope", "        if false {\n            self.encoder\n                .borrow()\n                .memoryBarrierWithScope", "metal"),
+ ("metal concurrency: a barrier does not start a new level", "engine-backend", BK+"metal/gpu.rs",
+  "            self.barriers.set(self.barriers.get() + 1);\n        }\n        self.level_len.set(0);", "            self.barriers.set(self.barriers.get() + 1);\n        }", "metal"),
+ ("metal concurrency: a read beside a write is allowed", "engine-backend", BK+"metal/gpu.rs",
+  "(w || t.writes)", "(w && t.writes)", "metal"),
+ ("metal concurrency: overlapping ranges of different buffers do not clash", "engine-backend", BK+"metal/gpu.rs",
+  "t.start < e && s < t.end", "t.start == s && e == t.end", "metal"),
+ ("metal concurrency: a clash is let through", "engine-backend", BK+"metal/gpu.rs",
+  "        if let Some((i, w, t)) = clash {\n            self.keep_fault(", "        if let Some((i, w, t)) = clash {\n            drop(", "metal"),
+ ("metal concurrency: calls in a section are not checked", "engine-backend", BK+"metal/gpu.rs",
+  "        if self.in_section.get() {\n            self.note(kernel, buffers);", "        if false {\n            self.note(kernel, buffers);", "metal"),
+ ("metal concurrency: the section's encoder is serial", "engine-backend", BK+"metal/gpu.rs",
+  "            self.switch(MTLDispatchType::Concurrent)?;", "            self.switch(MTLDispatchType::Serial)?;", "metal"),
+ ("metal concurrency: the section does not return to a serial encoder", "engine-backend", BK+"metal/gpu.rs",
+  "            self.switch(MTLDispatchType::Serial)?;\n", "            let _ = MTLDispatchType::Serial;\n", "metal"),
+ ("metal concurrency: the switch is ignored", "engine-backend", BK+"metal/gpu.rs",
+  "            overlap: self.concurrency.load(Ordering::Relaxed) && !profiling,", "            overlap: !profiling,", "metal"),
+ ("metal concurrency: the profile mode overlaps", "engine-backend", BK+"metal/gpu.rs",
+  "            overlap: self.concurrency.load(Ordering::Relaxed) && !profiling,", "            overlap: self.concurrency.load(Ordering::Relaxed),", "metal"),
+ ("metal concurrency: route's in-place softmax is not declared", "engine-backend", BK+"metal/gpu.rs",
+  "            MoeRoute => Some(0b111),", "            MoeRoute => Some(0b110),", "metal"),
+ ("metal concurrency: a matrix kernel's output is not declared", "engine-backend", BK+"metal/gpu.rs",
+  "| GemmQ6K => Some(0b100),", "| GemmQ6K => Some(0b010),", "metal"),
+ ("metal concurrency: an uncleared kernel is allowed in a level", "engine-backend", BK+"metal/gpu.rs",
+  "            MoeSharedGate => Some(0b100),\n            _ => None,", "            MoeSharedGate => Some(0b100),\n            _ => Some(0),", "metal"),
+ ("metal concurrency: a level holds one binding fewer than it may", "engine-backend", BK+"metal/gpu.rs",
+  "        if self.level_len.get() + buffers.len() > LEVEL_TOUCHES {", "        if self.level_len.get() + buffers.len() >= LEVEL_TOUCHES {", "metal"),
+ ("metal concurrency: a nested section skips its body", "engine-backend", BK+"metal/gpu.rs",
+  "            return body();", "            return Ok(());", "metal"),
+ ("metal MoE: the routing shares a level with the router", "engine-backend", BK+"metal/mod.rs",
+  "                        pass.barrier();\n                        // 2: the routing", "                        // 2: the routing", "metal"),
+ ("metal MoE: the experts' gate shares a level with the routing", "engine-backend", BK+"metal/mod.rs",
+  "                        pass.barrier();\n                        // 3: the chosen", "                        // 3: the chosen", "metal"),
+ ("metal concurrency: a barrier outside a section is encoded", "engine-backend", BK+"metal/gpu.rs",
+  "        if self.in_section.get() {\n            self.order();", "        if true {\n            self.order();", "metal"),
 ]
 only = set(sys.argv[1:])
 originals = {}
@@ -838,6 +874,13 @@ try:
             continue
         # A should_panic test that fails reads "test name - should panic ... FAILED".
         failed = sorted(set(re.findall(r"^test (\S+)(?: - should panic)? \.\.\. FAILED", text, re.M)))
+        # A test binary that crashes (Metal aborts on an encoder dropped without being ended,
+        # as when a test panics inside a pass) prints no FAILED line, and the tests left in it
+        # do not run; with --no-fail-fast the other binaries still do. A crash counts as caught,
+        # named by its binary: SIGABRT, SIGBUS or SIGSEGV (6, 10, 11 on macOS) only, never a
+        # binary killed from outside (SIGKILL under memory pressure), which is no verdict.
+        failed += sorted(set(f"{b} (crashed)" for b in re.findall(
+            r"process didn't exit successfully: `[^`]*/deps/([^`\s]+)[^`]*` \(signal: (?:6|10|11),", text)))
         passed = sum(int(x) for x in re.findall(r"^test result: \w+\. (\d+) passed", text, re.M))
         verdict = "CAUGHT" if failed else "NOT CAUGHT"
         record(f"M{n:02} {verdict} by {len(failed)} tests ({passed} still pass): {name}" + ("\n      " + ", ".join(failed[:8]) + (" ..." if len(failed) > 8 else "") if failed else ""))

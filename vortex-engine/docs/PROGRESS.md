@@ -10,8 +10,28 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-15, implemented: the MoE block's independent calls run together (owner: "Yes,
+  implement it"); committed locally, not pushed, not yet measured on the real Qwen4.**
+  - `Pass::concurrent` and `Pass::barrier` (gpu.rs); `Kernel::writes`; each call in a
+    section checked at encode time; three levels in the MoE block (mod.rs);
+    `MetalBackend::set_concurrency` (hidden) to switch it off.
+  - Proved:
+    - the workspace's tests: 454 passed, 0 failed, 47 ignored;
+    - concurrent against serial bit for bit (`the_concurrent_moe_gives_the_serial_bits`);
+    - both allocation tests;
+    - the logits recording: 152 cases, 0 mismatched against 1055b63;
+    - clippy 1.100.1;
+    - mutations M330, M336 and M344–M361 all caught.
+  - "As implemented" and what the review found: section 14 of
+    `docs/STAGE8_MOE_OVERLAP_DESIGN.md`.
+  - **Next, needs the owner's word:** the real Qwen4's 33 steps, plain and with the
+    switch off. Docker must be stopped. Bits must equal the stage 8 recording; record the
+    GPU ms, the wall tok/s and prefill.
+  - How to resume: `scripts/mutation-check.py 330 336 $(seq 344 361)`, alone, about 40
+    minutes. The real run is `steps-real-qwen4.py` with `compare-real-qwen4.py`.
+
 - **2026-12-15, design: run the shared expert beside the routed experts (owner: "Yes,
-  design it"); not implemented; the design committed locally.**
+  design it"); the design committed locally.**
   - `docs/STAGE8_MOE_OVERLAP_DESIGN.md`:
     - checked concurrent sections in `Pass`, with levels and barriers;
     - each kernel's write set, proved by a shader-source parse and canary runs;
@@ -19,7 +39,6 @@ existing engine under `crates/engine/`; two files were ported from it by copying
     - an on/off switch for comparing one build with itself.
   - Measured (synthetic, Qwen4 shapes): about 42 µs a layer saved; encoder switches free;
     barriers on named buffers not selective.
-  - **Waiting for the owner:** whether to implement it.
 
 - **2026-12-15, where a step's time goes (owner: "Profile step time"); measured, no code
   changed; the record committed locally, not pushed.**

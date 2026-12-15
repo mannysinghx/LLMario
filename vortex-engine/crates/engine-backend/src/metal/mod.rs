@@ -14,7 +14,10 @@
 //!
 //! The kernels are compiled from source when the backend is built; one that fails is
 //! [`EngineError::ShaderCompile`]. A batch is one command buffer, and the call returns when the
-//! GPU has finished it.
+//! GPU has finished it. Its calls run in the order encoded, except inside a concurrent section
+//! (the MoE block): there, calls between two barriers (a level) may run together. Every call
+//! of a section is checked when it is encoded against the others of its level, from the
+//! buffers each kernel writes; a clash is an error, never a race.
 //!
 //! # Unified memory
 //!
@@ -1422,9 +1425,21 @@ impl MetalBackend {
     /// so the results are unchanged. A batch that fails part-way has run the calls before the
     /// failure (with the mode off, a batch that fails while it is built runs none); a failed
     /// batch leaves its state slots unusable in either mode.
+    ///
+    /// The profile mode encodes concurrent sections serially, so each kernel's time is its
+    /// time alone; what running them together saves shows only in `gpu_seconds` with the mode
+    /// off.
     pub fn set_profile(&mut self, on: bool) {
         self.gpu.set_profiling(on);
         self.gpu_seconds = 0.0;
+    }
+
+    /// Whether the MoE block's independent calls may run together (on by default). Off, they
+    /// run one after another in the same order, which gives the same bits: for comparing a
+    /// build with itself.
+    #[doc(hidden)]
+    pub fn set_concurrency(&mut self, on: bool) {
+        self.gpu.set_concurrency(on);
     }
 
     /// GPU time by kernel since the profile was last set: the kernels called at least once,
@@ -2173,17 +2188,60 @@ impl MetalBackend {
                         has_shared: u32::from(m.shared.is_some()),
                         shared_gate_offset: shared_gate.unwrap_or(0),
                     };
-                    self.gemv(pass, &m.router, &b.n, &b.probs, None, t)?;
-                    pass.run(
-                        Kernel::MoeRoute,
-                        &params,
-                        &[(&b.probs, 0), (&b.picks, 0), (&b.pick_weights, 0)],
-                        Grid::Groups(t, 1, 1),
-                    );
                     let e0 = &m.experts[0];
                     let rows = t * k;
-                    self.gemv_experts(pass, &e0.gate, strides[0], &b.n, &b.expert_gate, rows, k)?;
-                    self.gemv_experts(pass, &e0.up, strides[1], &b.n, &b.expert_up, rows, k)?;
+                    // The router and the shared expert read only `n`, so they run beside the
+                    // routing and the chosen experts. Levels, separated by barriers:
+                    pass.concurrent(|| {
+                        // 1: what reads only `n`.
+                        self.gemv(pass, &m.router, &b.n, &b.probs, None, t)?;
+                        if let Some(shared) = &m.shared {
+                            self.gemv(pass, &shared.ffn.gate, &b.n, &b.gate, None, t)?;
+                            self.gemv(pass, &shared.ffn.up, &b.n, &b.up, None, t)?;
+                        }
+                        pass.barrier();
+                        // 2: the routing, the shared expert's gate and its activation. The
+                        // routing writes `picks`, which every matrix call binds, so none may
+                        // share this level.
+                        pass.run(
+                            Kernel::MoeRoute,
+                            &params,
+                            &[(&b.probs, 0), (&b.picks, 0), (&b.pick_weights, 0)],
+                            Grid::Groups(t, 1, 1),
+                        );
+                        if let Some(shared) = &m.shared {
+                            pass.run(
+                                Kernel::MoeSharedGate,
+                                &params,
+                                &[(&b.n, 0), (&b.vectors, 0), (&b.shared_gates, 0)],
+                                Grid::Groups(t, 1, 1),
+                            );
+                            let count = (t * shared.ffn.gate.rows) as u32;
+                            pass.run(
+                                Kernel::Swiglu,
+                                &count,
+                                &[(&b.gate, 0), (&b.up, 0)],
+                                Grid::Threads(count as usize, 1, 1),
+                            );
+                        }
+                        pass.barrier();
+                        // 3: the chosen experts' gate and up, and the shared expert's down.
+                        self.gemv_experts(
+                            pass,
+                            &e0.gate,
+                            strides[0],
+                            &b.n,
+                            &b.expert_gate,
+                            rows,
+                            k,
+                        )?;
+                        self.gemv_experts(pass, &e0.up, strides[1], &b.n, &b.expert_up, rows, k)?;
+                        if let Some(shared) = &m.shared {
+                            self.gemv(pass, &shared.ffn.down, &b.gate, &b.shared_out, None, t)?;
+                        }
+                        Ok(())
+                    })?;
+                    // Serial again: the chosen experts' activation and down, then the combine.
                     let count = (rows * e0.gate.rows) as u32;
                     pass.run(
                         Kernel::Swiglu,
@@ -2200,25 +2258,6 @@ impl MetalBackend {
                         rows,
                         1,
                     )?;
-                    if let Some(shared) = &m.shared {
-                        let f = &shared.ffn;
-                        self.gemv(pass, &f.gate, &b.n, &b.gate, None, t)?;
-                        self.gemv(pass, &f.up, &b.n, &b.up, None, t)?;
-                        let count = (t * f.gate.rows) as u32;
-                        pass.run(
-                            Kernel::Swiglu,
-                            &count,
-                            &[(&b.gate, 0), (&b.up, 0)],
-                            Grid::Threads(count as usize, 1, 1),
-                        );
-                        self.gemv(pass, &f.down, &b.gate, &b.shared_out, None, t)?;
-                        pass.run(
-                            Kernel::MoeSharedGate,
-                            &params,
-                            &[(&b.n, 0), (&b.vectors, 0), (&b.shared_gates, 0)],
-                            Grid::Groups(t, 1, 1),
-                        );
-                    }
                     pass.run(
                         Kernel::MoeCombine,
                         &params,
@@ -2521,6 +2560,235 @@ mod tests {
         ));
         assert!(route_fits(1024, 16).is_ok());
         assert!(route_fits(1025, 16).is_err());
+    }
+
+    /// The plain small-batch matrix call's grid and parameters for `rows` x `cols` f32 weights.
+    fn f32_gemv(gpu: &Gpu, rows: usize, cols: usize, tokens: usize) -> (GemvParams, Grid) {
+        let (group_rows, threads) = gemv_shape(
+            cols,
+            gpu.width(Kernel::GemvF32),
+            gpu.max_group(Kernel::GemvF32).min(GEMV_THREADS),
+        );
+        let params = GemvParams {
+            weight_offset: 0,
+            rows: rows as u32,
+            cols: cols as u32,
+            row_bytes: (cols * 4) as u32,
+            tokens: tokens as u32,
+            has_bias: 0,
+            bias_offset: 0,
+            group_rows: group_rows as u32,
+            threads: threads as u32,
+            expert_stride: 0,
+            x_div: 1,
+            indirect: 0,
+        };
+        let grid = Grid::Shared(
+            threads,
+            gemv_shared_bytes(group_rows, cols),
+            rows.div_ceil(group_rows),
+            tokens,
+            1,
+        );
+        (params, grid)
+    }
+
+    /// A barrier in a concurrent section orders the GPU, not only the check: a long matrix
+    /// call in one level, then a one-element activation that reads its output in the next.
+    /// Without the barrier the activation starts at once and reads the output's zero.
+    #[test]
+    fn a_barrier_orders_the_gpu() {
+        let gpu = Gpu::new().unwrap();
+        let cols = GEMV_PARTS * CHUNK;
+        let w = gpu.alloc(cols * 4).unwrap();
+        let x = gpu.alloc(cols * 4).unwrap();
+        let y = gpu.alloc(16).unwrap();
+        let z = gpu.alloc(16).unwrap();
+        let vectors = gpu.alloc(16).unwrap();
+        let picks = gpu.alloc(16).unwrap();
+        // SAFETY: fresh buffers, no kernel running.
+        unsafe {
+            w.view_mut::<f32>(cols).fill(1.0 / 1024.0);
+            x.view_mut::<f32>(cols).fill(1.0);
+        }
+        let (params, grid) = f32_gemv(&gpu, 1, cols, 1);
+        let want = 1.0f32 / (1.0 + (-1.0f32).exp()) * 256.0;
+        for round in 0..20 {
+            // SAFETY: no kernel running.
+            unsafe {
+                y.view_mut::<f32>(1)[0] = 0.0;
+                z.view_mut::<f32>(1)[0] = 1.0;
+            }
+            let pass = gpu.pass().unwrap();
+            pass.concurrent(|| {
+                pass.run(
+                    Kernel::GemvF32,
+                    &params,
+                    &[(&w, 0), (&x, 0), (&y, 0), (&vectors, 0), (&picks, 0)],
+                    grid,
+                );
+                pass.barrier();
+                pass.run(
+                    Kernel::Swiglu,
+                    &1u32,
+                    &[(&z, 0), (&y, 0)],
+                    Grid::Threads(1, 1, 1),
+                );
+                Ok(())
+            })
+            .unwrap();
+            pass.finish().unwrap();
+            // SAFETY: the pass has finished.
+            let (got_y, got_z) = unsafe { (y.view::<f32>(1)[0], z.view::<f32>(1)[0]) };
+            assert_eq!(got_y, 256.0, "round {round}");
+            assert!((got_z - want).abs() < 1e-3, "round {round}: {got_z}");
+        }
+    }
+
+    /// Which bindings a call changed: each buffer starts as `fill` (a NaN pattern in the ones
+    /// expected to be written, so any value written shows).
+    fn changed<P: Copy>(
+        gpu: &Gpu,
+        kernel: Kernel,
+        params: &P,
+        fill: &[Vec<u32>],
+        grid: Grid,
+    ) -> u16 {
+        let bufs: Vec<Buf> = fill
+            .iter()
+            .map(|v| {
+                let b = gpu.alloc(v.len() * 4).unwrap();
+                // SAFETY: a fresh buffer, no kernel running.
+                unsafe { b.view_mut::<u32>(v.len()) }.copy_from_slice(v);
+                b
+            })
+            .collect();
+        let bound: Vec<(&Buf, usize)> = bufs.iter().map(|b| (b, 0)).collect();
+        let pass = gpu.pass().unwrap();
+        pass.run(kernel, params, &bound, grid);
+        pass.finish().unwrap();
+        let mut mask = 0;
+        for (i, (b, v)) in bufs.iter().zip(fill).enumerate() {
+            // SAFETY: the pass has finished.
+            if unsafe { b.view::<u32>(v.len()) } != v.as_slice() {
+                mask |= 1 << i;
+            }
+        }
+        mask
+    }
+
+    /// The write sets the concurrent sections are checked with, against what the kernels do:
+    /// every binding a kernel declares written changes, and every other stays bit-identical.
+    #[test]
+    fn kernels_change_only_the_buffers_they_declare() {
+        let gpu = Gpu::new().unwrap();
+        let canary = |n: usize| vec![0xFFFF_FFFFu32; n];
+        let floats = |n: usize, seed: u32| -> Vec<u32> {
+            (0..n)
+                .map(|i| (((i as u32 * 7 + seed * 13) % 29) as f32 / 16.0 - 0.9).to_bits())
+                .collect()
+        };
+        let check = |kernel: Kernel, got: u16| {
+            assert_eq!(Some(got), kernel.writes(), "{kernel:?}");
+        };
+        // swiglu: [gate, up].
+        let n = 1000;
+        let got = changed(
+            &gpu,
+            Kernel::Swiglu,
+            &(n as u32),
+            &[floats(n, 1), floats(n, 2)],
+            Grid::Threads(n, 1, 1),
+        );
+        check(Kernel::Swiglu, got);
+        // moe_route: [probs, picks, pick_weights], 3 tokens of 40 experts, 4 picked.
+        let (tokens, experts, k) = (3usize, 40usize, 4usize);
+        let route = MoeParams {
+            experts: experts as u32,
+            k: k as u32,
+            tokens: tokens as u32,
+            hidden: 0,
+            normalize: 1,
+            scale: 1.0,
+            has_shared: 0,
+            shared_gate_offset: 0,
+        };
+        let got = changed(
+            &gpu,
+            Kernel::MoeRoute,
+            &route,
+            &[
+                floats(tokens * experts, 3),
+                canary(tokens * k),
+                canary(tokens * k),
+            ],
+            Grid::Groups(tokens, 1, 1),
+        );
+        check(Kernel::MoeRoute, got);
+        // moe_shared_gate: [x, vectors, gates], 3 tokens of 96.
+        let hidden = 96;
+        let gate = MoeParams {
+            experts: 0,
+            k: 0,
+            tokens: tokens as u32,
+            hidden: hidden as u32,
+            normalize: 0,
+            scale: 1.0,
+            has_shared: 1,
+            shared_gate_offset: 0,
+        };
+        let got = changed(
+            &gpu,
+            Kernel::MoeSharedGate,
+            &gate,
+            &[
+                floats(tokens * hidden, 4),
+                floats(hidden, 5),
+                canary(tokens),
+            ],
+            Grid::Groups(tokens, 1, 1),
+        );
+        check(Kernel::MoeSharedGate, got);
+        // The matrix calls: [weights, x, y, vectors, picks].
+        let (rows, cols) = (70usize, 200usize);
+        let matrix = |tokens: usize| {
+            [
+                floats(rows * cols * 4, 6),
+                floats(tokens * cols, 7),
+                canary(tokens * rows),
+                floats(64, 8),
+                vec![1u32, 3, 0, 2, 1, 0, 3, 2],
+            ]
+        };
+        let (plain, grid) = f32_gemv(&gpu, rows, cols, 3);
+        let got = changed(&gpu, Kernel::GemvF32, &plain, &matrix(3), grid);
+        check(Kernel::GemvF32, got);
+        // As the chosen experts' calls make it: four matrices, rows picked per output row.
+        let experts_call = GemvParams {
+            expert_stride: (rows * cols * 4) as u64,
+            x_div: 2,
+            indirect: 1,
+            ..plain
+        };
+        let (_, grid) = f32_gemv(&gpu, rows, cols, 6);
+        let got = changed(&gpu, Kernel::GemvF32, &experts_call, &matrix(6), grid);
+        check(Kernel::GemvF32, got);
+        // The tile kernel, for more tokens than the small-batch kernels take.
+        let t = GEMV_TOKENS + 8;
+        let tile = GemvParams {
+            tokens: t as u32,
+            group_rows: GEMM_ROWS as u32,
+            threads: TILE_THREADS as u32,
+            ..plain
+        };
+        let grid = Grid::Sized(
+            TILE_THREADS,
+            rows.div_ceil(GEMM_ROWS),
+            t.div_ceil(GEMM_TOKENS),
+            1,
+        );
+        let got = changed(&gpu, Kernel::GemmF32, &tile, &matrix(t)[..4], grid);
+        check(Kernel::GemmF32, got & 0b1111);
     }
 
     /// Scores for one token of `experts`, of kind `kind` (see the match).

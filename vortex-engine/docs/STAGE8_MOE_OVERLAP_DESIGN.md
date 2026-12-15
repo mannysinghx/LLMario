@@ -1,7 +1,7 @@
 # Design: run the shared-expert branch beside the routed experts (stage 8)
 
-Status: **a design, not implemented** (2026-12-15, owner: "Yes, design it"). Implementing it
-needs the owner's word.
+Status: **implemented** (2026-12-15, owner: "Yes, implement it"), as written here with the
+changes listed in section 14. Not yet measured on the real Qwen4.
 
 How it was made:
 - Three designs were written independently: the smallest change, safety first, and a
@@ -505,3 +505,32 @@ Against the code:
 
 Measured: the design's own layout (risk 5). The test is `zz_overlap` in
 `docs/STAGE8_STEP_MEASUREMENTS.md` with the variant V6 added; the output is in the same file.
+
+## 14. As implemented (2026-12-15)
+
+Built as sections 3–9 describe, with these differences:
+- **Prefill:** the section runs for every batch size, with no `t <= GEMV_TOKENS` gate. The
+  tile kernels are in the write table and the parity test covers 25 and 40 tokens. The gate
+  is the fallback only if prefill measures slower.
+- **Tests:** the profile-mode test was not extended. Instead `the_concurrent_moe_gives_the_serial_bits`
+  compares the switch on against the switch off on one build: Qwen3Moe Q8_0 at 1, 3, 24, 25
+  and 40 tokens with 4 decodes, and both Qwen4 layouts (a 49-token batch, then two-token
+  decodes). Each concurrent run is repeated 6 times.
+- **The barrier count:** the review asked for a way to see that a barrier outside a section
+  encodes nothing. `Pass` keeps a count of barriers in test builds only
+  (`#[cfg(test)] barriers`), and `a_barrier_outside_a_section_does_nothing` checks it.
+- **Mutations:** the design's M1–M15 are M344–M360, and M361 was added for the barrier guard.
+  The two moved patterns, M330 and M336, were rewritten. All 20 are caught.
+- **The mutation script itself:** it now counts a test binary that crashes (SIGABRT, SIGBUS,
+  SIGSEGV) as a catch. A panic inside an open pass aborts the whole binary, and the script
+  used to report that as NOT CAUGHT. SIGKILL is still not counted. The review also found a
+  test that asserted while its pass was open; it now finishes the pass first.
+
+Checks on the implementation:
+- the workspace's tests: 454 passed, 0 failed, 47 ignored;
+- both allocation tests, Metal and Vulkan;
+- the logits recording: 152 cases recorded on 1055b63, 0 mismatched;
+- clippy 1.100.1 and fmt;
+- a review from four angles (Metal semantics, the checker, the tests, the repository's rules
+  and the script), each finding checked by a second agent. It found no defect in the engine
+  code and three small ones, all fixed.

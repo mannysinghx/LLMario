@@ -8,12 +8,12 @@ use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
 use objc2_foundation::{NSError, NSString};
 use objc2_metal::{
-    MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
-    MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
-    MTLCreateSystemDefaultDevice, MTLDevice, MTLGPUFamily, MTLLanguageVersion, MTLLibrary,
-    MTLResourceOptions, MTLSize,
+    MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
+    MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLGPUFamily, MTLHazardTrackingMode,
+    MTLLanguageVersion, MTLLibrary, MTLResource, MTLResourceOptions, MTLSize,
 };
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 use std::sync::Mutex;
@@ -164,6 +164,9 @@ pub(super) struct Gpu {
     profiling: AtomicBool,
     /// Per kernel, in the order of [`KERNEL_NAMES`]: calls and GPU seconds.
     profile: Mutex<Vec<(u64, f64)>>,
+    /// Whether a pass's concurrent sections ([`Pass::concurrent`]) get a concurrent encoder.
+    /// Off, they run serially in the order encoded and are checked all the same.
+    concurrency: AtomicBool,
 }
 
 // SAFETY: devices, command queues and compute pipeline states are thread-safe objects (Apple's
@@ -245,6 +248,7 @@ impl Gpu {
             page_size,
             profiling: AtomicBool::new(false),
             profile: Mutex::new(vec![(0, 0.0); KERNEL_NAMES.len()]),
+            concurrency: AtomicBool::new(true),
         };
         gpu.check_half_conversion()?;
         Ok(gpu)
@@ -304,6 +308,13 @@ impl Gpu {
         self.profiling.store(on, Ordering::Relaxed);
     }
 
+    /// Whether passes begun afterwards may run the calls of a concurrent section together (on
+    /// by default). Off, a section is encoded serially in call order and still checked: for
+    /// comparing one build with itself, in bits and in time.
+    pub(super) fn set_concurrency(&self, on: bool) {
+        self.concurrency.store(on, Ordering::Relaxed);
+    }
+
     /// Calls and GPU seconds per kernel, in the order of [`KERNEL_NAMES`], since the profile
     /// was last cleared.
     pub(super) fn profile(&self) -> Vec<(u64, f64)> {
@@ -342,7 +353,9 @@ impl Gpu {
             .device
             .newBufferWithLength_options(len, MTLResourceOptions::StorageModeShared)
             .ok_or_else(|| fault(format!("cannot allocate a buffer of {len} bytes")))?;
-        let buf = Buf { raw, len };
+        tracked(&raw, len)?;
+        let start = raw.contents().as_ptr() as usize;
+        let buf = Buf { raw, len, start };
         // SAFETY: a new buffer of `len` bytes that nothing else refers to yet.
         unsafe { std::ptr::write_bytes(buf.ptr(), 0, len) };
         Ok(buf)
@@ -378,10 +391,16 @@ impl Gpu {
                 "cannot share {len} bytes of host memory with the GPU"
             ))
         })?;
-        Ok(Buf { raw, len })
+        tracked(&raw, len)?;
+        Ok(Buf {
+            raw,
+            len,
+            start: ptr.as_ptr() as usize,
+        })
     }
 
-    /// Starts a batch of kernel calls. They run in the order they are encoded.
+    /// Starts a batch of kernel calls. They run in the order they are encoded, except inside
+    /// a concurrent section ([`Pass::concurrent`]).
     pub(super) fn pass(&self) -> Result<Pass<'_>> {
         let commands = self
             .queue
@@ -390,20 +409,44 @@ impl Gpu {
         let encoder = commands
             .computeCommandEncoder()
             .ok_or_else(|| fault("the command buffer gave no compute encoder".into()))?;
+        let profiling = self.profiling.load(Ordering::Relaxed);
         Ok(Pass {
             gpu: self,
             commands: RefCell::new(commands),
             encoder: RefCell::new(encoder),
-            profiling: self.profiling.load(Ordering::Relaxed),
+            profiling,
             fault: RefCell::new(None),
+            overlap: self.concurrency.load(Ordering::Relaxed) && !profiling,
+            in_section: Cell::new(false),
+            level: RefCell::new([NO_TOUCH; LEVEL_TOUCHES]),
+            level_len: Cell::new(0),
+            broken: Cell::new(false),
+            #[cfg(test)]
+            barriers: Cell::new(0),
         })
     }
+}
+
+/// Refuses a buffer Metal does not track. A pass orders the calls on either side of a
+/// concurrent section's encoder only through Metal's tracking of the buffers they share, so
+/// every buffer must be tracked (heaps would need explicit fences).
+fn tracked(raw: &ProtocolObject<dyn MTLBuffer>, len: usize) -> Result<()> {
+    if raw.hazardTrackingMode() == MTLHazardTrackingMode::Untracked {
+        return Err(fault(format!(
+            "a buffer of {len} bytes is not hazard-tracked; the passes' ordering between \
+             encoders needs tracked buffers"
+        )));
+    }
+    Ok(())
 }
 
 /// A buffer the host and the GPU both address.
 pub(super) struct Buf {
     raw: Retained<ProtocolObject<dyn MTLBuffer>>,
     len: usize,
+    /// The address of the contents, kept so a concurrent section's check makes no call into
+    /// Metal per binding.
+    start: usize,
 }
 
 // SAFETY: `MTLBuffer` objects are thread-safe; their contents are plain memory, and the backend
@@ -413,6 +456,11 @@ unsafe impl Send for Buf {}
 unsafe impl Sync for Buf {}
 
 impl Buf {
+    /// The bytes the buffer covers, `[start, end)`.
+    fn span(&self) -> (usize, usize) {
+        (self.start, self.start + self.len)
+    }
+
     pub(super) fn ptr(&self) -> *mut u8 {
         self.raw.contents().as_ptr().cast()
     }
@@ -473,6 +521,26 @@ impl Kernel {
                 | Kernel::GemvQ6K
         )
     }
+
+    /// The bindings the kernel writes: bit i for `buffers[i]` of [`Pass::run`], which is
+    /// `[[buffer(i + 1)]]` in the shader, declared `device` without `const`. None for a kernel
+    /// not cleared to share a level of a concurrent section; calling one there is a fault.
+    pub(super) fn writes(self) -> Option<u16> {
+        use Kernel::*;
+        match self {
+            // [weights, x, y, vectors, picks]: y. fused_dequant_gemv.metal, fused_dequant_gemm.metal
+            GemvF32 | GemvF16 | GemvBf16 | GemvQ4_0 | GemvQ5_0 | GemvQ8_0 | GemvQ4K | GemvQ5K
+            | GemvQ6K | GemmF32 | GemmF16 | GemmBf16 | GemmQ4_0 | GemmQ5_0 | GemmQ8_0 | GemmQ4K
+            | GemmQ5K | GemmQ6K => Some(0b100),
+            // The gate, in place (misc.metal).
+            Swiglu => Some(0b1),
+            // probs too: the softmax is done in place (moe.metal).
+            MoeRoute => Some(0b111),
+            // The gates (moe.metal).
+            MoeSharedGate => Some(0b100),
+            _ => None,
+        }
+    }
 }
 
 /// The threadgroup memory to set for a call of `kernel` with `grid`: for [`Grid::Shared`], its
@@ -495,15 +563,51 @@ fn threadgroup_memory(kernel: Kernel, grid: Grid, most: usize) -> Option<usize> 
     Some(bytes)
 }
 
-/// One command buffer being filled; in the profile mode, one per kernel call.
+/// Most bindings one level of a concurrent section holds (the MoE block's widest level has
+/// 3 calls of 5).
+const LEVEL_TOUCHES: usize = 32;
+
+/// One binding of a call in the current level of a concurrent section.
+#[derive(Clone, Copy)]
+struct Touch {
+    start: usize,
+    end: usize,
+    writes: bool,
+    kernel: Kernel,
+    slot: u8,
+}
+
+const NO_TOUCH: Touch = Touch {
+    start: 0,
+    end: 0,
+    writes: false,
+    kernel: Kernel::Norm,
+    slot: 0,
+};
+
+/// One command buffer being filled; in the profile mode, one per kernel call. Its calls run
+/// in the order encoded, on a serial encoder, except inside a concurrent section.
 pub(super) struct Pass<'a> {
     gpu: &'a Gpu,
     commands: RefCell<Retained<ProtocolObject<dyn MTLCommandBuffer>>>,
     encoder: RefCell<Retained<ProtocolObject<dyn MTLComputeCommandEncoder>>>,
     /// The profile mode, as it was when the pass began.
     profiling: bool,
-    /// The first failure of a profiled call's command buffer, reported by `finish`.
+    /// The first failure, reported by `finish`: a profiled call's command buffer, or a
+    /// concurrent section's check.
     fault: RefCell<Option<EngineError>>,
+    /// Whether a concurrent section gets a concurrent encoder: the concurrency switch, off in
+    /// the profile mode.
+    overlap: bool,
+    in_section: Cell<bool>,
+    /// The bindings of the current level's calls so far: `level[..level_len]`.
+    level: RefCell<[Touch; LEVEL_TOUCHES]>,
+    level_len: Cell<usize>,
+    /// An encoder switch failed after the old encoder was ended: nothing more may be encoded.
+    broken: Cell<bool>,
+    /// Barriers encoded, for the tests.
+    #[cfg(test)]
+    barriers: Cell<usize>,
 }
 
 /// Ends `commands`, runs it and waits for it: the seconds the GPU spent, or what went wrong.
@@ -534,8 +638,14 @@ impl Pass<'_> {
         buffers: &[(&Buf, usize)],
         grid: Grid,
     ) {
+        if self.broken.get() {
+            return;
+        }
         let pipeline = &self.gpu.pipelines[kernel as usize];
         let shared = threadgroup_memory(kernel, grid, self.gpu.max_shared(kernel));
+        if self.in_section.get() {
+            self.note(kernel, buffers);
+        }
         let encoder = self.encoder.borrow();
         encoder.setComputePipelineState(&pipeline.state);
         // SAFETY: `params` is a live value of `size_of::<P>()` bytes, which Metal copies before
@@ -650,9 +760,146 @@ impl Pass<'_> {
         }
     }
 
+    /// Runs `body` in a concurrent section. Calls between two [`Pass::barrier`]s (a level) may
+    /// run in any order or together; the section's end orders all of it before every later
+    /// call. Every call inside is checked: one that binds memory another call of its level
+    /// writes, or writes memory another binds, is a fault `finish` returns, and a barrier is
+    /// put in front of it so the GPU still computes the serial result. With the concurrency
+    /// switch off or in the profile mode, the calls run serially, checked all the same.
+    /// Sections do not nest.
+    pub(super) fn concurrent(&self, body: impl FnOnce() -> Result<()>) -> Result<()> {
+        if self.in_section.get() {
+            self.keep_fault(fault("a concurrent section inside another".into()));
+            return body();
+        }
+        if self.overlap {
+            self.switch(MTLDispatchType::Concurrent)?;
+        }
+        self.in_section.set(true);
+        self.level_len.set(0);
+        let result = body();
+        self.in_section.set(false);
+        self.level_len.set(0);
+        if self.overlap {
+            self.switch(MTLDispatchType::Serial)?;
+        }
+        result
+    }
+
+    /// Ends a level of a concurrent section. Outside a section it does nothing: a serial
+    /// pass is already ordered.
+    pub(super) fn barrier(&self) {
+        if self.in_section.get() {
+            self.order();
+        }
+    }
+
+    /// Keeps `e` for `finish` unless a fault is kept already.
+    fn keep_fault(&self, e: EngineError) {
+        let mut kept = self.fault.borrow_mut();
+        if kept.is_none() {
+            *kept = Some(e);
+        }
+    }
+
+    /// Orders every call encoded so far before every later one, and starts a new level.
+    fn order(&self) {
+        if self.overlap {
+            self.encoder
+                .borrow()
+                .memoryBarrierWithScope(MTLBarrierScope::Buffers);
+            #[cfg(test)]
+            self.barriers.set(self.barriers.get() + 1);
+        }
+        self.level_len.set(0);
+    }
+
+    /// Checks a call of a concurrent section against the earlier calls of its level, and adds
+    /// its bindings to the level. A clash is kept as a fault and a barrier goes in first.
+    fn note(&self, kernel: Kernel, buffers: &[(&Buf, usize)]) {
+        let mask = match kernel.writes() {
+            Some(mask) => mask,
+            None => {
+                self.keep_fault(fault(format!(
+                    "{kernel:?} is not cleared to run in a level of a concurrent section"
+                )));
+                self.order();
+                u16::MAX
+            }
+        };
+        let clash = {
+            let level = self.level.borrow();
+            let before = &level[..self.level_len.get()];
+            buffers.iter().enumerate().find_map(|(i, (buf, _))| {
+                let (s, e) = buf.span();
+                let w = mask >> i & 1 == 1;
+                before
+                    .iter()
+                    .find(|t| t.start < e && s < t.end && (w || t.writes))
+                    .map(|t| (i, w, *t))
+            })
+        };
+        if let Some((i, w, t)) = clash {
+            self.keep_fault(fault(format!(
+                "{kernel:?} binding {i} and {:?} binding {} in one level of a concurrent \
+                 section touch the same memory and {:?} writes it: a barrier is missing",
+                t.kernel,
+                t.slot,
+                if w { kernel } else { t.kernel }
+            )));
+            self.order();
+        }
+        if self.level_len.get() + buffers.len() > LEVEL_TOUCHES {
+            self.keep_fault(fault(format!(
+                "more than {LEVEL_TOUCHES} bindings in one level of a concurrent section"
+            )));
+            self.order();
+        }
+        let mut level = self.level.borrow_mut();
+        let mut len = self.level_len.get();
+        for (i, (buf, _)) in buffers.iter().enumerate() {
+            let (start, end) = buf.span();
+            level[len] = Touch {
+                start,
+                end,
+                writes: mask >> i & 1 == 1,
+                kernel,
+                slot: i as u8,
+            };
+            len += 1;
+        }
+        self.level_len.set(len);
+    }
+
+    /// Ends the encoder and goes on in a new one of `kind`, in the same command buffer.
+    fn switch(&self, kind: MTLDispatchType) -> Result<()> {
+        self.encoder.borrow().endEncoding();
+        match self
+            .commands
+            .borrow()
+            .computeCommandEncoderWithDispatchType(kind)
+        {
+            Some(encoder) => {
+                self.encoder.replace(encoder);
+                Ok(())
+            }
+            None => {
+                self.broken.set(true);
+                Err(fault("the command buffer gave no compute encoder".into()))
+            }
+        }
+    }
+
     /// Submits the calls and waits for them. Returns the seconds the GPU spent (in the profile
     /// mode, on the last, empty, command buffer only: the calls' times are in the profile).
     pub(super) fn finish(self) -> Result<f64> {
+        if self.broken.get() {
+            // The encoder is ended already and the command buffer is never committed.
+            return Err(self
+                .fault
+                .into_inner()
+                .unwrap_or_else(|| fault("an encoder switch failed".into())));
+        }
         let seconds = submit(&self.commands.borrow(), &self.encoder.borrow());
         match self.fault.into_inner() {
             Some(e) => Err(e),
@@ -771,6 +1018,357 @@ mod tests {
             Grid::Shared(32, 16384 + 16, 1, 1, 1),
             16384,
         );
+    }
+
+    /// The bindings a kernel's shader declares writable: bit N-1 for each `[[buffer(N)]]`,
+    /// N >= 1, declared `device` without `const`.
+    fn declared_writes(name: &str) -> u16 {
+        let signature = |from: &str| {
+            let at = SHADER_SOURCE.find(from).unwrap_or_else(|| panic!("{from}"));
+            let rest = &SHADER_SOURCE[at..];
+            rest[..rest.find('{').unwrap()].to_string()
+        };
+        let text = if SHADER_SOURCE.contains(&format!("GEMV_KERNEL({name},")) {
+            signature("#define GEMV_KERNEL(")
+        } else if SHADER_SOURCE.contains(&format!("GEMM_KERNEL({name},")) {
+            signature("#define GEMM_KERNEL(")
+        } else {
+            signature(&format!("kernel void {name}("))
+        };
+        let mut mask = 0u16;
+        for parameter in text.split(',') {
+            let parameter = parameter.replace('\\', " ");
+            let parameter = parameter
+                .trim()
+                .trim_start_matches(|c| c != 'd' && c != 'c');
+            let Some(at) = parameter.find("[[buffer(") else {
+                continue;
+            };
+            let index: u16 = parameter[at + 9..parameter[at..].find(')').unwrap() + at]
+                .parse()
+                .unwrap();
+            let words: Vec<&str> = parameter.split_whitespace().collect();
+            if index >= 1 && words[0] == "device" && words[1] != "const" {
+                mask |= 1 << (index - 1);
+            }
+        }
+        mask
+    }
+
+    #[test]
+    fn kernel_writes_match_the_shader_source() {
+        let all = [
+            Kernel::GemvF32,
+            Kernel::GemvF16,
+            Kernel::GemvBf16,
+            Kernel::GemvQ4_0,
+            Kernel::GemvQ5_0,
+            Kernel::GemvQ8_0,
+            Kernel::GemvQ4K,
+            Kernel::GemvQ5K,
+            Kernel::GemvQ6K,
+            Kernel::GemmF32,
+            Kernel::GemmF16,
+            Kernel::GemmBf16,
+            Kernel::GemmQ4_0,
+            Kernel::GemmQ5_0,
+            Kernel::GemmQ8_0,
+            Kernel::GemmQ4K,
+            Kernel::GemmQ5K,
+            Kernel::GemmQ6K,
+            Kernel::Swiglu,
+            Kernel::MoeRoute,
+            Kernel::MoeSharedGate,
+        ];
+        for kernel in all {
+            let name = KERNEL_NAMES[kernel as usize];
+            assert_eq!(
+                kernel.writes(),
+                Some(declared_writes(name)),
+                "{kernel:?} ({name})"
+            );
+        }
+        // The parse itself, on kernels outside the table: the norm writes the residual
+        // stream and its output, the combine its output.
+        assert_eq!(declared_writes("fused_rmsnorm_residual"), 0b101);
+        assert_ne!(declared_writes("moe_combine"), 0);
+        // Kernels outside the table are not cleared.
+        assert_eq!(Kernel::Norm.writes(), None);
+        assert_eq!(Kernel::MoeCombine.writes(), None);
+    }
+
+    fn swiglu(pass: &Pass<'_>, gate: &Buf, up: &Buf, count: usize) {
+        pass.run(
+            Kernel::Swiglu,
+            &(count as u32),
+            &[(gate, 0), (up, 0)],
+            Grid::Threads(count, 1, 1),
+        );
+    }
+
+    const N: usize = 4096;
+
+    /// Four buffers of `N` floats with distinct values.
+    fn four(gpu: &Gpu) -> [Buf; 4] {
+        std::array::from_fn(|b| {
+            let buf = gpu.alloc(N * 4).unwrap();
+            // SAFETY: a fresh buffer, no kernel running.
+            let v = unsafe { buf.view_mut::<f32>(N) };
+            for (i, x) in v.iter_mut().enumerate() {
+                *x = ((i * 7 + b * 13) % 23) as f32 / 8.0 - 1.0;
+            }
+            buf
+        })
+    }
+
+    fn contents(bufs: &[Buf]) -> Vec<Vec<u32>> {
+        // SAFETY: no kernel running.
+        bufs.iter()
+            .map(|b| unsafe { b.view::<u32>(N) }.to_vec())
+            .collect()
+    }
+
+    /// Runs `calls` on fresh buffers, inside a section if `section`: what `finish` gave and the
+    /// buffers' bits after.
+    fn case(
+        gpu: &Gpu,
+        section: bool,
+        calls: impl Fn(&Pass<'_>, &[Buf; 4]),
+    ) -> (Result<f64>, Vec<Vec<u32>>) {
+        let bufs = four(gpu);
+        let pass = gpu.pass().unwrap();
+        if section {
+            pass.concurrent(|| {
+                calls(&pass, &bufs);
+                Ok(())
+            })
+            .unwrap();
+        } else {
+            calls(&pass, &bufs);
+        }
+        let result = pass.finish();
+        (result, contents(&bufs))
+    }
+
+    #[test]
+    fn a_concurrent_section_opens_a_concurrent_encoder_and_returns_to_a_serial_one() {
+        let kind = |gpu: &Gpu| {
+            let pass = gpu.pass().unwrap();
+            let before = pass.encoder.borrow().dispatchType();
+            let mut inside = None;
+            pass.concurrent(|| {
+                inside = Some(pass.encoder.borrow().dispatchType());
+                Ok(())
+            })
+            .unwrap();
+            let after = pass.encoder.borrow().dispatchType();
+            pass.finish().unwrap();
+            (before, inside.unwrap(), after)
+        };
+        let (serial, concurrent) = (MTLDispatchType::Serial, MTLDispatchType::Concurrent);
+        let gpu = Gpu::new().unwrap();
+        assert_eq!(kind(&gpu), (serial, concurrent, serial));
+        gpu.set_concurrency(false);
+        assert_eq!(kind(&gpu), (serial, serial, serial));
+        gpu.set_concurrency(true);
+        gpu.set_profiling(true);
+        assert_eq!(kind(&gpu), (serial, serial, serial));
+    }
+
+    #[test]
+    fn a_call_that_touches_what_another_of_its_level_writes_is_a_fault() {
+        let gpu = Gpu::new().unwrap();
+        // Read after write: the second call reads the gate the first writes. The fault names
+        // the kernels, and the barrier put in keeps the serial bits.
+        let raw = |p: &Pass<'_>, b: &[Buf; 4]| {
+            swiglu(p, &b[0], &b[1], N);
+            swiglu(p, &b[2], &b[0], N);
+        };
+        let (result, bits) = case(&gpu, true, raw);
+        let e = result.unwrap_err().to_string();
+        assert!(
+            e.contains("a barrier is missing") && e.contains("Swiglu"),
+            "{e}"
+        );
+        assert_eq!(bits, case(&gpu, false, raw).1);
+        // Write after read.
+        let war = |p: &Pass<'_>, b: &[Buf; 4]| {
+            swiglu(p, &b[2], &b[0], N);
+            swiglu(p, &b[0], &b[1], N);
+        };
+        assert!(case(&gpu, true, war).0.is_err());
+        // Write after write.
+        let waw = |p: &Pass<'_>, b: &[Buf; 4]| {
+            swiglu(p, &b[0], &b[1], N);
+            swiglu(p, &b[0], &b[3], N);
+        };
+        assert!(case(&gpu, true, waw).0.is_err());
+        // Two calls that only read the same buffer share a level.
+        let reads = |p: &Pass<'_>, b: &[Buf; 4]| {
+            swiglu(p, &b[0], &b[1], N);
+            swiglu(p, &b[2], &b[1], N);
+        };
+        let (result, bits) = case(&gpu, true, reads);
+        result.unwrap();
+        assert_eq!(bits, case(&gpu, false, reads).1);
+    }
+
+    #[test]
+    fn buffers_that_share_memory_clash_and_neighbours_do_not() {
+        let gpu = Gpu::new().unwrap();
+        let page = gpu.page_size();
+        let layout = std::alloc::Layout::from_size_align(4 * page, page).unwrap();
+        // SAFETY: a non-zero layout; freed below, after every buffer on it.
+        let memory = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }).unwrap();
+        let floats = page / 4;
+        let up = gpu.alloc(2 * page).unwrap();
+        let out = gpu.alloc(2 * page).unwrap();
+        let run = |write: (usize, usize), read: (usize, usize)| {
+            // SAFETY: both ranges are inside the allocation, which outlives the buffers.
+            let (w, r) = unsafe {
+                (
+                    gpu.wrap(memory.add(write.0 * page), write.1 * page)
+                        .unwrap(),
+                    gpu.wrap(memory.add(read.0 * page), read.1 * page).unwrap(),
+                )
+            };
+            let pass = gpu.pass().unwrap();
+            pass.concurrent(|| {
+                swiglu(&pass, &w, &up, floats);
+                swiglu(&pass, &out, &r, floats);
+                Ok(())
+            })
+            .unwrap();
+            pass.finish()
+        };
+        // Pages 0-1 written; page 1 read through another buffer that starts elsewhere.
+        assert!(run((0, 2), (1, 1)).is_err());
+        // Pages 0-1 written; pages 2-3 read: neighbours, no clash.
+        assert!(run((0, 2), (2, 2)).is_ok());
+        // SAFETY: every buffer on the memory is dropped.
+        unsafe { std::alloc::dealloc(memory.as_ptr(), layout) };
+    }
+
+    #[test]
+    fn a_barrier_starts_a_new_level() {
+        let gpu = Gpu::new().unwrap();
+        let chain = |p: &Pass<'_>, b: &[Buf; 4]| {
+            swiglu(p, &b[0], &b[1], N);
+            p.barrier();
+            swiglu(p, &b[2], &b[0], N);
+            p.barrier();
+            swiglu(p, &b[0], &b[3], N);
+        };
+        let (result, bits) = case(&gpu, true, chain);
+        result.unwrap();
+        let (serial, serial_bits) = case(&gpu, false, chain);
+        serial.unwrap();
+        assert_eq!(bits, serial_bits);
+    }
+
+    #[test]
+    fn refusals_in_a_section_are_faults_not_panics() {
+        let gpu = Gpu::new().unwrap();
+        // A kernel outside the table.
+        let bufs = four(&gpu);
+        let pass = gpu.pass().unwrap();
+        pass.concurrent(|| {
+            pass.run(
+                Kernel::Norm,
+                // A norm of rows of 0 floats: it touches nothing.
+                &[0u32; 9],
+                &[(&bufs[0], 0), (&bufs[1], 0), (&bufs[2], 0), (&bufs[3], 0)],
+                Grid::Groups(1, 1, 1),
+            );
+            Ok(())
+        })
+        .unwrap();
+        let e = pass.finish().unwrap_err().to_string();
+        assert!(e.contains("Norm") && e.contains("not cleared"), "{e}");
+        // A section inside another: a fault, and the inner body still runs.
+        let pass = gpu.pass().unwrap();
+        let mut ran = false;
+        pass.concurrent(|| {
+            pass.concurrent(|| {
+                ran = true;
+                Ok(())
+            })
+        })
+        .unwrap();
+        // Finished before anything is asserted: a panic with the pass open would drop an
+        // encoder that was never ended, which stops the process.
+        let e = pass.finish().unwrap_err().to_string();
+        assert!(ran);
+        assert!(e.contains("inside another"), "{e}");
+        // 17 calls reading one buffer and each writing its own: 34 bindings in one level.
+        let gates: Vec<Buf> = (0..17).map(|_| gpu.alloc(N * 4).unwrap()).collect();
+        let pass = gpu.pass().unwrap();
+        pass.concurrent(|| {
+            for g in &gates {
+                swiglu(&pass, g, &bufs[0], N);
+            }
+            Ok(())
+        })
+        .unwrap();
+        let e = pass.finish().unwrap_err().to_string();
+        assert!(e.contains("more than 32"), "{e}");
+        // 16 such calls fit.
+        let pass = gpu.pass().unwrap();
+        pass.concurrent(|| {
+            for g in &gates[..16] {
+                swiglu(&pass, g, &bufs[0], N);
+            }
+            Ok(())
+        })
+        .unwrap();
+        pass.finish().unwrap();
+    }
+
+    #[test]
+    fn a_barrier_outside_a_section_does_nothing() {
+        let gpu = Gpu::new().unwrap();
+        let bufs = four(&gpu);
+        let pass = gpu.pass().unwrap();
+        assert!(pass.overlap);
+        swiglu(&pass, &bufs[0], &bufs[1], N);
+        pass.barrier();
+        let outside = pass.barriers.get();
+        pass.concurrent(|| {
+            swiglu(&pass, &bufs[2], &bufs[1], N);
+            pass.barrier();
+            swiglu(&pass, &bufs[3], &bufs[2], N);
+            Ok(())
+        })
+        .unwrap();
+        let inside = pass.barriers.get();
+        pass.finish().unwrap();
+        assert_eq!((outside, inside), (0, 1));
+    }
+
+    #[test]
+    fn buffers_are_hazard_tracked() {
+        let gpu = Gpu::new().unwrap();
+        let page = gpu.page_size();
+        let layout = std::alloc::Layout::from_size_align(page, page).unwrap();
+        // SAFETY: a non-zero layout; freed below, after the buffer.
+        let memory = NonNull::new(unsafe { std::alloc::alloc_zeroed(layout) }).unwrap();
+        let made = gpu.alloc(64).unwrap();
+        // SAFETY: the page outlives the buffer.
+        let wrapped = unsafe { gpu.wrap(memory, page) }.unwrap();
+        for buf in [&made, &wrapped] {
+            assert_ne!(
+                buf.raw.hazardTrackingMode(),
+                MTLHazardTrackingMode::Untracked
+            );
+        }
+        assert_eq!(
+            wrapped.span(),
+            (memory.as_ptr() as usize, memory.as_ptr() as usize + page)
+        );
+        assert_eq!(made.span().0, made.ptr() as usize);
+        drop(wrapped);
+        // SAFETY: the buffer on it is dropped.
+        unsafe { std::alloc::dealloc(memory.as_ptr(), layout) };
     }
 
     #[test]
