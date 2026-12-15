@@ -10,6 +10,17 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-15, the Q8_0 profile (owner: "Yes, profile Q8_0"); measured, no code changed;
+  the record committed locally.**
+  - The small-batch matrix kernels reserve 16 KiB of threadgroup memory per threadgroup
+    whatever they use, which limits how many run on a GPU core. Compiled with 1 KiB they
+    give the same bits:
+    - a step's 412 Q8_0 calls take 12.5 → 5.3 ms;
+    - the experts' products are 1.7–3.5× faster.
+    - A sweep and a control show the time follows the memory reserved.
+  - Details: MODEL_SUPPORT_PLAN.md, "Stage 8: why the Q8_0 matrix-vector kernel takes 41%".
+  - **Waiting for the owner:** the fix (each dispatch reserves only what it uses).
+
 - **2026-12-15, a faster `moe_shared_gate` (owner: "Yes, do it"); committed locally on
   `claude/vortex-stage8`, not pushed.**
   - The same serial fma chain, so the same bits. It now reads through threadgroup memory,

@@ -1624,6 +1624,92 @@ a call. It computes sigmoid(gate · x) per token as one fma chain in column orde
   - Since part A, decode went from 2.15 s to 1.23 s for 32 steps: about 15 → 26 tokens a
     second. llama.cpp gives 73.6 on this file.
 
+#### Stage 8: why the Q8_0 matrix-vector kernel takes 41% of a step (2026-12-15, owner: "Yes, profile Q8_0"); measured, no code changed
+
+**The calls:** the real Qwen4 has 412 Q8_0 matrices (1.86 GB), each read once per step:
+- 16 shapes: the hyper-connection matrices, the shared expert, the delta-net and attention
+  projections, and the output's hyper-connection pair;
+- the largest is `attn_qkv_gate`, 12,288 × 2,048, 26.7 MB, 30 of them.
+
+**The cause: every threadgroup reserves 16 KiB of threadgroup memory.**
+- The small-batch kernels (`fused_dequant_gemv.metal`) declare `part[GEMV_PARTS]`: 4,096
+  floats, 16 KiB, so that rows of up to 262,144 columns fit.
+- `gemv_shape` gives most shapes one row and 32 to 128 threads per threadgroup. That needs
+  32 to 128 floats, but each threadgroup still holds 16 KiB.
+- So few threadgroups fit on a GPU core at once, and too few reads are in flight to use the
+  memory's bandwidth.
+
+**Evidence** (Apple M4 Max; the GPU warmed first; best of 3 command buffers of 100 calls;
+temporary tests, removed after):
+
+1. **The same kernel, compiled with a smaller `part`:** nothing else changed, and every shape
+   measured needs at most 128 floats.
+
+   | Q8_0 shape | ×/step | 16 KiB (today) | 1 KiB |
+   |---|---:|---:|---:|
+   | `attn_qkv_gate` 12,288 × 2,048 | 30 | 181 µs, 147 GB/s | 54 µs, 495 GB/s |
+   | `attn_q` 8,192 × 2,048 | 10 | 123 µs, 146 GB/s | 37 µs, 479 GB/s |
+   | `ssm_out`, `attn_output` 2,048 × 4,096 | 40 | 54–58 µs, 154–165 GB/s | 22 µs, 398–401 GB/s |
+   | hyper-connection up 8,192 × 256 | 80 | 9.1 µs, 243 GB/s | 5.3 µs, 421 GB/s |
+   | hyper-connection down 260 × 8,192 | 80 | 18.3 µs, 124 GB/s | 14.1 µs, 161 GB/s |
+   | shared expert 512 × 2,048 | 80 | 9.9 µs, 112 GB/s | 5.7 µs, 197 GB/s |
+   | **all 412 calls of a step** | | **12.5 ms, 149 GB/s** | **5.3 ms, 349 GB/s** |
+
+2. **A sweep of the size:**
+   - `attn_qkv_gate` takes 182 µs at 16 KiB, 107 µs at 8 KiB, 70 µs at 4 KiB, 56 µs at
+     2 KiB and 56 µs at 1 KiB.
+   - The outputs are the same bits at every size.
+
+3. **A control:** the 1 KiB kernel plus a second threadgroup array that the kernel reads.
+   - With 15 KiB more (16 KiB in all), it is as slow as today: 186 µs.
+   - With 7 KiB more (8 KiB in all), it matches the 8 KiB build: 106 µs.
+   - So the time follows the memory reserved, not the code.
+   - (A first control whose array was never read was removed by the compiler and stayed
+     fast.)
+
+4. **The experts' products** (the same kernel family, `indirect`, the real Qwen4's
+   shapes):
+
+   | Expert product | 16 KiB | 1 KiB |
+   |---|---:|---:|
+   | Q4_K gate/up, 8 picks (a step) | 70 µs | 23 µs |
+   | Q4_K gate/up, 4,096 picks (a 512-token chunk) | 37.3 ms | 10.8 ms |
+   | Q5_K gate/up, 8 picks / 4,096 picks | 73 µs / 38.0 ms | 25 µs / 11.9 ms |
+   | Q6_K down, 8 picks / 4,096 picks | 42 µs / 22.0 ms | 24 µs / 9.9 ms |
+
+   These products are 79% of a prompt's GPU time and about a third of a step's.
+
+**An independent check** (three readers, each checked by a verifier, reading only) agreed:
+- The size of `part` cannot change a bit. A chunk's sum is one thread's, in column order;
+  the chunks are added in order. The array only holds them.
+- The plain and the experts' products share the kernel and the limit.
+- The shader's `GEMV_PARTS` and the host's are separate numbers. Shrinking only the shader's
+  would let `gemv_shape` write past the array: 4,864 columns ask for 608 floats.
+- Lowering both to 256 would refuse rows wider than 16,384 columns (262,144 today).
+
+**The proposed fix (not made; needs the owner's word):** each dispatch reserves only what it
+uses.
+- The kernel takes `part` as a `threadgroup(0)` argument.
+- `Pass::run` gets a grid kind that sets its length per dispatch
+  (`setThreadgroupMemoryLength`), with `group_rows × chunks × 4` bytes rounded up to 16.
+- `GEMV_PARTS` stays the most a dispatch may ask for, so the 262,144-column limit stays.
+- Tests:
+  - the bits, bit for bit, against today's kernel;
+  - the widest row (4,096 parts);
+  - the rounding of the length.
+- Expected, from the measurements above (an estimate, not measured end to end):
+  - Q8_0 7 ms less per step, and the experts' products about 2.5× faster;
+  - a step from about 35 ms to about 20 ms on the GPU;
+  - the prompt's expert products about 3.5× faster.
+
+**Other findings, not checked further:**
+- The new `moe_shared_gate` holds 8 KiB of threadgroup memory the same way (3.5% of a
+  step).
+- The Vulkan small-batch shader has the same 16 KiB array.
+- Every (row, chunk) unit reads its activations again.
+- The tile kernel's threadgroup reads may conflict on banks (Apple does not document its
+  banking).
+
 ### Stage 9: more families
 
 Each family is a recipe over existing blocks plus whatever it adds. Each is tested on a tiny
