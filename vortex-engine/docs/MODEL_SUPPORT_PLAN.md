@@ -1547,9 +1547,16 @@ Part A found that `moe_route` took 40% of a step's GPU time on the real Qwen4: 0
   | 1 (a step) | 996 µs | 25 µs |
   | 512 (a prompt chunk) | 696 µs | 34 µs |
 
-  - For the 40 MoE layers of the real Qwen4, that is about 39 ms less GPU time per step,
-    out of 63 ms. Not yet run on the real file: that needs Docker stopped and the owner's
-    word.
+- **On the real Qwen4** (2026-12-15 06:53 to 06:55, owner: "Yes, run it"; Docker stopped,
+  swap flat at 3,815 MB): the 2,000-token prompt of stage 7 part E, then its 32 steps.
+  - All 33 step lines are identical to part E's Metal run, with profile mode off and on.
+  - Steps: 2.15 s → 1.34 s for 32 (about 15 → 24 tokens a second); their GPU time 2.03 s →
+    1.23 s. The prompt is unchanged (31.3 s, GPU 19.1 s). Wired memory rose 23,477 MiB;
+    footprint 544 MiB.
+  - Profiled, `moe_route` fell from 1.026 s to 0.035 s over the 32 steps (40.4% → 2.2%).
+    A step's GPU time now goes to Q8_0 matrix-vector products 36.8%, Q6_K 15.5%,
+    `moe_shared_gate` 12.3%, Q4_K and Q5_K 19.0%.
+  - llama.cpp on this file gives 73.6 tokens a second.
 - **Checks:**
   - fmt and clippy (Rust 1.100.1) clean;
   - workspace 436 passed, 0 failed, 47 ignored;
