@@ -10,6 +10,20 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-15, where the host's time in a decode step goes (owner: "Profile the host's 2
+  ms"; real run: "Yes, run it"). Measured with temporary timers, since removed; no code
+  changed. Recorded locally, not pushed.**
+  - A warm step is 19.26 ms:
+    - GPU 17.37 ms;
+    - the engine's host work 1.08 ms: encoding 0.53, the wait's latency 0.29, the argmax
+      0.27;
+    - the harness's `top_two` 0.75 ms (test only).
+  - The cold first run's host uploads cost 1.7 ms a step: page faults on the embedding and
+    n-gram rows. UNVERIFIED for a server with new text; the two tables not yet told apart.
+  - The numbers, the method and the levers are in `docs/STAGE8_STEP_MEASUREMENTS.md`, last
+    section. Next is the owner's choice: none of the levers is approved.
+  - Docker stopped and started again (OPS_LOG).
+
 - **2026-12-15, the MoE overlap measured on the real Qwen4 (owner: "Yes, run it");
   pushed: `claude/vortex-stage8` is at c44f2bf (owner: "Yes, run and push"), after local
   CI passed on c44f2bf (engine macOS 488 / 0 failed, Linux 424 / 0; repository: every job

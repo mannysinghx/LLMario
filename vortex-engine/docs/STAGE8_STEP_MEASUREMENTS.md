@@ -626,3 +626,67 @@ Decode GPU time, ms a step (`decode_gpu_seconds` / 32), runs 1–6 in order:
 - **Run 1:** its prompt took 20.5 s of wall time, because the model's pages were cold. The
   medians above are of all six runs; leaving run 1 out changes none of them by more than
   0.1 s or 0.1 ms.
+
+## Where the host's time in a decode step goes (2026-12-15, commit c44f2bf, owner: "Profile the host's 2 ms"; real run: "Yes, run it")
+
+**Method:** temporary timers, removed afterwards. Nanosecond counters were added at these
+points, then summed over the 32 decode steps and divided per step:
+- in `MetalBackend::execute_batch_into`: from entry to `run_batch`, and from after
+  `run_batch` (the argmax) to the end;
+- in `run_batch`: the host uploads before the pass; then `gpu.pass()` together with `encode`;
+- in `gpu.rs` `submit`: `endEncoding` with `commit`; then `waitUntilCompleted`;
+- the pass's GPU time;
+- in `tests/real_logits.rs`: `driver.decode`, `top_two` and the `println`.
+
+**Runs:**
+- the real Qwen4 twice, on Metal with the MoE overlap on: the 2,000-token prompt in chunks of
+  512, then 32 steps;
+- Docker stopped; swap flat at 3,783 MB;
+- both runs gave the 33 recorded steps, identical.
+
+µs a step:
+
+| | run 1 (cold) | run 2 (warm) |
+|---|---:|---:|
+| wall time of a step | 20,899 | 19,264 |
+| `execute_batch_into` | 20,127 | 18,480 |
+| · checks before `run_batch` | 0.2 | 0.1 |
+| · host uploads (embedding and n-gram rows, slots) | **1,705** | 12 |
+| · `gpu.pass()` + `encode` (1,343 calls) | 515 | 527 |
+| · `endEncoding` + `commit` | 4 | 3 |
+| · `waitUntilCompleted` | 17,621 | 17,660 |
+| · of which GPU time | 17,234 | 17,371 |
+| · argmax over the 248,320 logits | 273 | 270 |
+| harness: `top_two` (log-softmax over the logits, f64) | 739 | 753 |
+| harness: `println` | 9 | 7 |
+
+The warm step, 19.26 ms:
+- GPU 17.37 ms (90%).
+- The engine's host work, 1.08 ms (5.6%):
+  - encoding 0.53 ms, about 0.39 µs a call;
+  - the wait's latency past the GPU's end, 0.29 ms;
+  - the argmax, 0.27 ms;
+  - uploads and commit, 0.02 ms.
+- The test harness, 0.76 ms (3.9%): `top_two` alone is 0.75 ms. A server pays none of that;
+  it samples from the argmax the backend already returns.
+
+**Run 1's uploads took 1.7 ms a step.** That is page faults on the mapped model: the
+embedding and n-gram tables are read on the host, one row at a time, through the file's
+mapping. In run 2 the same tokens found the pages resident.
+- What this means for a server is UNVERIFIED. Its new text touches new embedding rows and new
+  hashed n-gram rows at every step, so it may pay these faults often rather than once.
+- The two tables have not been told apart. One run with a timer around each would settle it.
+
+**Encoding** at 0.39 µs a call is below the 1.0–1.1 µs a tiny serial call costs on the GPU,
+so it stays smaller than the GPU work it encodes.
+
+**Levers, in order of size (none approved):**
+1. **The cold table rows, 1.7 ms a step, if a server pays them.** First measure a server with
+   new text, then consider prefetching the next step's rows, or keeping the two tables
+   resident.
+2. **Encoding, 0.53 ms.** For example, record the step's command buffer once and replay it
+   (indirect command buffers), or set fewer arguments per call.
+3. **The wait, 0.29 ms.** Signalling through a shared event or spinning on completion
+   instead of `waitUntilCompleted`.
+4. **The argmax, 0.27 ms.** On the GPU at the end of the pass, which would also save reading
+   248k logits on the host; or the host loop in SIMD.

@@ -1870,6 +1870,17 @@ Expected on the real Qwen4: 1.0–1.7 ms of a step's 18.3 ms of GPU time, an est
 measured. Bits must not change; the tests compare the concurrent order with the serial order
 bit for bit, and the real Qwen4 must give its 33 steps unchanged.
 
+#### Stage 8: where the host's time in a decode step goes (2026-12-15; measured, no code changed)
+
+A warm decode step on the real Qwen4 is 19.26 ms:
+- GPU 17.37 ms;
+- the engine's host work 1.08 ms: encoding 0.53, the wait's latency 0.29, the argmax 0.27;
+- the test harness's log-softmax 0.75 ms, which a server does not pay.
+
+In the first, cold run the host's reads of the embedding and n-gram rows took 1.7 ms a step,
+because of page faults on the mapped model. Whether a server pays this on new text is not yet
+measured. The details are in `docs/STAGE8_STEP_MEASUREMENTS.md`.
+
 ### Stage 9: more families
 
 Each family is a recipe over existing blocks plus whatever it adds. Each is tested on a tiny
