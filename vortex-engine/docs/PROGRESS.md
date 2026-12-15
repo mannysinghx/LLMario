@@ -10,6 +10,17 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-15, new text pays for cold n-gram rows at every step (owner: "Yes, run it");
+  measured with temporary timers, since removed; no code changed; recorded locally.**
+  - On new text the n-gram rows cost a median of 2.5 ms a step, in 267 of 269 steps. Decode
+    is 12% slower than the same text warm, and a 201-token prefill spends 467 ms on them.
+  - The cause: 16 rows a token from the 10.7 GiB IQ4_NL `per_layer_token_embd` table, each a
+    page fault on the external SSD, read one after another.
+  - Inputs: `docs/stage8-host/` (the text, its ids, `gguftensors.py`). Numbers and levers:
+    `docs/STAGE8_STEP_MEASUREMENTS.md`, last section.
+  - **Next is the owner's choice:** design reading the 16 rows at once (lever 1).
+  - Docker stopped and started again (OPS_LOG).
+
 - **2026-12-15, where the host's time in a decode step goes (owner: "Profile the host's 2
   ms"; real run: "Yes, run it"). Measured with temporary timers, since removed; no code
   changed. Recorded locally, not pushed.**

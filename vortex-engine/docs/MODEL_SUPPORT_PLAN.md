@@ -1877,9 +1877,11 @@ A warm decode step on the real Qwen4 is 19.26 ms:
 - the engine's host work 1.08 ms: encoding 0.53, the wait's latency 0.29, the argmax 0.27;
 - the test harness's log-softmax 0.75 ms, which a server does not pay.
 
-In the first, cold run the host's reads of the embedding and n-gram rows took 1.7 ms a step,
-because of page faults on the mapped model. Whether a server pays this on new text is not yet
-measured. The details are in `docs/STAGE8_STEP_MEASUREMENTS.md`.
+On new text, the host reads the n-gram rows at 2.5 ms a step, in 267 of 269 steps: about
+12% of a decode step's wall time, and 467 ms of a 201-token prefill. Each token takes 16 rows
+from the 10.7 GiB `per_layer_token_embd` table, and each is a page fault on the external
+SSD, read one after another. Reading them at once is the first lever. The details are in
+`docs/STAGE8_STEP_MEASUREMENTS.md`.
 
 ### Stage 9: more families
 

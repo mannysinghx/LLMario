@@ -690,3 +690,63 @@ so it stays smaller than the GPU work it encodes.
    instead of `waitUntilCompleted`.
 4. **The argmax, 0.27 ms.** On the GPU at the end of the pass, which would also save reading
    248k logits on the host; or the host loop in SIMD.
+
+## Whether new text keeps paying for cold table rows (2026-12-15, commit 18c52b9, real run: owner "Yes, run it")
+
+**Inputs:** `docs/stage8-host/`:
+- **`prompt.txt` and `follow.txt`:** new text, written for this measurement. The prompt is
+  202 tokens; the follow text is 268 tokens, 188 distinct, of which only 47 were in any
+  earlier run's input.
+- **The ids:** `prompt-ids.txt` and `follow-ids.txt`, made with llama.cpp b13132's
+  `llama-tokenize`. Homebrew's build does not know the `qwen4` pre-tokenizer.
+
+**Method:**
+- Temporary timers in `run_batch`, removed afterwards. Each batch printed, in µs:
+  - the slots and index arrays;
+  - the token embedding rows;
+  - the n-gram rows;
+  - `gpu.pass()` + `encode`;
+  - the wait from commit to done;
+  - the GPU time.
+- Two runs of `tests/real_logits.rs` on Metal: first on the new text, then the same text
+  again, warm. Docker was stopped; swap stayed flat at 3,783 MB. The two runs' 269 steps were
+  identical.
+
+Decode steps, µs (269 steps each):
+
+| | new text: median | mean | max | same text again: median | mean |
+|---|---:|---:|---:|---:|---:|
+| token embedding rows | 2.6 | 314 | 13,899 | 2.6 | 30 |
+| **n-gram rows** | **2,529** | 2,471 | 9,880 | **18** | 59 |
+| `pass` + `encode` | 694 | 679 | 1,996 | 596 | 739 |
+| commit to done | 17,783 | 18,305 | 177,529 | 17,591 | 17,578 |
+| GPU | 17,276 | 17,794 | 176,766 | 17,294 | 17,184 |
+
+**Reading the rows took more than 100 µs in 267 of the 269 new-text steps**, and in only 3
+of the warm rerun's steps.
+- **Decode:** 268 steps took 6.04 s on new text against 5.32 s on the same text again, about
+  2.7 ms (12%) a step.
+- **Prefill of the 201-token body:** the n-gram rows took 467 ms on new text against 2.3 ms
+  warm; the embedding rows 15 ms against 0.3 ms.
+
+**Why** (sizes read with `docs/stage8-host/gguftensors.py`):
+- `per_layer_token_embd.weight` is 160,003,584 rows of 128 values in IQ4_NL: 72 bytes a row,
+  10.7 GiB.
+- Each token takes 16 rows from it (16 heads of 128 make the hidden size 2,048). They are
+  hashed from the token and the tokens before it, so new text lands on rows that are not
+  resident.
+- `run_batch` reads them one at a time through the file's mapping. Each is a page fault on
+  the external SSD (PCI-Express), one after another: 16 × about 155 µs is about 2.5 ms.
+- The token embedding, `token_embd.weight`, is 248,320 rows of 2,048 values in IQ4_NL:
+  1,152 bytes a row, 273 MB. Common tokens are resident, so its median is 2.6 µs; a new token
+  costs a fault now and then (the mean is 0.31 ms).
+
+**Levers (none approved):**
+1. **Read the 16 rows at once rather than one after another**, for example with reads queued
+   together or with `madvise(MADV_WILLNEED)` on the 16 pages before the first is touched. The
+   wait would become about one fault's latency rather than 16. That is an estimate of about
+   0.2 ms a step instead of 2.5. Prefill would gain most, since one batch touches 16 × t rows.
+2. **Start the reads earlier.** The rows depend only on tokens already chosen, so the hash
+   and the reads can begin as soon as the argmax returns, before the batch is built.
+3. **Keep the token embedding resident** (273 MB), which would remove its occasional faults.
+   Keeping the n-gram table resident (10.7 GiB) is against the 16 GB memory goal.
