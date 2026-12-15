@@ -594,3 +594,35 @@ OVL R2 V0 serial, today's order                     6.916 ms for 40 layers =  17
 OVL R2 V3 one concurrent encoder                    5.325 ms for 40 layers =  133.1 us a layer  (proj checksum 4180508380762)
 OVL R2 V6 design: section of 3 levels, serial tail    5.272 ms for 40 layers =  131.8 us a layer  (proj checksum 4180508380762)
 ```
+
+## The MoE overlap on the real Qwen4 (2026-12-15, commit 0a005ee, owner: "Yes, run it")
+
+Twelve runs of `tests/real_logits.rs` on Metal, under `scripts/swap-guard.sh`:
+- **Input:** the 2,000-token prompt in chunks of 512, then 32 steps.
+- **Order:** the overlap on, off, on, off, then four pairs off, on.
+- **Switch:** `VORTEX_REAL_CONCURRENCY=0` turns the overlap off.
+- **Machine:** Docker was stopped. Swap stayed at 3,791 MB throughout. macOS's own services
+  kept the CPU busy (load average 8–28; contactsd at 142%).
+
+**Bits:** every run gave the 33 steps of the stage 8 recording, identical.
+
+Decode GPU time, ms a step (`decode_gpu_seconds` / 32), runs 1–6 in order:
+
+| | 1 | 2 | 3 | 4 | 5 | 6 | median |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| overlap on | 17.54 | 16.84 | 17.83 | 17.12 | 17.76 | 17.68 | 17.61 |
+| overlap off | 18.58 | 17.81 | 18.56 | 18.58 | 19.06 | 18.75 | 18.58 |
+| off − on | 1.05 | 0.97 | 0.73 | 1.46 | 1.30 | 1.07 | 1.06 |
+
+- **Decode:** the overlap saves about **1.06 ms a step**, 5.7% of the GPU's time. Every pair
+  saved, from 0.73 to 1.46 ms. That is at the low end of the design's 1.0–1.7 ms estimate.
+- **Wall time:** 32 steps take 0.635 s against 0.645 s (medians), so the saving barely
+  shows. A step's wall time is about 20 ms, against 17.6 ms on the GPU, and the host part
+  (encoding and the harness's top-two) is unchanged.
+- **Prefill:**
+  - prompt GPU time 8.55 s on against 8.51 s off (medians of 6);
+  - prompt wall time 8.80 s against 8.75 s;
+  - so prefill is no slower, and no `t <= GEMV_TOKENS` gate is needed.
+- **Run 1:** its prompt took 20.5 s of wall time, because the model's pages were cold. The
+  medians above are of all six runs; leaving run 1 out changes none of them by more than
+  0.1 s or 0.1 ms.

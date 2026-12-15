@@ -10,8 +10,18 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-15, the MoE overlap measured on the real Qwen4 (owner: "Yes, run it");
+  recorded locally, not pushed.**
+  - Twelve runs, overlap on and off alternating (`VORTEX_REAL_CONCURRENCY=0`, added to
+    `tests/real_logits.rs`); Docker stopped and started again (OPS_LOG).
+  - Bits: all 33 steps identical to the stage 8 recording in every run.
+  - Decode GPU 18.58 → 17.61 ms a step (median saving 1.06 ms, all 6 pairs positive);
+    32-step wall time 0.645 → 0.635 s; prefill unchanged.
+  - Numbers: `docs/STAGE8_STEP_MEASUREMENTS.md`, last section.
+  - The host's ~2 ms a step is now the larger share of what a step costs beyond the GPU.
+
 - **2026-12-15, implemented: the MoE block's independent calls run together (owner: "Yes,
-  implement it"); committed locally, not pushed, not yet measured on the real Qwen4.**
+  implement it"); committed locally, not pushed.**
   - `Pass::concurrent` and `Pass::barrier` (gpu.rs); `Kernel::writes`; each call in a
     section checked at encode time; three levels in the MoE block (mod.rs);
     `MetalBackend::set_concurrency` (hidden) to switch it off.
@@ -27,9 +37,6 @@ existing engine under `crates/engine/`; two files were ported from it by copying
       engines' 4 each, desktop 32, licenses ok).
   - "As implemented" and what the review found: section 14 of
     `docs/STAGE8_MOE_OVERLAP_DESIGN.md`.
-  - **Next, needs the owner's word:** the real Qwen4's 33 steps, plain and with the
-    switch off. Docker must be stopped. Bits must equal the stage 8 recording; record the
-    GPU ms, the wall tok/s and prefill.
   - How to resume: `scripts/mutation-check.py 330 336 $(seq 344 361)`, alone, about 40
     minutes. The real run is `steps-real-qwen4.py` with `compare-real-qwen4.py`.
 

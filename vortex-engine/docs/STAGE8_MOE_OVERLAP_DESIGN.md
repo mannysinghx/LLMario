@@ -1,7 +1,8 @@
 # Design: run the shared-expert branch beside the routed experts (stage 8)
 
 Status: **implemented** (2026-12-15, owner: "Yes, implement it"), as written here with the
-changes listed in section 14. Not yet measured on the real Qwen4.
+changes listed in section 14. On the real Qwen4 it saves about 1.06 ms of the 18.6 ms of
+GPU time a decode step, with the bits unchanged (section 15).
 
 How it was made:
 - Three designs were written independently: the smallest change, safety first, and a
@@ -534,3 +535,15 @@ Checks on the implementation:
 - a review from four angles (Metal semantics, the checker, the tests, the repository's rules
   and the script), each finding checked by a second agent. It found no defect in the engine
   code and three small ones, all fixed.
+
+## 15. Measured on the real Qwen4 (2026-12-15)
+
+The details are in `docs/STAGE8_STEP_MEASUREMENTS.md`, "The MoE overlap on the real Qwen4".
+- **Runs:** 6 with the overlap on and 6 with it off, alternating, on one build.
+- **Bits:** all 33 steps identical to the stage 8 recording in every run.
+- **Decode GPU time:** 18.58 → 17.61 ms a step (medians). The saving is 1.06 ms (0.73–1.46
+  over the 6 pairs, all positive).
+- **Wall time:** 32 steps take 0.645 → 0.635 s, because the host's part of a step is
+  unchanged.
+- **Prefill:** unchanged within noise (GPU 8.51 s off, 8.55 s on), so no `t <= GEMV_TOKENS`
+  gate.

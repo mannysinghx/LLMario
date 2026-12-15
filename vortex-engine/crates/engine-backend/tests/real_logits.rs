@@ -8,6 +8,8 @@
 //! Either list of ids may be `@<file>`, a file of comma-separated ids (a long prompt).
 //! `VORTEX_REAL_DENSE=1` turns sparse attention off (`CpuBackend::with_dense_attention`).
 //! `VORTEX_REAL_BACKEND=metal` runs it on Metal (stage 7 part E; default `cpu`).
+//! `VORTEX_REAL_CONCURRENCY=0` runs the MoE block's calls one after another on Metal (stage 8;
+//! the same bits, for timing the overlap against its absence on one build).
 //!
 //! ```text
 //! VORTEX_QWEN4_MODEL=<first file of the set> VORTEX_REAL_PROMPT=<ids, comma-separated> \
@@ -89,6 +91,15 @@ impl Backend {
             Backend::Cpu(_) => assert!(!on, "the profile mode is Metal's"),
             #[cfg(target_os = "macos")]
             Backend::Metal(b) => b.set_profile(on),
+        }
+    }
+
+    /// Whether the MoE block's independent calls run together (stage 8; Metal only).
+    fn set_concurrency(&mut self, on: bool) {
+        match self {
+            Backend::Cpu(_) => assert!(on, "the concurrent sections are Metal's"),
+            #[cfg(target_os = "macos")]
+            Backend::Metal(b) => b.set_concurrency(on),
         }
     }
 
@@ -188,6 +199,9 @@ fn log_probabilities_of_the_real_qwen4() {
     // times printed beside it are not the engine's speed.
     let profiled = std::env::var("VORTEX_REAL_PROFILE").is_ok_and(|v| v == "1");
     be.set_profile(profiled);
+    let concurrent = std::env::var("VORTEX_REAL_CONCURRENCY").map_or(true, |v| v != "0");
+    be.set_concurrency(concurrent);
+    eprintln!("MoE overlap {}", if concurrent { "on" } else { "off" });
     let started = std::time::Instant::now();
     for part in prompt.chunks(chunk) {
         driver.prompt_into(be.as_dyn(), &mut seq, part);

@@ -1841,7 +1841,7 @@ Unverified.
 5. **Q8_0 shapes and `hc_down_inject`:** up to about 0.5 ms, unconfirmed.
 6. **Find the 2 ms of host time:** a CPU profile of a real-model run (Docker stopped).
 
-#### Stage 8: run the shared expert beside the routed experts (2026-12-15, designed: "Yes, design it"; implemented: "Yes, implement it"); not yet measured on the real Qwen4
+#### Stage 8: run the shared expert beside the routed experts (2026-12-15, designed: "Yes, design it"; implemented: "Yes, implement it"); on the real Qwen4, 1.06 ms of GPU time saved a decode step, bits unchanged
 
 The design is `docs/STAGE8_MOE_OVERLAP_DESIGN.md`. In short:
 - `Pass::concurrent(|| …)` opens a concurrent encoder for a section of calls, and
