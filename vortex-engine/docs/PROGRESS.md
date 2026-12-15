@@ -10,6 +10,14 @@ existing engine under `crates/engine/`; two files were ported from it by copying
 
 ## Where it stopped (2026-12-11, Phase 4 done, checked and pushed)
 
+- **2026-12-14 17:29, stage 7 part E on the real file: on hold (owner: "Hold the run").**
+  - The owner chose to free memory first ("I'll free memory"). The check at 17:29 found
+    14.5 GB free or reclaimable and swap at 14.8 of 16 GB, short of the ~40 GB the run needs.
+    Docker's virtual machine had grown to 15.6 GB (it runs the owner's containers; not
+    touched). The owner then said to hold the run. Nothing was run.
+  - **To resume:** the owner frees memory (Docker included); check that about 40 GB is free
+    and swap has room, then use the command below.
+
 - **2026-12-14, stage 7 part E (owner: "Yes, run part E"): stopped, waiting for the owner.**
   - The first try was refused (IQ4_NL embeddings counted as a matrix); fixed, with a test.
   - The second try was stopped by the swap guard: swap grew 9.8 GB in 10 s while Metal made

@@ -1197,6 +1197,9 @@ refuses every block below by name (part F); Metal refuses none of them.
   Stage 8's "experts resident by use" is the fix for this; until then the real file on Metal
   needs 36 GB of free memory.
 - **Waiting for the owner:** how to go on (see PROGRESS.md).
+- **On hold (owner, 2026-12-14 17:29: "Hold the run").** After the owner freed memory, the
+  check found 14.5 GB free or reclaimable and swap at 14.8 of 16 GB; Docker's virtual machine
+  had grown to 15.6 GB. The run needs about 40 GB free. Nothing was run.
 
 ### Stage 8: memory and speed
 
