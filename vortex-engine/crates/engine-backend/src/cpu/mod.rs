@@ -53,6 +53,7 @@ mod workers;
 pub use ops::SimdLevel;
 pub use workers::{MAX_THREADS, default_threads};
 
+use crate::advice::{Advisor, RowAdviceStats, Table};
 use crate::batch::{check_batch, check_slot};
 use crate::dequant::dequantize_row;
 use crate::f16::{f16_bytes_to_f32, f32_to_f16_bytes};
@@ -220,6 +221,8 @@ pub struct CpuBackend {
     rope: Vec<f32>,
     pool: Option<SharedPool>,
     scratch: Scratch,
+    /// Hints each batch's embedding and n-gram rows to the OS before they are read.
+    advice: Advisor,
     /// Rows of the last batch, and how many of the last were decode rows.
     last_rows: usize,
     last_decode: usize,
@@ -380,6 +383,7 @@ impl CpuBackend {
             rope,
             pool: None,
             scratch,
+            advice: Advisor::new(),
             last_rows: 0,
             last_decode: 0,
         })
@@ -387,6 +391,19 @@ impl CpuBackend {
 
     pub fn simd_level(&self) -> SimdLevel {
         self.level
+    }
+
+    /// Whether each batch's embedding and n-gram rows are hinted to the OS before they are
+    /// read (on by default). Off, they are read one after another, which gives the same bits:
+    /// for timing a build with itself.
+    #[doc(hidden)]
+    pub fn set_row_advice(&mut self, on: bool) {
+        self.advice.set(on);
+    }
+
+    /// Rows hinted since the backend was built, and the hints refused.
+    pub fn row_advice(&self) -> RowAdviceStats {
+        self.advice.stats()
     }
 
     /// The number of threads a batch is computed on.
@@ -1132,14 +1149,21 @@ impl ComputeBackend for CpuBackend {
         )?;
         // Qwen4: the rows' state slots are checked before anything changes, then the slots that
         // start afresh are cleared. A batch that fails after that leaves its slots unusable.
+        // Then every row the batch reads from the embedding tables is hinted to the OS, so their
+        // page faults overlap: the n-gram rows are read only in the PLE layer, after layer 0.
         let weights = &*self.weights;
         if let Some(r) = self.scratch.rec.as_mut() {
             r.check(batch)?;
             r.start(batch);
             if let Some(q) = &weights.config().qwen4 {
-                r.hash_ple(q, batch);
+                let rows = r.hash_ple(q, batch);
+                if let Some(p) = weights.layers().iter().find_map(|l| l.ple.as_ref()) {
+                    self.advice.advise(weights, &p.table, rows, Table::Ngram);
+                }
             }
         }
+        self.advice
+            .advise(weights, weights.embed(), &batch.token_ids, Table::Embedding);
         let result = self.forward(batch, &pool, out);
         if let Some(r) = self.scratch.rec.as_mut() {
             match &result {

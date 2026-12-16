@@ -10,6 +10,10 @@
 //! `VORTEX_REAL_BACKEND=metal` runs it on Metal (stage 7 part E; default `cpu`).
 //! `VORTEX_REAL_CONCURRENCY=0` runs the MoE block's calls one after another on Metal (stage 8;
 //! the same bits, for timing the overlap against its absence on one build).
+//! `VORTEX_REAL_ADVICE=0` stops hinting each batch's embedding and n-gram rows to the OS
+//! before they are read; `alt` hints every other batch and prints each batch's wall time,
+//! with whether it was hinted, as JSON lines on stderr (stage 8,
+//! docs/STAGE8_ROW_ADVICE_DESIGN.md; the same bits either way).
 //!
 //! ```text
 //! VORTEX_QWEN4_MODEL=<first file of the set> VORTEX_REAL_PROMPT=<ids, comma-separated> \
@@ -22,7 +26,7 @@ mod common;
 
 use common::{Driver, Seq};
 use engine_backend::cpu::{CpuBackend, SimdLevel, default_threads};
-use engine_backend::{BackendOptions, ComputeBackend, KvDtype, ModelWeights};
+use engine_backend::{BackendOptions, ComputeBackend, KvDtype, ModelWeights, RowAdviceStats};
 use std::sync::Arc;
 
 /// Token ids from `var`, or from the file it names when it starts with `@`.
@@ -100,6 +104,23 @@ impl Backend {
             Backend::Cpu(_) => assert!(on, "the concurrent sections are Metal's"),
             #[cfg(target_os = "macos")]
             Backend::Metal(b) => b.set_concurrency(on),
+        }
+    }
+
+    /// Whether each batch's table rows are hinted to the OS before they are read.
+    fn set_row_advice(&mut self, on: bool) {
+        match self {
+            Backend::Cpu(b) => b.set_row_advice(on),
+            #[cfg(target_os = "macos")]
+            Backend::Metal(b) => b.set_row_advice(on),
+        }
+    }
+
+    fn row_advice(&self) -> RowAdviceStats {
+        match self {
+            Backend::Cpu(b) => b.row_advice(),
+            #[cfg(target_os = "macos")]
+            Backend::Metal(b) => b.row_advice(),
         }
     }
 
@@ -202,9 +223,39 @@ fn log_probabilities_of_the_real_qwen4() {
     let concurrent = std::env::var("VORTEX_REAL_CONCURRENCY").map_or(true, |v| v != "0");
     be.set_concurrency(concurrent);
     eprintln!("MoE overlap {}", if concurrent { "on" } else { "off" });
+    // VORTEX_REAL_ADVICE: 1 (default), 0, or alt (every other batch, each one timed).
+    let advice = std::env::var("VORTEX_REAL_ADVICE").unwrap_or_else(|_| "1".to_owned());
+    assert!(
+        ["0", "1", "alt"].contains(&advice.as_str()),
+        "VORTEX_REAL_ADVICE is 0, 1 or alt"
+    );
+    let alternate = advice == "alt";
+    be.set_row_advice(advice != "0");
+    eprintln!("row hints {advice}");
+    // Before batch `n`: in `alt`, hints on even batches; returns whether they are on.
+    let mut batches = 0usize;
+    let mut before = |be: &mut Backend| {
+        let on = batches % 2 == 0;
+        batches += 1;
+        if alternate {
+            be.set_row_advice(on);
+        }
+        on
+    };
+    let timed = |phase: &str, n: usize, on: bool, since: std::time::Instant| {
+        if alternate {
+            eprintln!(
+                "{{\"phase\": \"{phase}\", \"batch\": {n}, \"hinted\": {on}, \"us\": {}}}",
+                since.elapsed().as_micros()
+            );
+        }
+    };
     let started = std::time::Instant::now();
-    for part in prompt.chunks(chunk) {
+    for (n, part) in prompt.chunks(chunk).enumerate() {
+        let on = before(&mut be);
+        let t0 = std::time::Instant::now();
         driver.prompt_into(be.as_dyn(), &mut seq, part);
+        timed("prefill", n, on, t0);
     }
     let (choices, ties) = be.sparse_choices();
     eprintln!(
@@ -230,7 +281,10 @@ fn log_probabilities_of_the_real_qwen4() {
             a.1 - b.1
         );
         let Some(next) = next else { break };
+        let on = before(&mut be);
+        let t0 = std::time::Instant::now();
         driver.decode(be.as_dyn(), &mut seq, next);
+        timed("decode", step, on, t0);
         step += 1;
     }
     eprintln!(
@@ -240,4 +294,5 @@ fn log_probabilities_of_the_real_qwen4() {
     be.report("decode", false);
     let (choices, ties) = be.sparse_choices();
     eprintln!("in all: sparse choices {choices}, decided by ties {ties}");
+    eprintln!("row hints: {:?}", be.row_advice());
 }

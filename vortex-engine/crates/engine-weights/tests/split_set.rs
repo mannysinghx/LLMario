@@ -120,6 +120,39 @@ fn the_first_part_opens_the_whole_set() {
     assert_eq!(set.tensors().count(), 3);
 }
 
+/// A read-ahead hint names a part and a range inside that part: a range that fits one part
+/// but runs past another's end is refused for that one, and a part the set lacks is refused.
+#[test]
+fn hints_are_checked_against_the_part_they_name() {
+    let parts = three_parts();
+    let (_dir, first) = write_set(&parts);
+    let set = GgufFile::open(&first).unwrap();
+    let lens: Vec<usize> = parts.iter().map(|(_, b)| b.len()).collect();
+    let longest = *lens.iter().max().unwrap();
+    for (i, &len) in lens.iter().enumerate() {
+        for (offset, n) in [(0, 1), (0, len), (len - 1, 1)] {
+            let r = set.will_need(i, offset, n);
+            if cfg!(unix) {
+                r.unwrap_or_else(|e| panic!("part {i}, {offset}+{n}: {e}"));
+            } else {
+                assert_eq!(r.unwrap_err().kind(), std::io::ErrorKind::Unsupported);
+            }
+        }
+        let e = set.will_need(i, len - 1, 2).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "part {i}");
+        if len < longest {
+            let e = set.will_need(i, 0, longest).unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "part {i}");
+        }
+    }
+    assert!(
+        lens.iter().any(|&l| l < longest),
+        "the parts differ in length"
+    );
+    let e = set.will_need(3, 0, 1).unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+}
+
 #[test]
 fn a_set_of_one_is_an_ordinary_file() {
     let bytes = f32_tensor(part(0, 1, 1), "a", 8, 1).build();

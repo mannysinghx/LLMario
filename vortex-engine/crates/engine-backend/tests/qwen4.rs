@@ -9,7 +9,7 @@ use common::*;
 use engine_backend::cpu::{CpuBackend, SimdLevel};
 use engine_backend::{
     BackendOptions, ComputeBackend, Connect, FeedForward, Head, Inject, KvDtype, Mixer,
-    ModelWeights, Pair, Residual,
+    ModelWeights, Pair, Residual, RowAdviceStats,
 };
 use engine_core::{EngineError, ModelArch};
 use engine_proto::{ExecutionBatch, ExecutionResult};
@@ -327,6 +327,61 @@ fn chunks_and_threads_change_no_bit() {
                 .fold(0.0f32, f32::max);
             assert!(worst <= 1e-4, "backend {b}: {worst:e} from the CPU");
         }
+    }
+}
+
+/// Every row the embedding and n-gram gathers read is hinted to the OS before it is read,
+/// each exactly once a token, on the CPU (1 and 4 threads) and on Metal; with the hints off
+/// none is, and the logits are the same bits either way.
+#[cfg(unix)]
+#[test]
+fn row_advice_covers_the_rows_read_and_changes_no_bit() {
+    let weights = Arc::new(write_qwen4(&Qwen4Spec::joined()).open());
+    let q = weights.config().qwen4.as_ref().unwrap();
+    let heads = u64::from(q.ple.as_ref().unwrap().num_heads());
+    let prompt = tokens(5, 45);
+    let stream = tokens(6, 12);
+    // In chunks of 7, every token of the prompt and the stream is in exactly one batch.
+    let t = (prompt.len() + stream.len()) as u64;
+    let want = |on: bool| RowAdviceStats {
+        embed_rows: if on { t } else { 0 },
+        ngram_rows: if on { t * heads } else { 0 },
+        ..RowAdviceStats::default()
+    };
+    let go = |be: &mut dyn ComputeBackend| {
+        let mut driver = Driver::new(16, SLOTS);
+        run(be, &mut driver, &mut seq(1), &prompt, 7, &stream)
+    };
+    for threads in [1, 4] {
+        let mut logits = Vec::new();
+        for on in [true, false] {
+            let mut be = backend(&weights, threads);
+            be.set_row_advice(on);
+            logits.push(go(&mut be));
+            assert_eq!(
+                be.row_advice(),
+                want(on),
+                "CPU, {threads} threads, hints {on}"
+            );
+        }
+        assert!(
+            logits[0] == logits[1],
+            "CPU, {threads} threads: the hints changed bits"
+        );
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut logits = Vec::new();
+        for on in [true, false] {
+            let mut be =
+                engine_backend::metal::MetalBackend::new(weights.clone(), options()).unwrap();
+            let bytes = be.kv_layout().block_bytes();
+            be.alloc_kv_pool(SLOTS as usize, bytes).unwrap();
+            be.set_row_advice(on);
+            logits.push(go(&mut be));
+            assert_eq!(be.row_advice(), want(on), "Metal, hints {on}");
+        }
+        assert!(logits[0] == logits[1], "Metal: the hints changed bits");
     }
 }
 

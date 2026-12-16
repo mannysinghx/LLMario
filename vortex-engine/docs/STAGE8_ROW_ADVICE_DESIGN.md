@@ -1,6 +1,6 @@
 # Stage 8: hint each batch's table rows to the OS before reading them (design)
 
-**Status:** design only, 2026-12-15 (owner: "Yes, design it"). No code changed. Implementing it
+**Status:** implemented 2026-12-15 16:15 (owner: "Yes, implement the row-advice design"), pushed without local CI; see PROGRESS.md "Start here" §1 for what is still unchecked. The original status line follows: design only, 2026-12-15 (owner: "Yes, design it"). No code changed. Implementing it
 needs the owner's word.
 
 **How it was made:**

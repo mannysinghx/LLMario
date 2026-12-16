@@ -548,6 +548,17 @@ impl GgufFile {
         self.parts.get(part).map(|p| &p.mmap[..])
     }
 
+    /// Asks the OS to start reading bytes `offset..offset + len` of part `part` (a hint: what
+    /// is read afterwards is the same either way). Errors: no such part or a range not inside
+    /// it (`InvalidInput`), or the OS refusing. Allocates nothing.
+    pub fn will_need(&self, part: usize, offset: usize, len: usize) -> std::io::Result<()> {
+        let p = self
+            .parts
+            .get(part)
+            .ok_or(std::io::ErrorKind::InvalidInput)?;
+        crate::will_need(&p.mmap, offset, len)
+    }
+
     /// Total bytes of every part.
     pub fn total_len(&self) -> u64 {
         self.parts.iter().map(|p| p.mmap.len() as u64).sum()

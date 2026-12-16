@@ -8,7 +8,7 @@ are logged in the repository's [docs/OPS_LOG.md](../../docs/OPS_LOG.md).
 "Standalone workspace"). It is not a member of the root workspace and shares no code with the
 existing engine under `crates/engine/`; two files were ported from it by copying (see Phase 1).
 
-## Start here (current as of 2026-12-15 15:15 PST)
+## Start here (current as of 2026-12-15 16:15 PST)
 
 This section is the snapshot to resume from. Everything below it is history, newest first. The
 older sections near the end ("In flight", "Open findings", "Next steps", "How to resume") were
@@ -16,18 +16,30 @@ written by 2026-12-12; where they disagree with this section, this section is ri
 
 ### 1. Where it stopped
 
-- **Branch `claude/vortex-stage8`. Pushed to GitHub at 1c052e3 (2026-12-15 15:34 PST), after
-  both local CI scripts passed on it (engine macOS 488/0/48, Linux 424/0/50; repository all
-  pass). One local commit after it records the push (docs only, not pushed). The working tree
-  is clean.**
+- **2026-12-15 16:15 PST: work handed over to another tool (owner: "after this stop the
+  progress and log it in progress document. we will pick this up from openai codex"; then
+  "skip CI, just push it now").** The row-advice implementation (section 4, item 1) is
+  committed and pushed on `claude/vortex-stage8`, **without local CI** on the owner's word.
+  Run both local CI scripts on it before anything else is built on top of it.
+  - **Built:** everything in `docs/STAGE8_ROW_ADVICE_DESIGN.md` §§3-8 (list in the log entry
+    of 16:15 below).
+  - **Checked before the push:** `cargo fmt --check` clean; `cargo +1.100.1 clippy
+    --workspace --all-targets -D warnings` clean; `cargo test --workspace` 465 passed /
+    0 failed / 47 ignored; release `zero_alloc` (engine-backend with Vulkan, engine-scheduler
+    both tests) all pass; the cold-page test decided (not "inconclusive") 5 of 5 runs;
+    Qwen2.5-0.5B on Metal with hints on, off and `alt`: 33 steps identical.
+  - **Not checked:** local CI (both scripts); mutations M369-M377 (the run was stopped at
+    M369 for the push; M362-M368 were all caught); a review pass; the real-Qwen4 timing
+    (design §9, which needs the owner's word and Docker stopped).
+  - The mutation run was stopped while M369 had `advice.rs` mutated; that one line was put
+    back by hand and every other mutated pattern was confirmed original before committing.
   - On this Mac the branch is checked out in the worktree
     `/Volumes/ARGUS5/PROJECTS/LLMario/.claude/worktrees/kind-easley-68624b`. The main checkout
     `/Volumes/ARGUS5/PROJECTS/LLMario` stays on `main`.
-  - No engine code changed after c44f2bf; everything since is documents and measurement
-    inputs. Another machine that fetches the branch has everything except the push record.
-  - To confirm on resuming: `git fetch origin && git rev-parse origin/claude/vortex-stage8`
-    (expect 1c052e3, or the latest push in `docs/OPS_LOG.md`), and
-    `pgrep -fl 'real_logits|vortex|swap-guard'` (expect nothing).
+  - To confirm on resuming: `git fetch origin && git log -1 origin/claude/vortex-stage8`
+    (expect the commit "row advice: hint each batch's table rows", or the latest push in
+    `docs/OPS_LOG.md`), and `pgrep -fl 'real_logits|vortex|swap-guard|mutation-check'`
+    (expect nothing).
 - **It is the tip of one straight line of branches.** Every other `claude/vortex-*` branch,
   local or on GitHub, is an ancestor of it:
   - `vortex-engine-llm-inference-d56b96` (Phases 1-4 and the speed work);
@@ -45,8 +57,8 @@ written by 2026-12-12; where they disagree with this section, this section is ri
 - **Nothing is running.** No server, test or background job of this work is left. Docker
   Desktop and its `forma-workflows-n8n-1` container were started again after the last real run
   (docs/OPS_LOG.md, 14:47).
-- **In flight:** nothing is half-done. The latest piece, a design (section 4), waits for the
-  owner's word.
+- **In flight:** the row-advice implementation's remaining checks (section 1, "Not checked").
+  Nothing is half-written in the code.
 
 ### 2. What is built
 
@@ -109,7 +121,8 @@ written by 2026-12-12; where they disagree with this section, this section is ri
   16 GB goal is not met; stage 8 part D2 is aimed at it.
 
 **Tests:** the last local CI pass, on c44f2bf, was macOS 488 passed / 0 failed / 48 ignored and
-Linux 424 / 0 / 50. `scripts/mutation-check.py` has 361 mutations.
+Linux 424 / 0 / 50. `cargo test --workspace` after row advice: 465 / 0 / 47 (local, not CI).
+`scripts/mutation-check.py` has 377 mutations; M369-M377 (row advice) have not been run.
 
 ### 3. Stages and status
 
@@ -150,17 +163,15 @@ Where the time goes now is in `docs/STAGE8_STEP_MEASUREMENTS.md`:
 ### 4. Waiting for the owner (nothing here is approved yet)
 
 Newest first.
-1. **Implement the row-advice design**, `docs/STAGE8_ROW_ADVICE_DESIGN.md` (4ee9bf1):
-   - hint each batch's n-gram and embedding rows to the OS with `madvise(MADV_WILLNEED)` right
-     after they are hashed;
-   - benchmark: 16 cold rows 1.8-2.1 ms → 0.37-0.39 ms;
-   - expected (estimates): new-text decode about 2 ms a step faster, and a 201-token prefill
-     467 ms → about 40 ms;
-   - its section 9 is the plan for the real-model run. That plan needs new prose each time
-     (`docs/stage8-host/`'s text has been run, so its rows are cached until the page cache
-     drops them), and per-step timers, which are not in git: rewrite them from the method
-     lists in STAGE8_STEP_MEASUREMENTS.md ("Where the host's time…" and "Whether new text
-     keeps paying…"), keep a copy of the untouched file, and restore it before committing.
+1. **Finish the row-advice work** (implemented and pushed 2026-12-15 16:15, unverified by CI):
+   - run both local CI scripts on the pushed head (section 6);
+   - run the remaining mutations alone: `python3 -I scripts/mutation-check.py $(seq 369 377)`
+     (each must say CAUGHT; then `git status --short` clean, `rm -rf scripts/__pycache__`);
+   - a review pass over the diff of that commit;
+   - mark `docs/STAGE8_ROW_ADVICE_DESIGN.md` "as implemented" with anything that differs;
+   - the real-Qwen4 timing (design §9), only with the owner's word: `VORTEX_REAL_ADVICE=alt`
+     in `tests/real_logits.rs` hints every other batch and prints each batch's wall time;
+     new prose is needed each run, since cached rows hide the effect.
 2. **Push** any later local commits (now only the push record). Both local CI scripts must
    pass on the new head first.
 3. **Other unapproved levers:**
@@ -345,6 +356,31 @@ others if they changed), add a dated entry to the log below, and commit.
 ## Log, newest first
 
 Each entry is one stopping point, as it was written then.
+
+- **2026-12-15 16:15, row advice implemented, committed and pushed without local CI (owner:
+  "Yes, implement the row-advice design"; then "skip CI, just push it now"); work moves to
+  another tool.** What was built (design `STAGE8_ROW_ADVICE_DESIGN.md`):
+  - `engine-weights`: `will_need(map, offset, len)` in `lib.rs` (its own whole-range check,
+    since memmap2's `advise_range` checks offset and length separately; `MADV_WILLNEED` on
+    unix, `Unsupported` elsewhere); `GgufFile::will_need(part, ..)` and
+    `SafetensorsFile::will_need(..)`.
+  - `engine-backend/src/model.rs`: `Matrix::row_span` (shared by `row_bytes` and hints),
+    `Source::will_need`, `ModelWeights::will_need_row`.
+  - `engine-backend/src/advice.rs` (new): `Advisor` and the public `RowAdviceStats`. Rows past
+    the matrix are counted as skipped; the first refusal warns once; 64 refusals in a row warn
+    again and turn hinting off; `set(true)` clears that.
+  - Call sites: Metal `run_batch` after `hash_ple` (embedding rows, then n-gram rows); CPU
+    `execute_batch_into` after `hash_ple`, which now returns the hashed rows
+    (`cpu/qwen4.rs`). No reordering of uploads.
+  - `#[doc(hidden)] set_row_advice(on)` and `row_advice()` on `CpuBackend` and
+    `MetalBackend`; `VORTEX_REAL_ADVICE=1|0|alt` in `tests/real_logits.rs`.
+  - Tests: three in `engine-weights/src/lib.rs` (including a cold page brought in by the
+    hint, via `mincore`; libc is a unix dev-dependency), one in `tests/split_set.rs`, two in
+    `model.rs`, four in `advice.rs`, `row_advice_covers_the_rows_read_and_changes_no_bit` in
+    `tests/qwen4.rs` (CPU 1 and 4 threads, Metal; exact row counts; same bits off), and
+    hint assertions in `tests/split.rs`.
+  - Mutations M362-M377 added; M362-M368 run and all CAUGHT; M369-M377 not run.
+  - Checks and what is still unchecked: section 1 above.
 
 - **2026-12-15 15:34, pushed `claude/vortex-stage8` c44f2bf..1c052e3 (owner: "Yes, CI then
   push").** Local CI passed on 1c052e3: engine macOS 488 passed / 0 failed / 48 ignored, Linux

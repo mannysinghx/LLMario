@@ -55,6 +55,7 @@
 
 mod gpu;
 
+use crate::advice::{Advisor, RowAdviceStats, Table};
 use crate::batch::{check_batch, check_slot};
 use crate::dequant::dequantize_row;
 use crate::kv::{HostKvStore, KvDtype, KvLayout, SharedPool};
@@ -692,6 +693,8 @@ pub struct MetalBackend {
     qwen4: Option<Qwen4Dims>,
     book: Option<SlotBook>,
     ple_rows: Vec<u32>,
+    /// Hints each batch's embedding and n-gram rows to the OS before they are read.
+    advice: Advisor,
     /// Whether the indexer chooses (a context past its budget), the entries of a token's row
     /// of chosen positions, and of its row of group scores.
     sparse: bool,
@@ -1115,6 +1118,7 @@ impl MetalBackend {
             qwen4,
             book,
             ple_rows,
+            advice: Advisor::new(),
             sparse,
             index_cap,
             max_groups,
@@ -1440,6 +1444,19 @@ impl MetalBackend {
     #[doc(hidden)]
     pub fn set_concurrency(&mut self, on: bool) {
         self.gpu.set_concurrency(on);
+    }
+
+    /// Whether each batch's embedding and n-gram rows are hinted to the OS before they are
+    /// read (on by default). Off, they are read one after another, which gives the same bits:
+    /// for timing a build with itself.
+    #[doc(hidden)]
+    pub fn set_row_advice(&mut self, on: bool) {
+        self.advice.set(on);
+    }
+
+    /// Rows hinted since the backend was built, and the hints refused.
+    pub fn row_advice(&self) -> RowAdviceStats {
+        self.advice.stats()
     }
 
     /// GPU time by kernel since the profile was last set: the kernels called at least once,
@@ -1820,6 +1837,22 @@ impl MetalBackend {
             // SAFETY: as above.
             unsafe { self.bufs.token_slot.view_mut::<u32>(t) }
                 .copy_from_slice(&book.token_slot()[..t]);
+        }
+        // Hint every row the gathers below read, so that their page faults overlap (the
+        // rows are read only after the index copies and the embeddings' dequantising).
+        self.advice.advise(
+            &self.weights,
+            self.weights.embed(),
+            &batch.token_ids,
+            Table::Embedding,
+        );
+        if let (Some(p), Some(q)) = (
+            self.weights.layers().iter().find_map(|l| l.ple.as_ref()),
+            self.qwen4,
+        ) {
+            let rows = &self.ple_rows[..t * q.ple_heads];
+            self.advice
+                .advise(&self.weights, &p.table, rows, Table::Ngram);
         }
         let b = &self.bufs;
         // SAFETY: all the views below: no kernel is running, since the previous batch was

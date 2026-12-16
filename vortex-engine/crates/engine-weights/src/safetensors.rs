@@ -120,6 +120,13 @@ impl SafetensorsFile {
         &self.mmap
     }
 
+    /// Asks the OS to start reading bytes `offset..offset + len` of the file (a hint: what is
+    /// read afterwards is the same either way). Errors: a range not inside the file
+    /// (`InvalidInput`), or the OS refusing. Allocates nothing.
+    pub fn will_need(&self, offset: usize, len: usize) -> std::io::Result<()> {
+        crate::will_need(&self.mmap, offset, len)
+    }
+
     /// The free-form `__metadata__` strings of the header (empty if the file has none).
     pub fn metadata(&self) -> &BTreeMap<String, String> {
         &self.metadata

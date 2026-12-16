@@ -184,9 +184,12 @@ impl Recurrent {
             .start(batch, |s| state[s * len..(s + 1) * len].fill(0.0));
     }
 
-    /// Hashes every token's n-gram embedding rows (`q` is the model's configuration).
-    pub(super) fn hash_ple(&mut self, q: &Qwen4Config, batch: &ExecutionBatch) {
+    /// Hashes every token's n-gram embedding rows (`q` is the model's configuration), and
+    /// returns them: each token's heads in turn, the rows the PLE layer will gather.
+    pub(super) fn hash_ple(&mut self, q: &Qwen4Config, batch: &ExecutionBatch) -> &[u32] {
         self.book.hash_ple(q, batch, &mut self.ple_rows);
+        let heads = self.ple.as_ref().map_or(0, |s| s.heads);
+        &self.ple_rows[..batch.num_tokens() * heads]
     }
 
     /// The batch succeeded: its slots continue after its rows.

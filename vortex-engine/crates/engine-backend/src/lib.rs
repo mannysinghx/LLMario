@@ -29,6 +29,7 @@
 //!
 //! [`logits`](ComputeBackend::logits) is also new, for tests and for samplers other than greedy.
 
+mod advice;
 #[cfg(test)]
 mod alloc_count;
 mod batch;
@@ -45,6 +46,7 @@ mod segments;
 mod state_slots;
 pub mod vulkan;
 
+pub use advice::RowAdviceStats;
 pub use kv::{HostKvStore, KvDtype, KvLayout, SharedPool};
 pub use model::{
     AttentionBlock, Connect, DeltaNetBlock, FeedForward, Head, HyperMix, IndexerBlock, Inject,

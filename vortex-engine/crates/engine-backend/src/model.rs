@@ -83,6 +83,21 @@ impl Matrix {
     pub fn len_bytes(&self) -> usize {
         self.rows * self.row_bytes
     }
+
+    /// Where row `row` is in its file: (first byte, length). The one place a row's range is
+    /// worked out, so reading a row ([`ModelWeights::row_bytes`]) and hinting it
+    /// ([`ModelWeights::will_need_row`]) cannot disagree.
+    ///
+    /// # Panics
+    /// If `row` is out of range.
+    pub fn row_span(&self, row: usize) -> (usize, usize) {
+        assert!(
+            row < self.rows,
+            "row {row} of a matrix with {} rows",
+            self.rows
+        );
+        (self.offset + row * self.row_bytes, self.row_bytes)
+    }
 }
 
 /// How a layer's blocks add to the hidden state.
@@ -416,6 +431,17 @@ impl Source {
         bytes.unwrap_or_else(|| panic!("the model has no file {part}"))
     }
 
+    /// Asks the OS to start reading bytes `offset..offset + len` of file `part` (a hint).
+    /// Unlike [`part_bytes`](Self::part_bytes) a missing file is an error, not a panic: a
+    /// hint must never take the process down.
+    fn will_need(&self, part: u32, offset: usize, len: usize) -> std::io::Result<()> {
+        match self {
+            Source::Gguf(f) => f.will_need(part as usize, offset, len),
+            Source::Safetensors(f) if part == 0 => f.will_need(offset, len),
+            Source::Safetensors(_) => Err(std::io::ErrorKind::InvalidInput.into()),
+        }
+    }
+
     pub(crate) fn format(&self) -> &'static str {
         match self {
             Source::Gguf(_) => "GGUF",
@@ -632,9 +658,19 @@ impl ModelWeights {
     /// # Panics
     /// If `row` is out of range.
     pub fn row_bytes(&self, m: &Matrix, row: usize) -> &[u8] {
-        assert!(row < m.rows, "row {row} of a matrix with {} rows", m.rows);
-        let start = m.offset + row * m.row_bytes;
-        &self.source.part_bytes(m.part)[start..start + m.row_bytes]
+        let (start, len) = m.row_span(row);
+        &self.source.part_bytes(m.part)[start..start + len]
+    }
+
+    /// Asks the OS to start reading row `row` of `m` now (`MADV_WILLNEED`), so that rows read
+    /// soon after fault in together rather than one after another. A hint: what
+    /// [`row_bytes`](Self::row_bytes) reads is the same either way. Allocates nothing.
+    ///
+    /// # Panics
+    /// If `row` is out of range.
+    pub fn will_need_row(&self, m: &Matrix, row: usize) -> std::io::Result<()> {
+        let (start, len) = m.row_span(row);
+        self.source.will_need(m.part, start, len)
     }
 
     /// What about this model only the CPU backend runs so far, if anything: what the Vulkan
@@ -813,4 +849,44 @@ pub(crate) fn values(source: &Source, name: &str, shapes: &[&[usize]]) -> Result
     let mut out = vec![0.0f32; len];
     dequantize_row(t.dtype, t.data, &mut out)?;
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Row spans tile the matrix: each starts where the last ended, from its offset to its
+    /// end.
+    #[test]
+    fn row_spans_tile_the_matrix() {
+        let m = Matrix {
+            dtype: Dtype::Q8_0,
+            rows: 37,
+            cols: 64,
+            part: 1,
+            offset: 4096 + 34,
+            row_bytes: 68,
+        };
+        let mut end = m.offset;
+        for row in 0..m.rows {
+            let (start, len) = m.row_span(row);
+            assert_eq!((start, len), (end, m.row_bytes), "row {row}");
+            end = start + len;
+        }
+        assert_eq!(end, m.offset + m.len_bytes());
+    }
+
+    #[test]
+    #[should_panic(expected = "row 37 of a matrix with 37 rows")]
+    fn a_row_past_the_matrix_has_no_span() {
+        let m = Matrix {
+            dtype: Dtype::F32,
+            rows: 37,
+            cols: 4,
+            part: 0,
+            offset: 0,
+            row_bytes: 16,
+        };
+        m.row_span(37);
+    }
 }

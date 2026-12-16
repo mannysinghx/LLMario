@@ -115,7 +115,12 @@ fn a_split_qwen4_gives_what_one_file_gives() {
         let mut be = CpuBackend::with_simd(weights, opts, SimdLevel::best()).unwrap();
         let bytes = be.kv_layout().block_bytes();
         be.alloc_kv_pool(8, bytes).unwrap();
-        fixture_engine(&mut be)
+        let logits = fixture_engine(&mut be);
+        // The n-gram table's rows are hinted in the file that holds them.
+        let hints = be.row_advice();
+        assert!(hints.ngram_rows > 0 && hints.embed_rows > 0, "{hints:?}");
+        assert_eq!(hints.failures, 0, "{hints:?}");
+        logits
     };
     let want = run(one.clone());
     #[cfg(target_os = "macos")]
@@ -123,7 +128,11 @@ fn a_split_qwen4_gives_what_one_file_gives() {
         let mut be = engine_backend::metal::MetalBackend::new(weights, opts).unwrap();
         let bytes = be.kv_layout().block_bytes();
         be.alloc_kv_pool(8, bytes).unwrap();
-        fixture_engine(&mut be)
+        let logits = fixture_engine(&mut be);
+        let hints = be.row_advice();
+        assert!(hints.ngram_rows > 0 && hints.embed_rows > 0, "{hints:?}");
+        assert_eq!(hints.failures, 0, "{hints:?}");
+        logits
     };
     #[cfg(target_os = "macos")]
     let metal_want = metal_run(one.clone());

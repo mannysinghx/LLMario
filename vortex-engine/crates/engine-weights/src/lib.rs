@@ -93,3 +93,126 @@ fn map_file(path: &Path, format: &'static str) -> Result<Mmap> {
     // rather than corrupting it. Model files are not modified while a model is loaded.
     unsafe { Mmap::map(&file) }.map_err(|e| EngineError::io("map", path, e))
 }
+
+/// Tells the OS that bytes `offset..offset + len` of `map` will be read soon
+/// (`MADV_WILLNEED`), so it starts reading any that are not resident now rather than at the
+/// first touch. A hint: the bytes read afterwards are the same either way.
+///
+/// Checks the whole range itself: memmap2 checks the offset and the length only separately.
+/// A range not inside the mapping is `InvalidInput`; on a target without `madvise` the hint
+/// is `Unsupported`. Allocates nothing.
+pub(crate) fn will_need(map: &Mmap, offset: usize, len: usize) -> std::io::Result<()> {
+    if offset.checked_add(len).is_none_or(|end| end > map.len()) {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    }
+    #[cfg(unix)]
+    return map.advise_range(memmap2::Advice::WillNeed, offset, len);
+    #[cfg(not(unix))]
+    Err(std::io::ErrorKind::Unsupported.into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::ErrorKind;
+
+    /// A temporary file of `len` bytes, mapped.
+    fn mapped(len: usize) -> (tempfile::TempDir, Mmap) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hint.bin");
+        std::fs::write(&path, vec![7u8; len]).unwrap();
+        let map = map_file(&path, "test").unwrap();
+        (dir, map)
+    }
+
+    #[test]
+    fn will_need_accepts_ranges_inside_the_mapping() {
+        let (_dir, map) = mapped(100_000);
+        for (offset, len) in [
+            (0, 1),
+            (0, 100_000),
+            (12_345, 72),
+            (99_999, 1),
+            (40_000, 30_000),
+        ] {
+            let r = will_need(&map, offset, len);
+            if cfg!(unix) {
+                r.unwrap_or_else(|e| panic!("{offset}+{len}: {e}"));
+            } else {
+                assert_eq!(r.unwrap_err().kind(), ErrorKind::Unsupported);
+            }
+        }
+    }
+
+    #[test]
+    fn will_need_refuses_a_range_past_the_mapping() {
+        let (_dir, map) = mapped(100_000);
+        // The second straddles the end, which memmap2 alone accepts: it checks the offset and
+        // the length each against the mapping, not their sum.
+        for (offset, len) in [(0, 100_001), (99_990, 72), (100_001, 1), (usize::MAX, 2)] {
+            let e = will_need(&map, offset, len).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::InvalidInput, "{offset}+{len}");
+        }
+    }
+
+    /// The hint reaches the kernel: a page of a file that is not in memory comes into memory
+    /// without being touched. If the page is in memory before the hint (the file's pages were
+    /// cached after all), the test cannot tell and says so rather than passing on nothing.
+    #[cfg(unix)]
+    #[test]
+    fn will_need_reads_cold_pages_in() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        const LEN: usize = 8 << 20;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cold.bin");
+        {
+            let mut file = std::fs::File::create(&path).unwrap();
+            // macOS: write around the cache. Linux: write, then drop the cached pages.
+            #[cfg(target_os = "macos")]
+            {
+                // SAFETY: a valid descriptor; F_NOCACHE takes an int.
+                let rc = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+                assert_eq!(rc, 0);
+            }
+            let chunk: Vec<u8> = (0..1usize << 20).map(|i| (i % 251) as u8 | 1).collect();
+            for _ in 0..LEN / chunk.len() {
+                file.write_all(&chunk).unwrap();
+            }
+            file.sync_all().unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                // SAFETY: a valid descriptor and a range of the file.
+                let rc = unsafe {
+                    libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED)
+                };
+                assert_eq!(rc, 0);
+            }
+        }
+        let map = map_file(&path, "test").unwrap();
+        // SAFETY: sysconf has no preconditions.
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+        // A page in the middle: away from any read-ahead of the file's start.
+        let at = LEN / 2 / page * page;
+        let resident = || {
+            let mut flag: libc::c_char = 0;
+            // SAFETY: `at` is a page of the live mapping, and `flag` holds one page's byte.
+            let rc = unsafe { libc::mincore(map.as_ptr().add(at) as _, page, &mut flag) };
+            assert_eq!(rc, 0, "mincore failed");
+            flag & 1 != 0
+        };
+        if resident() {
+            eprintln!("inconclusive: the page was in memory before the hint");
+            return;
+        }
+        will_need(&map, at + 100, 72).unwrap();
+        let start = std::time::Instant::now();
+        while !resident() {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(2),
+                "the hinted page did not come into memory"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+}
