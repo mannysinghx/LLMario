@@ -9,15 +9,57 @@
   Hardware-aware engine selection · memory planning before loading · reproducible benchmarks · private by default
 </p>
 
-**[LLMario2 Beta 1](https://github.com/mannysinghx/LLMario/releases/tag/llmario2-beta-1)** is a separate experimental build. See the [LLMario2 setup guide and source](LLMario2/).
+## Choose your download
+
+**[LLMario 0.2.6](https://github.com/mannysinghx/LLMario/releases/tag/v0.2.6)** is the stable release with a desktop app, command line and local API. [Download for Mac](https://github.com/mannysinghx/LLMario/releases/download/v0.2.6/LLMario-0.2.6-macos-universal.dmg) or [get the Windows preview](https://github.com/mannysinghx/LLMario/releases/download/v0.2.6/LLMario-0.2.6-windows-x64-setup.exe).
+
+## LLMario2 Beta 1
+
+**Experimental standalone app.** Install it alongside LLMario to try the redesigned model browser and the LLMario2 engine. Both downloads include Python and a local inference worker. Model weights download separately.
+
+| Platform | Download | Install |
+| --- | --- | --- |
+| Mac with Apple silicon | [Mac disk image (.dmg)](https://github.com/mannysinghx/LLMario/releases/download/llmario2-beta-1/LLMario2-Beta-1-mac-arm64.dmg) | Open the disk image and drag **LLMario2 Beta 1** into Applications. |
+| Windows x64 with AVX2 | [Windows Native (.zip)](https://github.com/mannysinghx/LLMario/releases/download/llmario2-beta-1/LLMario2-Beta-1-Windows-x64-Native.zip) | Extract the entire ZIP into a new folder. Open **LLMario2 Beta 1.exe** and keep the `_internal` folder beside it. |
+
+1. Open **Discover** and search by task, model name or publisher.
+2. Review the file size and estimated memory use. Choose a folder and confirm the download.
+3. In **My models**, select **Load & chat**. You can also open a GGUF file you already have.
+
+Chat starts in **Local** mode. **Auto** and **Web Search** can send queries to a search provider and return answers with citations. Optional image tools start off. Local vision, image generation and editing require Apple silicon and [additional setup](LLMario2/QUICKSTART.md#optional-image-tools).
+
+[Release notes and checksums](https://github.com/mannysinghx/LLMario/releases/tag/llmario2-beta-1) · [Beta setup and engine details](LLMario2/README.md) · [Website](https://llmario.com/#beta)
+
+### MacBook Pro benchmark
+
+LLMario2 completed a Qwen3.5 9B document lookup test **about 2× as fast as Ollama** on a MacBook Pro with an M4 Max chip. Each timed session included startup and three order lookups.
+
+| Engine | Average session time | Correct answers |
+| --- | ---: | ---: |
+| **LLMario2** | **1.88 s** | 9/9 |
+| llama.cpp | 3.27 s | 9/9 |
+| Ollama | 3.68 s | 9/9 |
+
+<details>
+<summary>Test method and individual times</summary>
+
+We used the same GGUF file and a 4,096-token context, rotating the launch order across three rounds. Times are in seconds. Lower is better.
+
+| Round | LLMario2 | llama.cpp | Ollama |
+| --- | ---: | ---: | ---: |
+| 1 | 1.770 | 3.024 | 3.504 |
+| 2 | 1.951 | 3.372 | 3.780 |
+| 3 | 1.925 | 3.416 | 3.749 |
+
+The comparison measures total session time for this task. Results vary by workload and hardware. In a separate Qwen4 chat test on the same Mac, all three engines generated about 77 tokens per second.
+
+</details>
 
 ---
 
-LLMario is an open-source local LLM runtime written in Rust. It does **not** reimplement
-inference kernels. Instead it detects your hardware, picks and supervises a proven open-source
-engine ([llama.cpp](https://github.com/ggml-org/llama.cpp) or Apple's
-[MLX-LM](https://github.com/ml-explore/mlx-lm)), checks that a model fits in memory *before*
-loading it, and gives you three ways to use it:
+## LLMario 0.2.6
+
+The rest of this README covers the original LLMario app. Its Rust runtime detects your hardware, selects [llama.cpp](https://github.com/ggml-org/llama.cpp) or Apple's [MLX-LM](https://github.com/ml-explore/mlx-lm), and checks whether a model fits in memory before loading it.
 
 | | What it is | Start it |
 |---|---|---|
@@ -37,6 +79,8 @@ llama.cpp. Linux/CUDA paths are implemented but not yet validated on real hardwa
 
 ## Contents
 
+- [LLMario2 Beta 1](#llmario2-beta-1)
+- [MacBook Pro benchmark](#macbook-pro-benchmark)
 - [Desktop app](#desktop-app)
 - [Install](#install)
 - [Command line](#command-line)
