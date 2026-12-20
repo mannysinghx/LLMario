@@ -1,0 +1,113 @@
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -1627,7 +1627,7 @@
+     kernel_mul_mv_q3_K_f32_impl<N_R0_Q3_K, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+ }
+ 
+-template<int nr0, typename args_t, int blocks = 0, bool packed_load = false>
++template<int nr0, typename args_t, int blocks = 0, bool packed_load = false, bool vector_input = false>
+ void kernel_mul_mv_q4_K_f32_impl(
+         args_t args,
+         device const char * src0,
+@@ -1678,11 +1678,29 @@
+     for (int ib = ix; ib < nb; ib += 4) {
+         float4 sumy = {0.f, 0.f, 0.f, 0.f};
+ 
+-        for (short i = 0; i < 8; ++i) {
+-            yl[i+0] = y4[i+  0]; sumy[0] += yl[i+0];
+-            yl[i+8] = y4[i+ 32]; sumy[1] += yl[i+8];
+-            yh[i+0] = y4[i+128]; sumy[2] += yh[i+0];
+-            yh[i+8] = y4[i+160]; sumy[3] += yh[i+8];
++        if (vector_input) {
++            // Keep scalar alignment for views. Each component accumulates in
++            // the same order as the scalar path, including the upper half.
++            FOR_UNROLL (short base = 0; base < 8; base += 4) {
++                const float4 a = *(device const packed_float4 *)(y4 + base);
++                const float4 b = *(device const packed_float4 *)(y4 + base + 32);
++                const float4 c = *(device const packed_float4 *)(y4 + base + 128);
++                const float4 d = *(device const packed_float4 *)(y4 + base + 160);
++                FOR_UNROLL (short lane = 0; lane < 4; ++lane) {
++                    yl[base + lane]     = a[lane];
++                    yl[base + lane + 8] = b[lane];
++                    yh[base + lane]     = c[lane];
++                    yh[base + lane + 8] = d[lane];
++                    sumy += float4(a[lane], b[lane], c[lane], d[lane]);
++                }
++            }
++        } else {
++            for (short i = 0; i < 8; ++i) {
++                yl[i+0] = y4[i+  0]; sumy[0] += yl[i+0];
++                yl[i+8] = y4[i+ 32]; sumy[1] += yl[i+8];
++                yh[i+0] = y4[i+128]; sumy[2] += yh[i+0];
++                yh[i+8] = y4[i+160]; sumy[3] += yh[i+8];
++            }
+         }
+ 
+         device const uint16_t * sc = (device const uint16_t *)x[ib].scales + iq;
+@@ -1759,6 +1777,19 @@
+         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+ 
+     kernel_mul_mv_q4_K_f32_impl<N_R0_Q4_K, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
++}
++
++[[host_name("kernel_mul_mv_q4_K_f32_vec")]]
++kernel void kernel_mul_mv_q4_K_f32_vec(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++
++    kernel_mul_mv_q4_K_f32_impl<N_R0_Q4_K, constant ggml_metal_kargs_mul_mv &, 0, true, true>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+ }
+ 
+ [[host_name("kernel_mul_mv_q4_K_f32_r1")]]
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1369,6 +1369,13 @@
+         suffix = rows == 1 ? "_r1" : "_r4";
+     }
+ 
++    static const bool vector_input = std::getenv("LLMARIO_VECTOR_K") != nullptr;
++    if (vector_input && !*suffix && !split && tsrc0 == GGML_TYPE_Q4_K &&
++            tsrc1 == GGML_TYPE_F32 && ne11 == 1 && ne12 == 1 && ne13 == 1 &&
++            ne00 % 256 == 0 && ne01 % (nr0*nsg) == 0) {
++        suffix = "_vec";
++    }
++
+     // Common single-sequence quantized GEMV. Cache only the formatted key,
+     // never GPU objects. Keep the device library lookup and lock on every call.
+     struct mv_key { int nsg; char base[256]; char name[256]; };
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4507,6 +4507,19 @@
+                     // Keep a short rewind window without reducing the prefill width.
+                     // The server's normal prefix, sequence and memory checks still apply.
+                     static const bool short_tail = std::getenv("LLMARIO_SHORT_TAIL") != nullptr;
++                    // The adaptive checkpoint filter below discards ordinary
++                    // user boundaries. Avoid splitting the prefill there.
++                    static const bool joined = std::getenv("LLMARIO_JOIN_PREFILL") != nullptr;
++                    const bool join_user = joined && short_tail && do_checkpoint && !has_mtmd &&
++                        params_base.n_parallel == 1 && !ctx_dft && !input_tokens.has_mtmd &&
++                        params_base.n_ctx_checkpoints == 2 && std::getenv("LLMARIO_ADAPT_CHECKPOINTS") &&
++                        slot.task->type == SERVER_TASK_TYPE_COMPLETION;
++                    // A short fresh prompt can be replayed in one microbatch.
++                    // Retain both rewind points for documents and continuations.
++                    if (join_user && slot.stats.n_prompt_cached == 0 &&
++                            slot.task->n_tokens() <= std::min(128, n_ubatch)) {
++                        do_checkpoint = false;
++                    }
+                     const bool local_tail = short_tail && do_checkpoint && !has_mtmd &&
+                         params_base.n_parallel == 1 && !ctx_dft && !input_tokens.has_mtmd &&
+                         params_base.n_ctx_checkpoints == 2 && slot.task->n_tokens() >= 256;
+@@ -4550,7 +4563,7 @@
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
++                        if (do_checkpoint && !join_user && spans.is_user_start(slot.prompt.n_tokens())) {
+                             const auto pos = slot.prompt.n_tokens();
+                             const auto & checkpoints = slot.prompt.checkpoints;
+ 

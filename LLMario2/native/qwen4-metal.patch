@@ -1,0 +1,93 @@
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -617,12 +617,15 @@
+ static bool p19_plain(common_sampler * s) {
+     const auto & p=s->params;
+     static const common_params_sampling defaults;
++    // Qwen4 ships top-k 20. A positive top-k retains a unique maximum
++    // under this exact greedy chain. Keep the fallback for ties and biases.
++    static const bool qwen_greedy = std::getenv("LLMARIO_QWEN_GREEDY") != nullptr;
+     return !s->grmr && !s->rbudget && !p.backend_sampling && !p.ignore_eos &&
+         p.temp==0 && p.dynatemp_range==0 && p.mirostat==0 && p.n_probs==0 &&
+         p.penalty_freq==0 && p.penalty_present==0 && p.penalty_repeat==1 &&
+         p.dry_multiplier==0 && p.xtc_probability==0 && p.typ_p==1 &&
+         p.top_n_sigma<0 && p.adaptive_target<0 && p.logit_bias.empty() &&
+-        p.min_keep==0 && p.top_k==defaults.top_k && p.top_p==defaults.top_p &&
++        p.min_keep==0 && (p.top_k==defaults.top_k || (qwen_greedy && p.top_k==20)) && p.top_p==defaults.top_p &&
+         p.min_p==defaults.min_p && p.samplers==defaults.samplers;
+ }
+ 
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1338,6 +1338,19 @@
+         nsg = grouping;
+     }
+ 
++    // Q8_0 consumes eight 32-element blocks per SIMD group. For short
++    // dense rows remove only groups whose loop would execute zero times.
++    static const bool q8_short = std::getenv("LLMARIO_Q8_SHORT") != nullptr;
++    if (q8_short && !split && tsrc0 == GGML_TYPE_Q8_0 && tsrc1 == GGML_TYPE_F32 &&
++            ne11 == 1 && ne12 == 1 && ne13 == 1 && (ne00 == 256 || ne00 == 512)) {
++        nsg = ne00 / 256;
++        static const bool logged = [] {
++            fprintf(stderr, "LLMario short Q8_0 dispatch selected\n");
++            return true;
++        }();
++        (void) logged;
++    }
++
+     // Constant loop bounds for dense single-vector Q4_K. A suffix keeps
+     // these pipelines separate from the generic and indexed kernels.
+     static const bool fixed = std::getenv("LLMARIO_FIXED_K") != nullptr;
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -581,6 +581,16 @@
+ 
+     device float * dst_f32 = (device float *) dst + (uint64_t)im*args.ne0*args.ne1 + (uint64_t)r1*args.ne0;
+ 
++    if (NSG == 1) {
++        // No cross-group reduction or threadgroup barriers for a single group.
++        for (short row = 0; row < NR0 && r0 + row < args.ne01; ++row) {
++            const float total = simd_sum(sumf[row]);
++            if (tiisg == 0) {
++                dst_f32[r0 + row] = total;
++            }
++        }
++        return;
++    }
+     helper_mv_reduce_and_write<NR0>(dst_f32, sumf, r0, args.ne01, tiisg, sgitg, shmem);
+ }
+ 
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4520,6 +4520,13 @@
+                             slot.task->n_tokens() <= std::min(128, n_ubatch)) {
+                         do_checkpoint = false;
+                     }
++                    // A single retained checkpoint supersedes the earlier
++                    // tail copy. Keep the final four-token rewind boundary.
++                    static const bool single_rewind = std::getenv("LLMARIO_SINGLE_REWIND") != nullptr;
++                    const bool one_tail = single_rewind && do_checkpoint && !has_mtmd &&
++                        params_base.n_parallel == 1 && !ctx_dft && !input_tokens.has_mtmd &&
++                        params_base.n_ctx_checkpoints == 1 && !slot.task->is_child() &&
++                        slot.task->type == SERVER_TASK_TYPE_COMPLETION;
+                     const bool local_tail = short_tail && do_checkpoint && !has_mtmd &&
+                         params_base.n_parallel == 1 && !ctx_dft && !input_tokens.has_mtmd &&
+                         params_base.n_ctx_checkpoints == 2 && slot.task->n_tokens() >= 256;
+@@ -4563,7 +4570,7 @@
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+-                        if (do_checkpoint && !join_user && spans.is_user_start(slot.prompt.n_tokens())) {
++                        if (do_checkpoint && !one_tail && !join_user && spans.is_user_start(slot.prompt.n_tokens())) {
+                             const auto pos = slot.prompt.n_tokens();
+                             const auto & checkpoints = slot.prompt.checkpoints;
+ 
+@@ -4582,6 +4589,7 @@
+ 
+                             bool should_break = false;
+                             for (int offset : checkpoint_offsets) {
++                                if (one_tail && offset != 4) continue;
+                                 const int n_last = std::min(n_batch, offset);
+                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
+                                     should_break = true;

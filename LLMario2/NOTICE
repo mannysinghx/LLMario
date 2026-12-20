@@ -1,0 +1,58 @@
+LLMario
+Copyright 2026 The LLMario Authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This preview bundles a modified llama.cpp / ggml worker (MIT).
+See LICENSE-llama.cpp. Users may supply their own compatible worker.
+
+Model weights are downloaded by the user from their publishers and are governed by each
+model's own license. LLMario does not redistribute model weights.
+
+Rust dependencies and their licenses are listed in docs/LICENSES.md.
+
+This modified P14 test bundle includes a separate local llama.cpp worker
+based on 756aea708 under LICENSE-llama.cpp. It adds a Python launcher,
+single-user configuration and device memory checks. No weights are bundled.
+
+P15 adds an authenticated direct worker, speculative generation option,
+local document attachment and a graphical launcher. The macOS bundle includes
+Python, Tcl, Tk and the PyInstaller bootloader. See docs/ for notices.
+
+P16 adds metadata-first selection, context controls and single-slot tuning.
+
+P17 adds passive session calibration and power-aware worker controls.
+
+P18 adds live scheduling for the private worker and a local KV qualification check.
+
+P19 modifies the private llama.cpp fork's common sampling code, server sampling
+entry point and Metal command submission. The worker uses a guarded vector
+reduction and optional profiling. See LICENSE-llama.cpp.
+
+P20 adds compact Metal launch settings, live power-source monitoring and
+an offline setup check. It uses the P19 native worker without rebuilding it.
+
+P21 adds an opt-in local model picker, header reuse and memory recommendations.
+The native runtime is unchanged from P20.
+
+P22 adds worker device enumeration, explicit placement and startup recovery.
+Third-party GPU workers and their drivers must be supplied separately.
+
+P23 adds integrated Metal auto routing, long-prompt checks, streamed final
+answer validation and GGUF memory planning. Model weights are not included.
+
+P24 includes an optional GGUF header reader built from skip_strings.c and
+local prompt batch tuning. Ollama and benchmark model files are excluded.
+
+P25 uses the bundled worker's chat token counter and Linux quota-aware
+thread selection. Test models, Ollama and lab telemetry are not shipped.
+
+P31 updates the bundled Apple Silicon worker's Metal dispatch and adds an
+opt-in profiling mode. The Linux ARM64 build requires dot-product support.
+External inference workers and all model weights are supplied separately.
+
+P32 modifies the bundled server's prompt validation on both platforms.
+The new check runs before a generation task enters the worker queue.
+
+P33 adds workload-dependent checkpoint selection to the bundled workers.
+The private launcher controls activation and respects device memory limits.

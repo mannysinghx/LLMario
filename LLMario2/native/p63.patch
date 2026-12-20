@@ -1,0 +1,59 @@
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -1759,6 +1759,32 @@
+         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+ 
+     kernel_mul_mv_q4_K_f32_impl<N_R0_Q4_K, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
++}
++
++[[host_name("kernel_mul_mv_q4_K_f32_r1")]]
++kernel void kernel_mul_mv_q4_K_f32_r1(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++
++    kernel_mul_mv_q4_K_f32_impl<1, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
++}
++
++[[host_name("kernel_mul_mv_q4_K_f32_r4")]]
++kernel void kernel_mul_mv_q4_K_f32_r4(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++
++    kernel_mul_mv_q4_K_f32_impl<4, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+ }
+ 
+ [[host_name("kernel_mul_mv_q4_K_f32_pack")]]
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1354,6 +1354,21 @@
+         suffix = "_pack";
+     }
+ 
++    // Match dispatch geometry to the shader template. A SIMD group owns
++    // whole rows, so changing its row count preserves each reduction.
++    static const int rows = [] {
++        const char * value = std::getenv("LLMARIO_K_ROWS");
++        if (value && std::string_view(value) == "1") return 1;
++        if (value && std::string_view(value) == "4") return 4;
++        return 0;
++    }();
++    if (rows && tsrc0 == GGML_TYPE_Q4_K && tsrc1 == GGML_TYPE_F32 &&
++            !*suffix && !split && ne11 == 1 && ne12 == 1 && ne13 == 1 &&
++            ne00 % 256 == 0 && ne01 % (rows*nsg) == 0) {
++        nr0 = rows;
++        suffix = rows == 1 ? "_r1" : "_r4";
++    }
++
+     // Common single-sequence quantized GEMV. Cache only the formatted key,
+     // never GPU objects. Keep the device library lookup and lock on every call.
+     struct mv_key { int nsg; char base[256]; char name[256]; };

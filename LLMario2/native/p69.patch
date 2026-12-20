@@ -1,0 +1,86 @@
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -47,6 +47,8 @@
+ 
+     // capture state
+     bool profile_buffers;
++    bool shared_logits;
++    bool reported_shared_logits;
+     bool early_submission;
+     int chunk_nodes;
+     bool trace_enabled;
+@@ -169,6 +171,8 @@
+ 
+         // These are worker startup settings. Do not scan the process
+         // environment for every buffer in every generated token.
++        res->shared_logits = getenv("LLMARIO_SHARED_LOGITS") != NULL;
++        res->reported_shared_logits = false;
+         res->profile_buffers = getenv("LLMARIO_PROFILE") != NULL;
+         res->early_submission = getenv("LLMARIO_EARLY_METAL") != NULL;
+         const char * chunk = getenv("LLMARIO_METAL_CHUNK");
+@@ -392,6 +396,28 @@
+ 
+ void ggml_metal_get_tensor_async(ggml_metal_t ctx, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size) {
+     @autoreleasepool {
++        // A single output row is consumed immediately by the host sampler.
++        // Only use CPU-visible storage, after all producing commands finish.
++        // Retain the normal caller-owned logits buffer and its lifetime.
++        if (ctx->shared_logits && offset == 0 && tensor->type == GGML_TYPE_F32 &&
++                ggml_nrows(tensor) == 1 && ggml_is_contiguous(tensor) &&
++                size == ggml_nbytes(tensor) && !strcmp(tensor->name, "result_output")) {
++            const struct ggml_metal_buffer_id src = ggml_metal_get_buffer_id(tensor);
++            id<MTLBuffer> buffer = src.metal;
++            if (buffer && buffer.storageMode == MTLStorageModeShared && buffer.contents &&
++                    src.offs <= buffer.length && size <= buffer.length - src.offs) {
++                ggml_metal_synchronize(ctx);
++                if (!ctx->has_error) {
++                    memcpy(data, (const char *)buffer.contents + src.offs, size);
++                    if (!ctx->reported_shared_logits) {
++                        fprintf(stderr, "%s: shared logits row (%zu bytes)\n", __func__, size);
++                        ctx->reported_shared_logits = true;
++                    }
++                }
++                return;
++            }
++        }
++
+         id<MTLDevice> device = ggml_metal_device_get_obj(ctx->dev);
+         id<MTLBuffer> buf_dst = [device newBufferWithBytesNoCopy:data
+                                                           length:size
+--- a/tools/server/server-task.h
++++ b/tools/server/server-task.h
+@@ -156,7 +156,8 @@
+     task_result_state(common_chat_session session = {});
+ 
+     // parse partial tool calls and update the internal state
+-    common_chat_msg update_chat_msg(
++    // Borrowed until the next update. Final response objects take a copy.
++    const common_chat_msg & update_chat_msg(
+         const common_chat_input & added,
+         bool is_partial,
+         std::vector<common_chat_msg_diff> & diffs,
+--- a/tools/server/server-task.cpp
++++ b/tools/server/server-task.cpp
+@@ -156,17 +156,18 @@
+     , oai_resp_message_id("msg_" + random_string()) {
+ }
+ 
+-common_chat_msg task_result_state::update_chat_msg(
++const common_chat_msg & task_result_state::update_chat_msg(
+         const common_chat_input & added,
+         bool is_partial,
+         std::vector<common_chat_msg_diff> & diffs,
+         bool filter_tool_calls) {
+-    auto msg_prv_copy = chat_msg;
+     auto new_msg = is_partial ? chat_session.feed(added) : chat_session.finish(added);
+     if (!new_msg.empty()) {
+         new_msg.set_tool_call_ids(generated_tool_call_ids, gen_tool_call_id);
+-        chat_msg = new_msg;
+-        auto all_diffs = common_chat_msg_diff::compute_diffs(msg_prv_copy, chat_msg);
++        // Compute before replacing the previous message. Diffs own their
++        // deltas, so neither whole reply has to be copied here.
++        auto all_diffs = common_chat_msg_diff::compute_diffs(chat_msg, new_msg);
++        chat_msg = std::move(new_msg);
+ 
+         if (!filter_tool_calls) {
+             diffs = std::move(all_diffs);

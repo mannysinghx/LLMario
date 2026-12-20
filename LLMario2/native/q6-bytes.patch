@@ -1,0 +1,86 @@
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -2015,7 +2015,7 @@
+     kernel_mul_mv_q5_K_f32_impl<N_R0_Q5_K, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+ }
+ 
+-template<int nr0, typename args_t>
++template<int nr0, typename args_t, bool packed_six = false>
+ void kernel_mul_mv_q6_K_f32_impl(
+         args_t args,
+         device const char * src0,
+@@ -2083,11 +2083,28 @@
+         for (short row = 0; row < nr0; ++row) {
+             float4 sums = {0.f, 0.f, 0.f, 0.f};
+ 
+-            FOR_UNROLL (short l = 0; l < 4; ++l) {
+-                sums[0] += yl[4*l + 0] * ((int8_t)((q1[l] & 0xF) | ((qh[l] & kmask1) << 4)) - 32);
+-                sums[1] += yl[4*l + 1] * ((int8_t)((q2[l] & 0xF) | ((qh[l] & kmask2) << 2)) - 32);
+-                sums[2] += yl[4*l + 2] * ((int8_t)((q1[l]  >> 4) | ((qh[l] & kmask3) << 0)) - 32);
+-                sums[3] += yl[4*l + 3] * ((int8_t)((q2[l]  >> 4) | ((qh[l] & kmask4) >> 2)) - 32);
++            if (packed_six) {
++                // Q6_K blocks have a 210-byte stride. Packed loads do not
++                // require four-byte alignment. Decode four bytes together
++                // and retain the original per-component summation order.
++                const uchar4 lo = *(device const packed_uchar4 *)q1;
++                const uchar4 hi = *(device const packed_uchar4 *)q2;
++                const uchar4 top = *(device const packed_uchar4 *)qh;
++                const char4 a = char4((lo & uchar4(15)) | ((top & uchar4(3)) << 4)) - char4(32);
++                const char4 b = char4((hi & uchar4(15)) | ((top & uchar4(12)) << 2)) - char4(32);
++                const char4 c = char4((lo >> 4) | (top & uchar4(48))) - char4(32);
++                const char4 d = char4((hi >> 4) | ((top & uchar4(192)) >> 2)) - char4(32);
++                FOR_UNROLL (short l = 0; l < 4; ++l) {
++                    sums += float4(yl[4*l], yl[4*l+1], yl[4*l+2], yl[4*l+3]) *
++                            float4(a[l], b[l], c[l], d[l]);
++                }
++            } else {
++                FOR_UNROLL (short l = 0; l < 4; ++l) {
++                    sums[0] += yl[4*l + 0] * ((int8_t)((q1[l] & 0xF) | ((qh[l] & kmask1) << 4)) - 32);
++                    sums[1] += yl[4*l + 1] * ((int8_t)((q2[l] & 0xF) | ((qh[l] & kmask2) << 2)) - 32);
++                    sums[2] += yl[4*l + 2] * ((int8_t)((q1[l]  >> 4) | ((qh[l] & kmask3) << 0)) - 32);
++                    sums[3] += yl[4*l + 3] * ((int8_t)((q2[l]  >> 4) | ((qh[l] & kmask4) >> 2)) - 32);
++                }
+             }
+ 
+             sumf[row] += dh[0] * (sums[0] * sc[0] + sums[1] * sc[2] + sums[2] * sc[4] + sums[3] * sc[6]);
+@@ -2121,6 +2138,19 @@
+         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+ 
+     kernel_mul_mv_q6_K_f32_impl<N_R0_Q6_K, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
++}
++
++[[host_name("kernel_mul_mv_q6_K_f32_bytes")]]
++kernel void kernel_mul_mv_q6_K_f32_bytes(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++
++    kernel_mul_mv_q6_K_f32_impl<N_R0_Q6_K, constant ggml_metal_kargs_mul_mv &, true>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+ }
+ 
+ // ======================= "True" 2-bit
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1369,6 +1369,18 @@
+         suffix = rows == 1 ? "_r1" : "_r4";
+     }
+ 
++    static const bool six_bytes = std::getenv("LLMARIO_Q6_BYTES") != nullptr;
++    if (six_bytes && !*suffix && !split && tsrc0 == GGML_TYPE_Q6_K &&
++            tsrc1 == GGML_TYPE_F32 && ne11 == 1 && ne12 == 1 && ne13 == 1 &&
++            ne00 % 256 == 0 && ne01 % (nr0*nsg) == 0) {
++        suffix = "_bytes";
++        static const bool logged = [] {
++            fprintf(stderr, "LLMario Q6_K byte dispatch selected\n");
++            return true;
++        }();
++        (void) logged;
++    }
++
+     static const bool pair_load = std::getenv("LLMARIO_PAIR_LOAD") != nullptr;
+     if (pair_load && !*suffix && !split && tsrc0 == GGML_TYPE_Q4_K &&
+             tsrc1 == GGML_TYPE_F32 && ne11 == 1 && ne12 == 1 && ne13 == 1 &&

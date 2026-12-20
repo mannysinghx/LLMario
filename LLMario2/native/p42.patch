@@ -1,0 +1,78 @@
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -712,6 +712,13 @@
+         int fd = file->file_id();
+         int flags = MAP_SHARED;
+         if (numa) { prefetch = 0; }
++#if defined(__APPLE__)
++        // Optional for the private Metal worker. Keep lazy ranges and page
++        // protections intact. Let the unified-memory driver fault weights in.
++        if (std::getenv("LLMARIO_METAL_DEMAND")) {
++            prefetch = 0;
++        }
++#endif
+ #ifdef __linux__
+         if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
+             LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
+--- a/src/llama-vocab.cpp
++++ b/src/llama-vocab.cpp
+@@ -3797,6 +3797,11 @@
+ }
+
+ static std::string llama_decode_text(const std::string & text) {
++    // The GPT byte alphabet maps printable, non-space ASCII to itself.
++    // Keep the full Unicode and invalid-sequence handling for all other text.
++    if (std::all_of(text.begin(), text.end(), [](unsigned char c) { return 0x21 <= c && c <= 0x7e; })) {
++        return text;
++    }
+     std::string decoded_text;
+     decoded_text.reserve(text.size());
+
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4733,6 +4733,16 @@
+     return ctx->get_logits();
+ }
+
++// Private static worker only. The caller has synchronized this decode
++// and does not submit another graph while inspecting the row.
++extern "C" const float * llmario_plain_row(llama_context * ctx, int32_t i) {
++    if (ctx->get_sampled_token_ith(i) != LLAMA_TOKEN_NULL ||
++        ctx->get_sampled_probs_ith(i) || ctx->get_sampled_logits_ith(i)) {
++        return nullptr;
++    }
++    return ctx->get_logits_ith(i);
++}
++
+ float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
+     ctx->synchronize();
+
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -626,6 +626,8 @@
+         p.min_p==defaults.min_p && p.samplers==defaults.samplers;
+ }
+
++extern "C" const float * llmario_plain_row(llama_context *, int32_t);
++
+ llama_token p19_server_sample(common_sampler * s,llama_context * ctx,int idx) {
+     static const bool profile=std::getenv("LLMARIO_PROFILE")!=nullptr;
+     static const bool enabled=std::getenv("LLMARIO_REFERENCE")==nullptr;
+@@ -633,14 +635,14 @@
+     llama_synchronize(ctx);
+     const auto t1=profile ? ggml_time_us() : 0;
+     llama_token token=LLAMA_TOKEN_NULL;
+-    if (enabled && p19_plain(s) && llama_get_sampled_token_ith(ctx,idx)==LLAMA_TOKEN_NULL &&
+-            !llama_get_sampled_probs_ith(ctx,idx) && !llama_get_sampled_logits_ith(ctx,idx)) {
++    const float * row = enabled && p19_plain(s) ? llmario_plain_row(ctx,idx) : nullptr;
++    if (row) {
+         const llama_vocab * vocab=llama_model_get_vocab(llama_get_model(ctx));
+         int32_t suppressed=0;
+         llama_vocab_get_suppress_tokens(vocab,&suppressed);
+         if (!suppressed) {
+             const auto tm=s->tm();
+-            token=p19::unique_max(llama_get_logits_ith(ctx,idx),llama_vocab_n_tokens(vocab));
++            token=p19::unique_max(row,llama_vocab_n_tokens(vocab));
+         }
+     }
+     const bool direct=token!=LLAMA_TOKEN_NULL;

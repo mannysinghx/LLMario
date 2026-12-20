@@ -9,6 +9,8 @@
   Hardware-aware engine selection · memory planning before loading · reproducible benchmarks · private by default
 </p>
 
+**[LLMario2 Beta 1](https://github.com/mannysinghx/LLMario/releases/tag/llmario2-beta-1)** is a separate experimental build. See the [LLMario2 setup guide and source](LLMario2/).
+
 ---
 
 LLMario is an open-source local LLM runtime written in Rust. It does **not** reimplement

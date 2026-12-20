@@ -1,0 +1,14 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4630,0 +4631,11 @@
++                    // Single-user text only. Keep the final rollback point for
++                    // continuations. Spend a second copy only on long new inputs.
++                    // Preserve upstream batch boundaries and all reuse checks.
++                    if (do_checkpoint && params_base.n_parallel == 1 && !ctx_dft &&
++                            !input_tokens.has_mtmd && std::getenv("LLMARIO_ADAPT_CHECKPOINTS")) {
++                        const int64_t remaining = slot.task->n_tokens() - n_tokens_start;
++                        const int64_t fresh = slot.task->n_tokens() - slot.stats.n_prompt_cached;
++                        const bool document = fresh >= 1024 && params_base.n_ctx_checkpoints >= 2;
++                        do_checkpoint = remaining == 4 ||
++                            (document && remaining == std::min(n_batch, 4 + n_ubatch));
++                    }

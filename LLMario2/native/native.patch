@@ -1,0 +1,173 @@
+--- /dev/null
++++ b/common/p19-max.h
+@@ -0,0 +1,71 @@
++#pragma once
++#include <cmath>
++#include <cfloat>
++#include <cstdint>
++#if defined(__aarch64__) && defined(__ARM_NEON)
++#include <arm_neon.h>
++#elif defined(__SSE2__)
++#include <emmintrin.h>
++#endif
++
++namespace p19 {
++// No reduction over sums and no approximate comparisons. A tie or non-finite
++// input defers to the original sampler, including its ordering conventions.
++inline int unique_max(const float * x, int n) {
++    if (!x || n < 1) return -1;
++    int i = 0;
++    float top = -FLT_MAX;
++#if defined(__aarch64__) && defined(__ARM_NEON)
++    float32x4_t best = vdupq_n_f32(top);
++    uint32x4_t valid = vdupq_n_u32(~0u);
++    for (; i <= n-4; i+=4) {
++        const float32x4_t y = vld1q_f32(x+i);
++        valid = vandq_u32(valid, vcleq_f32(vabsq_f32(y), vdupq_n_f32(FLT_MAX)));
++        best = vmaxq_f32(best, y);
++    }
++    if (!vminvq_u32(valid)) return -1;
++    top = vmaxvq_f32(best);
++#elif defined(__SSE2__)
++    __m128 best = _mm_set1_ps(top);
++    __m128 valid = _mm_castsi128_ps(_mm_set1_epi32(-1));
++    for (; i <= n-4; i+=4) {
++        const __m128 y = _mm_loadu_ps(x+i);
++        valid = _mm_and_ps(valid, _mm_cmple_ps(_mm_andnot_ps(_mm_set1_ps(-0.f),y),_mm_set1_ps(FLT_MAX)));
++        best = _mm_max_ps(best,y);
++    }
++    if (_mm_movemask_ps(valid)!=15) return -1;
++    float lanes[4];
++    _mm_storeu_ps(lanes,best);
++    for (float y : lanes) if (y > top) top = y;
++#endif
++    for (; i<n; ++i) {
++        if (!std::isfinite(x[i])) return -1;
++        if (x[i]>top) top=x[i];
++    }
++    int result = -1;
++    i=0;
++#if defined(__aarch64__) && defined(__ARM_NEON)
++    for (; i<=n-4; i+=4) {
++        if (vmaxvq_u32(vceqq_f32(vld1q_f32(x+i),vdupq_n_f32(top)))) {
++            for (int j=i;j<i+4;++j) if (x[j]==top) {
++                if (result>=0) return -1;
++                result=j;
++            }
++        }
++    }
++#elif defined(__SSE2__)
++    for (; i<=n-4; i+=4) {
++        int mask=_mm_movemask_ps(_mm_cmpeq_ps(_mm_loadu_ps(x+i),_mm_set1_ps(top)));
++        if (mask) {
++            if (result>=0 || (mask & (mask-1))) return -1;
++            result=i+(mask==1?0:mask==2?1:mask==4?2:3);
++        }
++    }
++#endif
++    for (;i<n;++i) if (x[i]==top) {
++        if (result>=0) return -1;
++        result=i;
++    }
++    return result;
++}
++}
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -1,4 +1,6 @@
+ #include "sampling.h"
++#include "p19-max.h"
++#include <cstdlib>
+
+ #include "common.h"
+ #include "fit.h"
+@@ -609,6 +611,42 @@
+     }
+
+     return gsmpl->chain;
++}
++
++// Private server only. Callers needing candidates continue through the full chain.
++static bool p19_plain(common_sampler * s) {
++    const auto & p=s->params;
++    static const common_params_sampling defaults;
++    return !s->grmr && !s->rbudget && !p.backend_sampling && !p.ignore_eos &&
++        p.temp==0 && p.dynatemp_range==0 && p.mirostat==0 && p.n_probs==0 &&
++        p.penalty_freq==0 && p.penalty_present==0 && p.penalty_repeat==1 &&
++        p.dry_multiplier==0 && p.xtc_probability==0 && p.typ_p==1 &&
++        p.top_n_sigma<0 && p.adaptive_target<0 && p.logit_bias.empty() &&
++        p.min_keep==0 && p.top_k==defaults.top_k && p.top_p==defaults.top_p &&
++        p.min_p==defaults.min_p && p.samplers==defaults.samplers;
++}
++
++llama_token p19_server_sample(common_sampler * s,llama_context * ctx,int idx) {
++    static const bool profile=std::getenv("LLMARIO_PROFILE")!=nullptr;
++    static const bool enabled=std::getenv("LLMARIO_REFERENCE")==nullptr;
++    const auto t0=profile ? ggml_time_us() : 0;
++    llama_synchronize(ctx);
++    const auto t1=profile ? ggml_time_us() : 0;
++    llama_token token=LLAMA_TOKEN_NULL;
++    if (enabled && p19_plain(s) && llama_get_sampled_token_ith(ctx,idx)==LLAMA_TOKEN_NULL &&
++            !llama_get_sampled_probs_ith(ctx,idx) && !llama_get_sampled_logits_ith(ctx,idx)) {
++        const llama_vocab * vocab=llama_model_get_vocab(llama_get_model(ctx));
++        int32_t suppressed=0;
++        llama_vocab_get_suppress_tokens(vocab,&suppressed);
++        if (!suppressed) {
++            const auto tm=s->tm();
++            token=p19::unique_max(llama_get_logits_ith(ctx,idx),llama_vocab_n_tokens(vocab));
++        }
++    }
++    const bool direct=token!=LLAMA_TOKEN_NULL;
++    if (!direct) token=common_sampler_sample(s,ctx,idx);
++    if (profile) fprintf(stderr,"P19_SAMPLE %lld %lld %d\n",(long long)(t1-t0),(long long)(ggml_time_us()-t1),int(direct));
++    return token;
+ }
+
+ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -65,6 +65,7 @@
+ // if grammar_first is true, the grammar is applied before the samplers (slower)
+ // useful in cases where all the resulting candidates (not just the sampled one) must fit the grammar
+ //
++llama_token p19_server_sample(common_sampler *, llama_context *, int);
+ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
+
+ // generalized version of common_sampler_sample
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -284,6 +284,9 @@
+     if (ctx->cmd_bufs_ext.count > 0) {
+         for (size_t i = 0; i < ctx->cmd_bufs_ext.count; ++i) {
+             id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs_ext[i];
++            if (getenv("LLMARIO_PROFILE")) {
++                fprintf(stderr,"P19_GPU %.3f\n", 1e6 * (cmd_buf.GPUEndTime - cmd_buf.GPUStartTime));
++            }
+
+             MTLCommandBufferStatus status = [cmd_buf status];
+             if (status != MTLCommandBufferStatusCompleted) {
+@@ -567,7 +570,10 @@
+         // is encoded, so the GPU runs a chunk while the next one is encoded. the path below lets the GPU wait while the
+         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
+         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
+-            const int n_nodes_chunk = 256;
++            // Test dispatch granularity without changing fusion boundaries.
++            const char * chunk = getenv("LLMARIO_METAL_CHUNK");
++            const int n_nodes_chunk = chunk && !strcmp(chunk,"128") ? 128 :
++                                      chunk && !strcmp(chunk,"512") ? 512 : 256;
+
+             for (int i0 = 0; i0 < gf->n_nodes; ) {
+                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4924,7 +4924,9 @@
+             llama_token id;
+             {
+                 scoped_timer timer(t_sampl, n_sampl);
+-                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
++                id = !slot.can_speculate() && slot.task->params.sampling.n_probs == 0
++                    ? p19_server_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx)
++                    : common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+             }
+
+             slot.i_batch = -1;

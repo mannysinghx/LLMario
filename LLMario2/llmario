@@ -1,0 +1,5 @@
+#!/bin/sh
+# The bundled CLI uses the same state and runtime as the desktop app.
+set -eu
+base=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+exec "$base/LLMario2 Beta 1.app/Contents/MacOS/LLMario" --cli "$@"

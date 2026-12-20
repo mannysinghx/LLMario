@@ -1,0 +1,54 @@
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -48,6 +48,8 @@
+     // capture state
+     bool profile_buffers;
+     bool early_submission;
++    bool growing_chunks;
++    bool logged_growing;
+     int chunk_nodes;
+     bool trace_enabled;
+     int trace_remaining;
+@@ -170,6 +172,8 @@
+         // These are worker startup settings. Do not scan the process
+         // environment for every buffer in every generated token.
+         res->profile_buffers = getenv("LLMARIO_PROFILE") != NULL;
++        res->growing_chunks = getenv("LLMARIO_GROW_CHUNKS") != NULL;
++        res->logged_growing = false;
+         res->early_submission = getenv("LLMARIO_EARLY_METAL") != NULL;
+         const char * chunk = getenv("LLMARIO_METAL_CHUNK");
+         res->chunk_nodes = chunk && !strcmp(chunk, "128") ? 128 :
+@@ -578,10 +582,22 @@
+ 
+             // Let the first operations reach the GPU while encoding the rest.
+             const bool early = !sample && ctx->early_submission && gf->n_nodes > 256;
++            // Start a large single-row graph promptly, then amortize the
++            // remaining submissions over successively larger groups. Never
++            // split a fusion or touch profiling, capture or abort paths.
++            const struct ggml_tensor * last = gf->nodes[gf->n_nodes - 1];
++            const bool grow = ctx->growing_chunks && !sample && !early &&
++                    gf->n_nodes >= 512 && last->type == GGML_TYPE_F32 &&
++                    ggml_nrows(last) == 1 && strcmp(last->name, "result_output") == 0;
++            if (grow && !ctx->logged_growing) {
++                fprintf(stderr, "LLMario growing chunks active (%d nodes)\n", gf->n_nodes);
++                ctx->logged_growing = true;
++            }
++            int width = grow ? 64 : n_nodes_chunk;
+             for (int i0 = 0; i0 < gf->n_nodes; ) {
+                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
+                 int i1 = i0;
+-                while (i1 < MIN(i0 + (early && i0 == 0 ? 32 : n_nodes_chunk), gf->n_nodes)) {
++                while (i1 < MIN(i0 + (early && i0 == 0 ? 32 : width), gf->n_nodes)) {
+                     i1 += ggml_metal_fusion_max(gf, i1);
+                 }
+                 i1 = MIN(i1, gf->n_nodes);
+@@ -617,6 +633,9 @@
+                 ctx->cmd_buf_last = cmd_buf;
+ 
+                 i0 = i1;
++                if (grow) {
++                    width = MIN(1024, 2 * width);
++                }
+             }
+ 
+             return GGML_STATUS_SUCCESS;

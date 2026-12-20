@@ -1,0 +1,31 @@
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -7,6 +7,7 @@
+ #include "ggml-impl.h"
+
+ #include <cassert>
++#include <cstdlib>
+ #include <memory>
+ #include <string>
+ #include <string_view>
+@@ -1304,6 +1305,20 @@
+     const int16_t r2 = (int16_t) (ne12 / ne02);
+     const int16_t r3 = (int16_t) (ne13 / ne03);
+
++    // A single output vector with complete row groups. Each SIMD group
++    // still computes the same rows with the original reduction order.
++    static const int grouping = [] {
++        const char * value = std::getenv("LLMARIO_MV_LAYOUT");
++        if (value && std::string_view(value) == "sg1") return 1;
++        if (value && std::string_view(value) == "sg4") return 4;
++        return 0;
++    }();
++    if (grouping && tsrc1 == GGML_TYPE_F32 && ne11 == 1 &&
++            ne12 == 1 && ne13 == 1 && ne00 % 256 == 0 && ne01 % 16 == 0 &&
++            (tsrc0 == GGML_TYPE_Q4_K || tsrc0 == GGML_TYPE_Q5_K || tsrc0 == GGML_TYPE_Q6_K)) {
++        nsg = grouping;
++    }
++
+     // Common single-sequence quantized GEMV. Cache only the formatted key,
+     // never GPU objects. Keep the device library lookup and lock on every call.
+     struct mv_key { int nsg; char base[256]; char name[256]; };
