@@ -9,7 +9,7 @@
     <meta property="og:description" content="Download, configure and chat with open models locally on macOS and Windows. Free and open source." />
     <meta property="og:image" content="icon.png" />
     <link rel="icon" href="icon.png" />
-    <link rel="stylesheet" href="styles.css" />
+    <link rel="stylesheet" href="styles.css?v=llmario2-1" />
     <script src="script.js" defer></script>
   </head>
   <body>
@@ -31,25 +31,45 @@
         <img class="hero-icon" src="icon.png" alt="LLMario app icon" width="96" height="96" />
         <p class="announces">
           <a class="announce" href="https://github.com/mannysinghx/LLMario/releases/tag/v0.2.6"><span class="pill new">New</span> 0.2.6: more speed details in the Monitor, long chats keep going, plus Qwen4 →</a>
-          <a class="announce" href="#beta"><span class="pill beta">Beta</span> More models fit in 16 GB →</a>
+          <a class="announce" href="#beta"><span class="pill beta">Beta</span> Try LLMario2 Beta 1 →</a>
         </p>
         <h1>Run open AI models privately on your Mac or PC</h1>
-        <p class="lead">LLMario is a free, open-source app for chatting with open models like Qwen, Gemma, Llama and gpt-oss on your own computer. It picks the right engine for your hardware, checks the model fits in memory before loading it, and never sends your messages anywhere.</p>
+        <p class="lead">LLMario is a free, open-source app for chatting with open models like Qwen, Gemma, Llama and gpt-oss on your own computer. It picks the right engine for your hardware, checks the model fits in memory before loading it, and keeps local chats on your device.</p>
         <div class="cta">
           <a class="btn primary" href="#start">Get started in 3 steps</a>
           <a class="btn" data-download="mac" href="https://github.com/mannysinghx/LLMario/releases/download/v0.2.6/LLMario-0.2.6-macos-universal.dmg">Download for macOS</a>
           <a class="btn" data-download="windows" href="https://github.com/mannysinghx/LLMario/releases/download/v0.2.6/LLMario-0.2.6-windows-x64-setup.exe">Download for Windows</a>
         </div>
         <p class="fine">Free · Apache-2.0 · macOS 13+ (Apple Silicon and Intel) · Windows 10/11 x64 (preview) · command line and local API included · <a href="https://github.com/mannysinghx/LLMario/releases/latest">all downloads and checksums</a></p>
-        <div class="beta-cta" id="beta">
-          <p class="beta-cta-title"><span class="pill beta">Beta</span> <strong>New: LLMario Beta 0.3.0-beta.5</strong></p>
-          <p class="beta-cta-sub">The same code as LLMario 0.2.6: more models fit in 16 GB of memory, idle conversations are freed when the computer runs short, and each model shows a speed estimate. Installs next to LLMario without touching it.</p>
-          <div class="cta">
-            <a class="btn beta" href="https://github.com/mannysinghx/LLMario/releases/download/v0.3.0-beta.5/LLMario-Beta-0.3.0-beta.5-macos-universal.dmg">Download Beta for macOS (.dmg)</a>
-            <a class="btn beta" href="https://github.com/mannysinghx/LLMario/releases/download/v0.3.0-beta.5/LLMario-Beta-0.3.0-beta.5-windows-x64-setup.exe">Download Beta for Windows (.exe)</a>
+        <section class="beta-cta" id="beta" aria-labelledby="beta-heading">
+          <div class="beta-main">
+            <h2 id="beta-heading">LLMario2 Beta 1 <span class="pill beta">Experimental</span></h2>
+            <p>Find a model, choose where to save it and start chatting. The new app includes its own engine and runs alongside LLMario.</p>
+            <div class="beta-downloads">
+              <a class="btn beta" href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-beta-1/LLMario2-Beta-1-mac-arm64.dmg">
+                Download for Mac <span>Apple silicon · DMG</span>
+              </a>
+              <a class="btn beta" href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-beta-1/LLMario2-Beta-1-Windows-x64-Native.zip">
+                Download for Windows <span>x64 with AVX2 · Native ZIP</span>
+              </a>
+            </div>
+            <a class="beta-notes" href="https://github.com/mannysinghx/LLMario/releases/tag/llmario2-beta-1">Install guide, release notes and checksums →</a>
           </div>
-          <p class="fine">Pre-release · macOS 13+ · Windows 10/11 x64 (not code-signed yet) · needs llama.cpp or MLX-LM · <a href="https://github.com/mannysinghx/LLMario/releases/tag/v0.3.0-beta.5">release notes and checksums</a></p>
-        </div>
+          <div class="beta-bench">
+            <h3>About 2× as fast as Ollama</h3>
+            <p>Qwen3.5 9B document lookup on a MacBook Pro with M4 Max. Lower times are better.</p>
+            <ul aria-label="Average time per session">
+              <li><strong>LLMario2</strong><meter min="0" max="4" value="1.88" aria-hidden="true"></meter><strong>1.88 s</strong></li>
+              <li>llama.cpp<meter min="0" max="4" value="3.27" aria-hidden="true"></meter><span>3.27 s</span></li>
+              <li>Ollama<meter min="0" max="4" value="3.68" aria-hidden="true"></meter><span>3.68 s</span></li>
+            </ul>
+            <details>
+              <summary>How we tested</summary>
+              <p>We timed three sessions per engine using the same model file and a 4,096-token context. Each session included startup and three order lookups. All 27 answers were correct.</p>
+              <p>We rotated the launch order and compared average session times. Other models, tasks and hardware can give different results. We saw similar speeds across all three engines in Qwen4 chat.</p>
+            </details>
+          </div>
+        </section>
       </section>
 
       <section id="how" class="section">
@@ -246,7 +266,7 @@ print(r.choices[0].message.content)</code></pre><button class="copy" type="butto
         <details><summary>"Engine not installed" / nothing happens when I chat</summary><p>Install an engine (step 1), then reopen LLMario. <strong>Models → Engines</strong> shows what LLMario found. <code>llmario doctor</code> gives full details.</p></details>
         <details><summary>Windows says "Windows protected your PC"</summary><p>The Windows preview isn't code-signed yet, so Microsoft SmartScreen shows this for new apps. Click <strong>More info</strong> → <strong>Run anyway</strong>. Only do this for the installer downloaded from this site or the <a href="https://github.com/mannysinghx/LLMario/releases">GitHub releases page</a>. You can check the download against its <code>.sha256</code> file with <code>Get-FileHash</code> in PowerShell.</p></details>
         <details><summary>macOS says the app can't be opened</summary><p>Official releases are notarized by Apple and open normally. If you received a build from someone else, prefer the GitHub release or install from source.</p></details>
-        <details><summary>Does it use Ollama or send data to a server?</summary><p>No. LLMario runs the open-source engines llama.cpp and MLX directly. It only goes online to download a model you choose from Hugging Face.</p></details>
+        <details><summary>Does it use Ollama or send data to a server?</summary><p>No. LLMario runs the open-source engines llama.cpp and MLX directly. LLMario2 Beta 1 also runs locally. If you enable web search, your search queries go to the provider you choose.</p></details>
         <details><summary>How do I remove it?</summary><p><strong>Mac:</strong> delete LLMario from Applications. <strong>Windows:</strong> Settings → Apps → LLMario → Uninstall. Models and settings are in <code>~/.llmario</code> (Windows: <code>%USERPROFILE%\.llmario</code>); delete that folder to free the space. Remove a source-built command-line tool with <code>cargo uninstall llmario</code>.</p></details>
       </section>
     </main>
