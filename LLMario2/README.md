@@ -4,17 +4,32 @@
 
 LLMario2 is a separate desktop build with a local inference engine, model discovery, GGUF downloads, chat, optional web research and optional image tools. The original LLMario app and release line remain available.
 
-## Apple silicon Mac
+## Standalone downloads
 
-1. Download **LLMario2-Beta-1-mac-arm64.zip** and **SHA256SUMS**. Compare the output of `shasum -a 256 LLMario2-Beta-1-mac-arm64.zip` with the corresponding line.
-2. Extract to a new, writable folder. Keep the app, CLI and setup scripts together. The app is ad hoc signed and has no Apple notarization. macOS may block launch.
-3. Open **LLMario2 Beta 1.app**. Select a model in **Discover**, review the size and choose a download folder. Use **Load & chat** to start. Model weights are separate downloads under their publishers’ terms.
+| Platform | Download | SHA-256 |
+| --- | --- | --- |
+| Apple silicon Mac | [Mac DMG](https://github.com/mannysinghx/LLMario/releases/download/llmario2-beta-1/LLMario2-Beta-1-mac-arm64.dmg) | [Mac checksums](https://github.com/mannysinghx/LLMario/releases/download/llmario2-beta-1/SHA256SUMS-standalone) |
+| Windows x64 with AVX2 | [Windows Native ZIP](https://github.com/mannysinghx/LLMario/releases/download/llmario2-beta-1/LLMario2-Beta-1-Windows-x64-Native.zip) | [Native ZIP checksum](https://github.com/mannysinghx/LLMario/releases/download/llmario2-beta-1/LLMario2-Beta-1-Windows-x64-Native.zip.sha256) |
 
-Chat starts in Local mode. Web requests send queries to external services. Image tools start off and require separate setup. Existing LLMario2 installations may share model storage preferences and optional image dependencies. Keep the beta in its own folder to isolate its adjacent data directory.
+**Mac.** Open the DMG, drag LLMario2 Beta 1 into Applications and eject the disk image. The app uses Metal and saves preferences in `~/Library/Application Support/LLMario2/Beta 1`. It is ad hoc signed and has no Apple notarization.
+
+**Windows.** Extract all files into a new folder. Launch **LLMario2 Beta 1.exe** beside the `_internal` folder. The app is unsigned. Windows may show a publisher warning. Preferences are stored in `%LOCALAPPDATA%/LLMario2/Beta 1`.
+
+Both standalone apps include Python and the LLMario2 engine, which builds on llama.cpp. The **Native** ZIP adds the optimized x64 CPU worker, native GGUF header reader, adaptive threading and guarded token selection. The earlier Windows ZIP used a stock worker. When a model is loaded, look for **LLMario2 x64** in the session label. A custom `LLMARIO_LOCAL_WORKER` overrides the bundled worker.
+
+The [Windows workflow test](https://github.com/mannysinghx/LLMario/actions/runs/50590565279) downloaded a verified Qwen3.5 0.8B GGUF into a selected folder, loaded it, completed two chat turns and repeated the test in reference mode. Both modes returned the same answers.
+
+## First chat
+
+In **Discover**, select a model, check the size and choose a folder. Open **My models** and click **Load & chat**. Model weights are separate downloads subject to the publisher’s terms.
+
+Local chat runs on your computer. Web tools can send queries to external services. Image tools start off. Local vision, generation and editing require Apple silicon. For optional setup, copy **Optional tools** from the DMG into a writable folder and follow the [quick start](QUICKSTART.md#optional-image-tools).
 
 ## Portable package and development
 
-The portable ZIP includes Python sources and prebuilt workers for Apple silicon and Linux ARM64. It requires Python 3.11 or later. The redesigned desktop UI targets Apple silicon. Windows requires a separate worker and has not been verified for this beta.
+The older Python portable ZIP requires Python 3.11 or later and includes Apple silicon and Linux ARM64 workers. It requires a separate worker on Windows.
+
+For the exact standalone build sources, see the [Mac DMG tag](https://github.com/mannysinghx/LLMario/tree/llmario2-beta-1-standalone/LLMario2) and the [Windows Native tag](https://github.com/mannysinghx/LLMario/tree/llmario2-beta-1-windows-native/LLMario2). The instructions below build the earlier ZIP packages in this directory.
 
 This directory contains the app source, selected regression tests and native patches. The original Rust workspace builds separately. For a packaging build, verify and extract the portable release and copy its `bin/` and `linux/` directories here. These prebuilt binaries are distributed as release assets. The [native notes](native/README.md) describe engine development.
 
