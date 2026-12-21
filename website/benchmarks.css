@@ -1,0 +1,73 @@
+#benchmarks {scroll-margin-top:55px}
+.bench-kicker {font-size:12px;font-weight:700;color:var(--accent-strong);letter-spacing:.1em;text-transform:uppercase;margin-bottom:10px}
+.bench-board {
+  --line:#ffffff20;--dim:#b6c0db;
+  --grid: 23% 1fr 8% 8% 12%;
+  background:radial-gradient(ellipse at 0 0,#302c62,transparent 56%),#111529;
+  color:#f8faff;border-radius:22px;padding:26px 32px 20px;font-variant-numeric:tabular-nums;box-shadow:var(--shadow);
+}
+.bench-controls,.bench-intro,.bench-links,.bench-key {display:flex;align-items:center;gap:14px;flex-wrap:wrap}
+.bench-controls {justify-content:space-between}
+.bench-controls [role=group] {display:flex;background:#090b1e99;border:1px solid var(--line);padding:4px;border-radius:13px}
+.bench-controls button {font-family:inherit;font-size:14px;font-weight:600;line-height:1.5;cursor:pointer;background:none;color:var(--dim);border:none;padding:8px 16px;border-radius:9px}
+.bench-controls button:hover {color:white;background:#ffffff12}
+.bench-controls button[aria-pressed=true] {background:#f4f3ff;color:#262148}
+.bench-controls [aria-label=Measurement] button[aria-pressed=true] {background:#41446a;color:white}
+.bench-board :focus-visible {outline:2px solid #9de9ff;outline-offset:2px}
+.bench-intro {margin:28px 0 22px;font-size:14px;color:var(--dim)}
+.bench-intro h3 {color:white;font-size:22px;margin:0}
+.bench-key {margin-left:auto}
+.gpu-label {color:#62e5cd}
+.cpu-label {color:#ffbd7c}
+.bench-key b:before {content:"";display:inline-block;width:10px;height:10px;background:currentColor;border-radius:3px;margin-right:7px}
+.bench-head,.bench-chart summary {display:grid;grid-template-columns:var(--grid);align-items:center;column-gap:14px;text-align:right}
+.bench-head {color:var(--dim);font-size:12px;font-weight:600;padding-bottom:8px}
+.bench-head>span:first-child,.bench-model {text-align:left}
+.bench-scale {display:flex;justify-content:space-between;font-weight:400}
+.bench-chart details {padding:0;margin:0;background:none;border:0;border-top:1px solid var(--line);border-radius:0}
+.bench-chart summary {list-style:none;font-size:15px;line-height:1.35;padding:17px 0}
+.bench-chart summary::-webkit-details-marker {display:none}
+.bench-chart summary:hover,.bench-chart details[open] {background:#ffffff08}
+.bench-model {position:relative;padding-left:23px}
+.bench-model:before {content:"+" / "";color:#bbbaff;position:absolute;left:4px;font-size:18px;top:-2px}
+[open] .bench-model:before {content:"−" / ""}
+.bench-model small {display:block;margin-top:4px;font-weight:400;color:var(--dim)}
+.bench-chart svg {background:linear-gradient(to right,var(--line) 1px,transparent 1px) 0 0/25% 100%;border-right:1px solid var(--line)}
+.bench-value span,.bench-ratio span {position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
+.bench-chart summary,.bench-controls button {scroll-margin-top:72px}
+.bench-ratio {justify-self:end;border-radius:8px;padding:5px 10px;background:#aba1ff24;color:#d4cfff;font-size:14px}
+.bench-data {padding:0 22px 18px;font-size:14px;color:var(--dim);overflow:auto}
+.bench-data table {border-collapse:collapse;text-align:right;width:100%;color:white;margin:8px 0}
+.bench-data caption,.bench-data th:first-child {text-align:left}
+.bench-data th,.bench-data td {padding:4px 6px;border-bottom:1px solid var(--line)}
+.bench-data th,.bench-data caption {color:var(--dim);font-size:12px}
+.bench-context {color:var(--dim);font-size:14px;border-top:1px solid var(--line);padding-top:15px;margin:0}
+.bench-method {margin:18px 0;font-size:15px}
+.bench-links {font-size:14px;gap:6px 20px}
+.bench-links a {color:var(--accent-strong);text-decoration:underline;text-underline-offset:3px}
+@media(min-width:901px) and (max-width:1000px){.nav nav{gap:10px;font-size:13px}}
+@media(max-width:840px){
+  .bench-board {padding:20px}
+  .bench-head,.bench-key {display:none}
+  .bench-chart summary {grid-template-columns:auto auto 1fr;gap:10px 18px;text-align:left;font-size:14px}
+  .bench-model {grid-column:1/3;font-size:16px;padding-left:19px}
+  .bench-ratio {grid-area:1/3}
+  .bench-chart svg {grid-column:1/-1}
+  .bench-value span {position:static;clip-path:none;width:auto;height:auto;font-size:12px}
+  .bench-data {padding:0 5px 12px;font-size:12px}
+  .bench-intro {gap:4px 10px;margin:20px 0 12px}
+  .bench-intro h3 {font-size:19px}
+  .bench-controls button {padding:7px 12px}
+}
+@media(max-width:610px){
+  .bench-board {padding:16px;border-radius:16px}
+  .bench-controls {display:grid;gap:8px;grid-template-columns:1fr}
+  .bench-controls button {flex:1;padding:7px 2px;font-size:13px}
+  .bench-data th,.bench-data td {padding:4px 3px}
+  .bench-model small {font-size:12px}
+  .bench-ratio {font-size:12px;padding:5px}
+}
+@media(prefers-reduced-motion:no-preference){
+  .bench-chart rect {animation:bench-grow .35s ease-out}
+  @keyframes bench-grow {from{transform:scaleX(0)}}
+}
