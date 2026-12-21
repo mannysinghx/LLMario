@@ -1,6 +1,6 @@
 //! `vortex serve`: the HTTP server.
 
-use crate::args::{Opt, Parsed, opt};
+use crate::args::{Opt, Parsed, flag, opt};
 use crate::setup::{EngineSetup, describe};
 use std::future::Future;
 use std::io::Write;
@@ -13,6 +13,10 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 pub const SERVE_OPTS: &[Opt] = &[
+    flag(
+        "require-api-key",
+        "require the bearer token set in VORTEX_API_KEY on all routes",
+    ),
     opt(
         "host",
         "ADDRESS",
@@ -61,14 +65,22 @@ pub fn run(parsed: &Parsed) -> Result<ExitCode, String> {
     };
     let port: u16 = parsed.number_or("port", 8080)?;
 
+    let key = if parsed.text("require-api-key").is_some() {
+        let token = std::env::var("VORTEX_API_KEY").map_err(|_| "missing VORTEX_API_KEY")?;
+        if token.is_empty() || !token.bytes().all(|b| b.is_ascii_graphic()) {
+            return Err("invalid VORTEX_API_KEY".into());
+        }
+        Some(token)
+    } else {
+        None
+    };
     let (state, info) =
         engine_server::open(&setup.model, &setup.cfg, setup.launch).map_err(|e| e.to_string())?;
     eprintln!("{}", describe(&info, &setup.cfg, state.template().name()));
     eprintln!("tokenizer: {}", state.tokenizer_source());
     if !host.is_loopback() {
         tracing::warn!(
-            "listening on {host}, which other machines can reach: this server has no TLS and \
-             no authentication"
+            "listening on {host}, which other machines can reach: use TLS and authentication"
         );
     }
 
@@ -95,7 +107,12 @@ pub fn run(parsed: &Parsed) -> Result<ExitCode, String> {
             eprintln!("stopping: ending the requests in flight");
             signalled.notify_one();
         };
-        let mut serving = pin!(engine_server::run(listener, state.clone(), shutdown));
+        let mut serving = pin!(engine_server::run_with_key(
+            listener,
+            state.clone(),
+            shutdown,
+            key
+        ));
         let mut overdue = pin!(async {
             stopping.notified().await;
             tokio::time::sleep(CLOSE_GRACE).await;

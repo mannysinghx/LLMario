@@ -103,10 +103,13 @@ def _read_fields(f,ceiling,cached=False,inspect_output=False,*,prefix=False,file
         else:raise ValueError("Unsupported GGUF metadata type")
     # Qwen4 can keep a large per-layer embedding on disk. Later shards
     # may have no architecture key. Never infer tensor size from a filename.
-    if inspect_output or (not prefix and fields.get("general.architecture")=="qwen4exp"):
+    if inspect_output or (not prefix and fields.get("general.architecture") in ("qwen4exp","kimi-linear")):
         # Tuning also uses this directory to find the vocabulary quantization.
         if tensor_count>100000:raise ValueError("Too many tensor descriptors")
         output=embedding=None
+        experts=fields.get("kimi-linear.expert_count")
+        used=fields.get("kimi-linear.expert_used_count")
+        spans=[]
         for _ in range(tensor_count):
             name=string()
             ndim=read("I")
@@ -114,6 +117,12 @@ def _read_fields(f,ceiling,cached=False,inspect_output=False,*,prefix=False,file
             shape=[read("Q") for _ in range(ndim)]
             kind=read("I")
             offset=read("Q")
+            # Only count complete, block-aligned expert matrices with known GGML layouts.
+            block={12:144,13:176,14:210}.get(kind)
+            if (geometry.positive(experts) and geometry.positive(used) and used<experts
+                    and block and ndim==3 and shape[2]==experts and shape[0]%256==0
+                    and re.fullmatch(r"blk[.]\d+[.]ffn_(gate|up|down)_exps[.]weight",name)):
+                spans.append((offset,offset+shape[0]//256*shape[1]*experts*block))
             if (name=="per_layer_token_embd.weight" and ndim==2 and kind==20
                     and shape[0]%32==0 and file_size is not None):
                 # IQ4_NL packs 32 elements into 18 bytes. Only credit a
@@ -121,6 +130,14 @@ def _read_fields(f,ceiling,cached=False,inspect_output=False,*,prefix=False,file
                 fields["_table"]=(offset,shape[0]//32*18*shape[1])
             if name=="output.weight":output=(kind,shape)
             if name=="token_embd.weight":embedding=(kind,shape)
+        if spans and file_size:
+            spans.sort()
+            if (spans[-1][1]+f.tell()<=file_size and
+                    all(a[1]<=b[0] for a,b in zip(spans,spans[1:]))):
+                # CPU mmap only. Charge at least a quarter of the expert bank
+                # or eight disjoint token selections, plus all other weights.
+                resident=min(experts,max((experts+3)//4,8*used))
+                fields["_pageable"]=sum(end-start for start,end in spans)*(experts-resident)//experts
         if "_table" in fields:
             offset,length=fields.pop("_table")
             if length>4<<30 and ((f.tell()+31)//32*32)+offset+length==file_size:
@@ -166,6 +183,7 @@ def metadata(path):
     return dict(path=str(path),files=files,format="gguf",size_bytes=size,architecture=arch,shape=shape,
                 **({"display_name":fields["general.name"]} if isinstance(fields.get("general.name"),str) else {}),
                 **({"on_demand_bytes":lazy} if arch=="qwen4exp" and lazy else {}),
+                **({"pageable_expert_bytes":fields["_pageable"]} if count==1 and arch=="kimi-linear" and fields.get("_pageable") else {}),
                 controls=fields.get("_controls",{}),dense_attention=dense)
 
 def cpu_worker():

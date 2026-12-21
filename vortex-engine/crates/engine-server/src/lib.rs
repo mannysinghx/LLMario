@@ -261,7 +261,35 @@ pub async fn run(
     state: Arc<AppState>,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> std::io::Result<Option<ShutdownReport>> {
-    let app = router(state.clone());
+    run_with_key(listener, state, shutdown, None).await
+}
+
+/// Serve a private worker when the caller supplies a per-session bearer token.
+pub async fn run_with_key(
+    listener: TcpListener,
+    state: Arc<AppState>,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+    key: Option<String>,
+) -> std::io::Result<Option<ShutdownReport>> {
+    let mut app = router(state.clone());
+    if let Some(key) = key {
+        let expected = Arc::new(format!("Bearer {key}"));
+        app = app.layer(axum::middleware::from_fn(
+            move |req: axum::extract::Request, next: axum::middleware::Next| {
+                let authorized = req
+                    .headers()
+                    .get(header::AUTHORIZATION)
+                    .is_some_and(|h| h.as_bytes() == expected.as_bytes());
+                async move {
+                    if authorized {
+                        next.run(req).await
+                    } else {
+                        StatusCode::UNAUTHORIZED.into_response()
+                    }
+                }
+            },
+        ));
+    }
     let stopping = state.clone();
     let stop_engine = async move {
         shutdown.await;

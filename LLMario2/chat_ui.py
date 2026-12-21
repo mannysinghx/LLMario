@@ -192,8 +192,9 @@ class ChatLayout:
         win.protocol("WM_DELETE_WINDOW",win.withdraw)
         win.bind("<Escape>",lambda e:win.withdraw())
         label(win,"Settings",20,bold=True).grid(row=0,column=0,sticky="w")
-        label(win,"Device, speed and context apply on the next load.",12,MUTED).grid(row=1,columnspan=2,pady=(6,14))
+        label(win,"Engine, device, speed and context apply on the next load.",12,MUTED).grid(row=1,columnspan=2,pady=(6,14))
         for i,(name,title,choices,value) in enumerate([
+            ("backend","Inference engine",("llamacpp","vortex"),"llamacpp"),
             ("device","Device",("auto","cpu"),"auto"),("power","Performance",("auto","eco","fixed","learn"),"auto"),
             ("context","Context length",(4096,8192,12288,16384,24576,32768,65536),"8192"),
             ("thinking","Thinking",("auto","default"),"auto")],2):
@@ -202,14 +203,14 @@ class ChatLayout:
             widget.set(value)
             widget.grid(row=i,column=1,pady=5,sticky="ew")
             setattr(self,name,widget)
-        label(win,"Diagnostics",14,bold=True).grid(row=6,column=0,sticky="w",pady=(18,6))
+        label(win,"Diagnostics",14,bold=True).grid(row=7,column=0,sticky="w",pady=(18,6))
         self.doctor=action(win,"Check setup",self.inspect)
         self.answers=action(win,"Test answers…",self.assess)
         self.check=action(win,"Check cache…",self.check_cache)
         for index,button in enumerate((self.doctor,self.answers,self.check)):
-            button.grid(row=7+index//2,column=index%2,pady=3,padx=3,sticky="ew")
-        action(win,"Done",win.withdraw,"Primary.").grid(row=8,column=1,sticky="ew",padx=3)
-        label(win,textvariable=self.status,size=12,color=MUTED,wraplength=325,justify="left").grid(row=9,columnspan=2,pady=9)
+            button.grid(row=8+index//2,column=index%2,pady=3,padx=3,sticky="ew")
+        action(win,"Done",win.withdraw,"Primary.").grid(row=9,column=1,sticky="ew",padx=3)
+        label(win,textvariable=self.status,size=12,color=MUTED,wraplength=325,justify="left").grid(row=10,columnspan=2,pady=9)
 
     def settings(self):
         self.options.deiconify()

@@ -14,6 +14,16 @@ def shape(get):
     width=max(get("attention.key_length"),get("attention.value_length")) or get("embedding_length")//heads
     kv=get("attention.head_count_kv") or heads
     counts=kv if isinstance(kv,list) else [kv]*layers
+    # Kimi Delta Attention layers have no KV heads. They keep three
+    # convolution histories and one square FP32 state per head instead.
+    dim,conv=get("kda.head_dim"),get("ssm.conv_kernel")
+    if (isinstance(kv,list) and len(counts)==layers and positive(dim) and positive(conv)
+            and all(type(h) is int and h>=0 for h in counts) and 0 in counts and max(counts)>0
+            and positive(width) and positive(get("context_length"))):
+        groups=Counter(h for h in counts if h)
+        return dict(n_layers=layers,n_kv_heads=max(counts),head_dim=width,context_max=get("context_length"),
+                    kv_groups=[dict(layers=n,n_kv_heads=h,head_dim=width) for h,n in groups.items()],
+                    state_bytes_per_seq=4*counts.count(0)*heads*dim*(3*(conv-1)+dim))
     if len(counts)!=layers or not all(map(positive,counts)) or not positive(width) or not positive(get("context_length")):
         raise ValueError("Incomplete attention geometry")
     result=dict(n_layers=layers,n_kv_heads=max(counts),head_dim=width,context_max=get("context_length"))

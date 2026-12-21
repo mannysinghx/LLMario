@@ -1,10 +1,12 @@
 #!/bin/bash
 set -eu
 cd "$(dirname "$0")"
-mkdir -p home tmp dist
+mkdir -p home tmp dist bin
+cargo build --locked --release --manifest-path ../vortex-engine/Cargo.toml -p engine-cli
+cp "${CARGO_TARGET_DIR:-$PWD/../vortex-engine/target}/release/vortex" bin/vortex
 export HOME="$PWD/home" TMPDIR="$PWD/tmp" PYINSTALLER_CONFIG_DIR="$PWD/tmp/cache" PYTHONPATH="$PWD/tmp/vendor:$PWD/tmp/webkit-vendor" PYTHONDONTWRITEBYTECODE=1
 python3.13 -B -c 'import studio_host' || { echo "Install requirements-mac-ui.txt in tmp/webkit-vendor"; exit 1; }
-python3.13 -B -m PyInstaller --add-data "$PWD/studio:studio" --add-data "$PWD/media_cutout.py:." --noconfirm --windowed --name LLMario --osx-bundle-identifier org.llmario.llmario2 --workpath tmp/freeze --distpath tmp/mac --specpath tmp --add-binary "$PWD/bin/gateway:bin" --add-binary "$PWD/bin/runtime:bin" --add-binary "$PWD/bin/libggufskip.dylib:bin" --add-data "$PWD/brand.png:." --add-data "$PWD/NOTICE:." --add-data "$PWD/LICENSE:." --add-data "$PWD/LICENSE-llama.cpp:." --add-data "$PWD/LICENSE-jsonhpp:." --add-data "$PWD/docs:docs" --add-data "$PWD/QUICKSTART.md:." --icon "$PWD/icon.icns" "$PWD/window.py"
+python3.13 -B -m PyInstaller --add-data "$PWD/studio:studio" --add-data "$PWD/media_cutout.py:." --noconfirm --windowed --name LLMario --osx-bundle-identifier org.llmario.llmario2 --workpath tmp/freeze --distpath tmp/mac --specpath tmp --add-binary "$PWD/bin/gateway:bin" --add-binary "$PWD/bin/runtime:bin" --add-binary "$PWD/bin/vortex:bin" --add-binary "$PWD/bin/libggufskip.dylib:bin" --add-data "$PWD/brand.png:." --add-data "$PWD/NOTICE:." --add-data "$PWD/LICENSE:." --add-data "$PWD/LICENSE-llama.cpp:." --add-data "$PWD/LICENSE-jsonhpp:." --add-data "$PWD/docs:docs" --add-data "$PWD/QUICKSTART.md:." --icon "$PWD/icon.icns" "$PWD/window.py"
 app=tmp/mac/LLMario.app
 plist="$app/Contents/Info.plist"
 for key in CFBundleName CFBundleDisplayName; do plutil -replace "$key" -string "LLMario2 Beta 1" "$plist"; done

@@ -41,6 +41,8 @@ def inspect(state, model_path=None, context=8192, power="auto",device="auto",low
             model=portable.metadata(model_path)
             if context<512:
                 raise ValueError("Choose at least 512 context tokens.")
+            if low_memory and bundled and device=="cpu" and power in ("auto","eco"):
+                model=pc.mapped_cpu_model(model)
             cap=min(context,model["shape"].get("context_max") or context)
             minimum=pc.admission(model,512)
             result["template_controls"]=model.get("controls",{})

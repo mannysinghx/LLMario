@@ -6,8 +6,34 @@ Use a trusted local GGUF chat model with an embedded template. No model weights 
 
 1. Open **Discover** to search the included GGUF catalog by task, name or publisher. The size shown is for one suggested version. **Likely fits** is a preliminary estimate. Choose **Hugging Face** for live public repository search.
 2. Click **Download** to fetch the list of versions and a sample of the model header. Review the file size, available memory and checksum information. Choose a folder, then confirm the download. The app checks the GGUF and any published SHA-256 before offering **Load & chat**.
-3. Use **My models** to reopen a download, open a local file or scan a folder. **Direct download** accepts trusted HTTPS links. Use **Engine** for diagnostics and **Settings** for device, performance, context length and thinking. Device changes apply after unloading and loading again.
+3. Use **My models** to reopen a download, open a local file or scan a folder. **Direct download** accepts trusted HTTPS links. Use **Engine** for diagnostics and **Settings** for device, performance, context length and thinking. Changing engines or devices reloads the current model.
 4. Press Return to send and Shift+Return for a new line. **Attach** adds a text document up to 128 KiB. **Monitor** shows the model, session route and reply measurements. **Unload** releases the worker. Chats and attachments stay in memory until you quit.
+
+### Choose the inference engine
+
+In **Settings → Inference engine**, select **llama.cpp** (default) or **Vortex**
+(experimental). Studio remembers the selection. The session label shows the
+active engine and device. Switching reloads the weights and retains the chat.
+Vortex runs on loopback with a private token for each session. Its supported
+GGUF architectures are llama, qwen2, qwen3, qwen3moe and qwen4exp. Individual
+tensor formats and devices can have additional restrictions. Cache qualification,
+custom performance profiles and constrained output require llama.cpp.
+
+For **Kimi Linear** use llama.cpp. If the full model exceeds available memory,
+try **Device → CPU (memory mapped)** with 2,048 context tokens on the bundled Mac
+worker. For single-file Kimi Linear GGUFs this mode estimates the working set
+of mapped experts, keeps the regular memory reserve and disables repacking.
+Long prompts can touch more pages, increase disk traffic and slow responses.
+
+```sh
+./llmario --backend vortex --doctor /path/to/qwen.gguf
+./llmario --backend vortex /path/to/qwen.gguf --ask "What is 17 plus 25?"
+./llmario --backend llamacpp --device cpu --low-memory --context 2048 /path/to/kimi.gguf --ask "What is 17 plus 25?"
+```
+
+The Mac source build compiles Vortex with Cargo from the sibling
+`vortex-engine` workspace. Portable installs can set `LLMARIO_VORTEX` to the
+absolute path of a trusted Vortex executable supporting `--require-api-key`.
 
 ### Community model downloads
 

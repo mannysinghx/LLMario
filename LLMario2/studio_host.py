@@ -90,7 +90,15 @@ class Studio:
 
     def scan(self, roots, args):
         roots = [Path(p) for p in roots if Path(p).exists()]
-        entries = library.scan(roots, args["context"], args["power"], recursive=True)[1] if roots else []
+        mapped = args.get("device")=="cpu-mmap" and args.get("backend","llamacpp")=="llamacpp"
+        entries = library.scan(roots, args["context"], args["power"], recursive=True, mapped_cpu=mapped)[1] if roots else []
+        if args.get("backend") == "vortex":
+            import vortex_worker
+            for entry in entries:
+                if entry.model and entry.model["architecture"] not in vortex_worker.ARCHITECTURES:
+                    entry.context = 0
+                    entry.status = "Unsupported"
+                    entry.detail = "Vortex cannot load this architecture. Choose llama.cpp in Settings."
         self.entries.update({str(e.path): e for e in entries})
         return [dict(e.summary(), path=str(e.path), title=e.title,
                      size=(e.model or {}).get("size_bytes", 0)) for e in entries]
@@ -174,6 +182,10 @@ class Studio:
             ns.NSWorkspace.sharedWorkspace().activateFileViewerSelectingURLs_([ns.NSURL.fileURLWithPath_(str(path))])
             return
         if op == "settings":
+            engine=data.get("backend","llamacpp")
+            if engine not in ("llamacpp","vortex"):
+                raise ValueError("Unknown inference backend.")
+            self.settings["backend"]=engine
             self.settings.update({k:data[k] for k in ("power","context","device","thinking")})
             save_json(self.prefs, self.settings)
         elif op == "webSettings":
@@ -284,7 +296,8 @@ class Studio:
         elif op == "open":
             self.current_model=None
             entry = self.entries[data["path"]]
-            self.jobs.put(("open", (entry.path, data["context"], data["power"], entry, data["device"])))
+            self.jobs.put(("open", (entry.path, data["context"], data["power"], entry, data["device"],
+                                       data.get("backend",self.settings.get("backend","llamacpp")))))
         elif op == "ask":
             self.active = data["id"]
             self.stop.clear()

@@ -15,7 +15,7 @@ def session_label(model,plan,mode):
     qwen_batch = f" · Qwen4 batch {plan['prompt_batch']}" if plan.get("qwen4_metal") else ""
     path=Path(model["path"])
     title=library.variant_title(path,path.name[:34])
-    return f'{title}  ·  {plan["route"]}{" fallback" if plan["fallback"] else ""}  ·  {plan["context"]:,} tokens  ·  {plan.get("profile",mode)}  ·  KV {plan.get("kv","default")}{desktop.tuning.status(plan)}{qwen_batch}'
+    return f'{title}  ·  {plan.get("engine","llama.cpp")}  ·  {plan["route"]}{" fallback" if plan["fallback"] else ""}  ·  {plan["context"]:,} tokens  ·  {plan.get("profile",mode)}  ·  KV {plan.get("kv","default")}{desktop.tuning.status(plan)}{qwen_batch}'
 
 def wait_for_memory(minimum,stop,seconds=6):
     # macOS may report the old worker's resident pages briefly after exit.
@@ -133,7 +133,7 @@ class Chat(ChatLayout):
         self.ready=False
         self.controls(True)
         self.status.set("Loading model…")
-        self.jobs.put(("open",(path,int(self.context.get()),self.power.get(),entry,self.device.get())))
+        self.jobs.put(("open",(path,int(self.context.get()),self.power.get(),entry,self.device.get(),self.backend.get())))
     def assess(self):
         if not messagebox.askokcancel("Test this model", "Run six built-in prompts on this device? This can take several minutes. Your conversation stays separate."):
             return
@@ -257,11 +257,19 @@ class Chat(ChatLayout):
                         emit("done","")
                         continue
                     if op=="unload":stack.close();continue
+                    if op=="check" and args.backend=="vortex":
+                        self.events.put(("notice","Cache qualification requires llama.cpp."))
+                        self.events.put(("ready",session_label(model,plan,mode)))
+                        continue
                     if op in ("open","check"):
                         stack.close()
                         if op=="open":
                             args=desktop.arguments().parse_args([])
-                            args.model,args.context,args.power,args.entry,args.device=value
+                            args.model,args.context,args.power,args.entry,args.device=value[:5]
+                            if len(value)>5:args.backend=value[5]
+                            if args.device=="cpu-mmap":
+                                args.device="cpu"
+                                args.low_memory=True
                         else:
                             args.model=Path(model["path"])
                             try:

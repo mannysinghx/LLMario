@@ -70,7 +70,7 @@ def read_model(path, signature):
         except (OSError,ValueError,OverflowError,struct.error):pass
     return model
 
-def assess(path, memory, requested, device, battery, policy):
+def assess(path, memory, requested, device, battery, policy, mapped_cpu=False):
     try:
         before = fingerprint(path)
         # The reader only accepts split sets starting at this numbered part.
@@ -83,7 +83,7 @@ def assess(path, memory, requested, device, battery, policy):
             return Entry(path, "Review", "Draft helper only. Choose a full chat model instead.")
         if before != fingerprint(path):
             raise ValueError("File changed during scan. Scan again.")
-        plan = pc.plan(model, memory, requested)
+        plan = pc.plan(pc.mapped_cpu_model(model) if mapped_cpu else model, memory, requested)
     except MemoryError as error:
         return Entry(path, "No room", str(error) or "Close other apps or choose a smaller file.")
     except (OSError, ValueError, TypeError, OverflowError, struct.error) as exc:
@@ -164,7 +164,7 @@ def candidates(roots,recursive,cancel,stats,progress):
             stats["skipped"]+=1
 
 
-def scan(folder, requested=8192, policy="auto", cancel=None, *, recursive=False, progress=None):
+def scan(folder, requested=8192, policy="auto", cancel=None, *, recursive=False, progress=None, mapped_cpu=False):
     if requested < 512:
         raise ValueError("Choose at least 512 context tokens.")
     roots=folder if isinstance(folder,(list,tuple)) else [folder]
@@ -203,7 +203,7 @@ def scan(folder, requested=8192, policy="auto", cancel=None, *, recursive=False,
     def inspect(path):
         if cancel and cancel.is_set():
             raise InterruptedError("Scan cancelled.")
-        return assess(path, memory, requested, device, battery, policy)
+        return assess(path, memory, requested, device, battery, policy, mapped_cpu)
 
     # Array scans execute outside the GIL in the optional native reader.
     # Avoid competing with the user on battery or memory-constrained devices.

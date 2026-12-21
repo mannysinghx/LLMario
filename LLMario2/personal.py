@@ -86,6 +86,13 @@ def admission(model, n):
     """Minimum available bytes for this context, including the 20% reserve."""
     return (estimate(model,n)*5+3)//4
 
+def mapped_cpu_model(model):
+    """Working set for explicit CPU mmap without repacking. Keep the full file size elsewhere."""
+    pageable=model.get("pageable_expert_bytes",0)
+    if 0<pageable<model["size_bytes"]:
+        return dict(model,size_bytes=model["size_bytes"]-pageable)
+    return model
+
 def plan(model,memory,requested=8192):
     if model["format"]!="gguf" or requested<512:raise ValueError("Expected a GGUF and at least 512 tokens")
     n=min(requested,model["shape"].get("context_max") or requested)
