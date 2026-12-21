@@ -39,4 +39,3 @@ in all: sparse choices 0, decided by ties 0
 test log_probabilities_of_the_real_qwen4 ... ok
 
 test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 465.96s
-
