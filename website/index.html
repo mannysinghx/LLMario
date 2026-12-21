@@ -1,89 +1,142 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="alpine">
   <head>
-    <meta charset="utf-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>LLMario — run open AI models privately on your Mac or Windows PC</title>
-    <meta name="description" content="LLMario is a free, open-source app for running open AI models on your own Mac or Windows PC. It picks the right engine, checks memory before loading, and keeps everything private." />
-    <meta property="og:title" content="LLMario — run open AI models privately on your Mac or Windows PC" />
-    <meta property="og:description" content="Download, configure and chat with open models locally on macOS and Windows. Free and open source." />
-    <meta property="og:image" content="icon.png" />
-    <link rel="icon" href="icon.png" />
-    <link rel="stylesheet" href="styles.css?v=llmario2-2" />
-    <link rel="stylesheet" href="benchmarks.css?v=1" />
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>LLMario2 2.3.0 Beta 1 — Private AI for Mac and Windows</title>
+    <meta name="description" content="Download LLMario2 2.3.0 Beta 1. Run open models locally with our Native inference kernel, keep models on your own drives and compare real hardware benchmarks.">
+    <meta property="og:title" content="LLMario2 2.3.0 Beta 1 — Private AI for Mac and Windows">
+    <meta property="og:description" content="Meet LLMario2 Native. Download Studio for Apple silicon or Windows x64 and explore measured performance.">
+    <meta property="og:url" content="https://llmario.com/">
+    <link rel="icon" type="image/svg+xml" href="studio.svg">
+    <link rel="stylesheet" href="styles.css?v=studio-230">
+    <link rel="stylesheet" href="benchmarks.css?v=2">
     <script src="benchmarks.js?v=1" defer></script>
-    <script src="script.js" defer></script>
+    <script src="script.js?v=studio-230" defer></script>
   </head>
-  <body>
-    <header class="nav">
-      <a class="brand" href="#top"><img src="icon.png" alt="" width="30" height="30" /> LLMario</a>
-      <nav aria-label="Sections">
-        <a href="#how">How it works</a>
-        <a href="#start">Get started</a>
-        <a href="#benchmarks">Benchmarks</a>
-        <a href="#models">Models</a>
-        <a href="#configure">Configure</a>
-        <a href="#api">For developers</a>
-        <a href="#faq">FAQ</a>
-      </nav>
-      <a class="btn small ghost" href="https://github.com/mannysinghx/LLMario">GitHub</a>
+  <body id="top">
+    <header class="mast">
+      <div class="wrap nav">
+        <a class="brand" href="#top"><img src="studio.svg" width="34" height="34" alt="">LLMario2</a>
+        <nav aria-label="Sections">
+          <a href="#native">Native</a>
+          <a href="#benchmarks">Benchmarks</a>
+          <a href="#start">Setup</a>
+          <a href="#faq">FAQ</a>
+        </nav>
+        <a class="action" href="#beta">Download <span aria-hidden="true">↓</span></a>
+      </div>
     </header>
 
-    <main id="top">
-      <section class="hero">
-        <img class="hero-icon" src="icon.png" alt="LLMario app icon" width="96" height="96" />
-        <p class="announces">
-          <a class="announce" href="https://github.com/mannysinghx/LLMario/releases/tag/v0.2.6"><span class="pill new">New</span> 0.2.6: more speed details in the Monitor, long chats keep going, plus Qwen4 →</a>
-          <a class="announce" href="#beta"><span class="pill beta">Beta</span> LLMario2 2.3.0 Beta 1 for Mac and Windows →</a>
-        </p>
-        <h1>Run open AI models privately on your Mac or PC</h1>
-        <p class="lead">LLMario is a free, open-source app for chatting with open models like Qwen, Gemma, Llama and gpt-oss on your own computer. It picks the right engine for your hardware, checks the model fits in memory before loading it, and keeps local chats on your device.</p>
-        <div class="cta">
-          <a class="btn primary" href="#start">Get started in 3 steps</a>
-          <a class="btn" data-download="mac" href="https://github.com/mannysinghx/LLMario/releases/download/v0.2.6/LLMario-0.2.6-macos-universal.dmg">Download for macOS</a>
-          <a class="btn" data-download="windows" href="https://github.com/mannysinghx/LLMario/releases/download/v0.2.6/LLMario-0.2.6-windows-x64-setup.exe">Download for Windows</a>
+    <main class="wrap">
+      <section class="hero" id="beta">
+        <div>
+          <a class="release" href="https://github.com/mannysinghx/LLMario/releases/tag/llmario2-v2.3.0-beta.1"><b>Latest release</b> LLMario2 2.3.0 Beta 1 ↗</a>
+          <h1>Private AI for<br>Mac and Windows.</h1>
+          <p class="lead">Download an open model and chat offline. <a href="#native">LLMario2 Native</a> runs it on your computer, so your local conversations stay on your device.</p>
+          <div class="downloads">
+            <a data-download="mac" href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.3.0-beta.1/LLMario2-2.3.0-beta.1-mac-arm64.dmg"><span>Download for Mac<small>Apple silicon · DMG · 43 MB</small></span></a>
+            <a data-download="windows" href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.3.0-beta.1/LLMario2-2.3.0-beta.1-Windows-x64-Native.zip"><span>Download for Windows<small>x64 with AVX2 · ZIP · 277 MB</small></span></a>
+          </div>
+          <div class="extras">
+            <a href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.3.0-beta.1/LLMario2-2.3.0-beta.1-mac-arm64.zip">Mac ZIP with CLI</a>
+            <a href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.3.0-beta.1/LLMario2-2.3.0-beta.1-portable.zip">Python portable ZIP</a>
+            <a href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.3.0-beta.1/SHA256SUMS">Checksums</a>
+          </div>
+          <p class="fine">Free beta · Models download separately · <a href="#start">Installation notes</a></p>
         </div>
-        <p class="fine">LLMario 0.2.6 · Free · Apache-2.0 · macOS 13+ (Apple Silicon and Intel) · Windows 10/11 x64 (preview) · command line and local API included · <a href="https://github.com/mannysinghx/LLMario/releases/latest">all downloads and checksums</a></p>
-        <section class="beta-cta" id="beta" aria-labelledby="beta-heading">
-          <div class="beta-main">
-            <h2 id="beta-heading">LLMario2 2.3.0 Beta 1 <span class="pill beta">Experimental</span></h2>
-            <p>Get the same Studio on Mac and Windows. Switch between LLMario2 Native and llama.cpp in Settings. Both engines are included. You can keep LLMario installed.</p>
-            <div class="beta-downloads">
-              <a class="btn beta" href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.3.0-beta.1/LLMario2-2.3.0-beta.1-mac-arm64.dmg">
-                Download for Mac <span>Apple silicon · DMG</span>
-              </a>
-              <a class="btn beta" href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.3.0-beta.1/LLMario2-2.3.0-beta.1-Windows-x64-Native.zip">
-                Download for Windows <span>x64 with AVX2 · Native ZIP</span>
-              </a>
-            </div>
-            <div class="beta-extras">
-              <a href="#benchmarks">CPU vs. GPU benchmarks ↓</a>
-              <a href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.3.0-beta.1/LLMario2-2.3.0-beta.1-mac-arm64.zip">Mac ZIP with CLI</a>
-              <a href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.3.0-beta.1/LLMario2-2.3.0-beta.1-portable.zip">Python portable ZIP</a>
-              <a href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.3.0-beta.1/SHA256SUMS">SHA-256 checksums</a>
-            </div>
-            <a class="beta-notes" href="https://github.com/mannysinghx/LLMario/releases/tag/llmario2-v2.3.0-beta.1">Installation and release notes →</a>
+        <div class="preview">
+          <svg viewBox="155 0 445 200" preserveAspectRatio="xMidYMid slice" aria-hidden="true">
+      <defs>
+        <linearGradient id="haze" x2="0" y2="1">
+          <stop stop-color="#fff" stop-opacity="0"/>
+          <stop offset="1" stop-color="#fff2c9" stop-opacity=".55"/>
+        </linearGradient>
+        <path id="fir" d="M0 0 -4 14 -2 13 -7 24 -4 22 -10 34 -6 32 -12 44 -2 42 -1 49 1 49 2 42 12 44 6 32 10 34 4 22 7 24 2 13 4 14Z"/>
+        <g id="pines">
+          <use href="#fir" transform="translate(0 15) scale(.73)"/>
+          <use href="#fir" x="12"/>
+          <use href="#fir" transform="translate(23 14) scale(.8)"/>
+          <use href="#fir" transform="translate(33 8) scale(.9)"/>
+        </g>
+        <g id="lake">
+          <path fill="var(--sky)" d="M0 0H600V200H0Z"/>
+          <path fill="url(#haze)" d="M0 0H600V140H0Z"/>
+          <circle cx="373" cy="65" r="37" fill="var(--sun)"/>
+          <path fill="white" opacity=".45" d="M112 45h139l-29-3-12-4-25 1-18 4ZM389 31h119l-40-3-17-5-16 5ZM272 72h95l-51-5Z"/>
+          <path fill="none" stroke="var(--ridge)" stroke-width="1.7" stroke-linecap="round" d="M251 30q6 0 9 5 3-6 10-7m9-10q5 0 7 4 2-4 7-5m-13 26q4 0 6 3 2-4 6-4"/>
+          <path fill="var(--far)" d="M0 95 132 80 168 90 224 65 247 69 279 52 322 82 346 78 385 99 480 52 600 68V142H0Z"/>
+          <path fill="var(--rock)" d="M0 76 109 55 143 69 173 63 231 97 277 89 335 113 382 96 413 69 428 65 470 26 487 40 495 39 525 66 571 48 600 62V141H0Z"/>
+          <path fill="var(--ridge)" opacity=".64" d="M470 26 461 55 443 76 449 74 403 108 500 78 525 66 495 39 487 40Z"/>
+          <path fill="var(--snow)" d="M413 69 428 65 470 26 487 40 495 39 525 66 496 48 504 60 478 43 483 55 470 38 451 65 457 49 437 66 442 58ZM244 71 279 52 310 74 281 61 275 67 274 60Z"/>
+          <path fill="var(--ridge)" d="M0 70 99 67 191 96 231 100 274 115 307 117 339 131 401 110 431 106 497 80 526 78 600 46V144H0Z"/>
+          <path fill="var(--water)" d="M0 132H600V200H0Z"/>
+          <path fill="var(--sun)" opacity=".77" d="M340 133h65l-26 3 17 2-41 1 11-3Zm11 11h37l-6 2h-29Zm11 8h28l-17 2Zm-11 12h36l-28 2Zm16 9h13l-8 2Z"/>
+          <path fill="var(--ridge)" opacity=".32" d="M0 138h303l-85 8 58 3-115 12 115 3-17 7L0 189Zm600-5H441l40 9-73 5 97 8-90 6 185 23Z"/>
+          <g fill="var(--forest)">
+            <path d="M0 88 163 99 205 120 252 129 295 135H0ZM600 72 525 99 495 111 434 127 399 136H600Z"/>
+            <use href="#pines" transform="translate(477 97) scale(.52)"/>
+            <use href="#pines" transform="translate(504 78) scale(.8)"/>
+            <use href="#pines" transform="translate(441 115) scale(.34)"/>
+            <use href="#pines" transform="translate(184 91) scale(.77)"/>
+            <use href="#pines" transform="translate(218 110) scale(.47)"/>
+          </g>
+          <path fill="var(--shore)" d="M600 87 549 119 511 139 479 144 462 151 423 157 467 161 409 177 356 186 319 200H600Z"/>
+          <g transform="translate(461 118)">
+            <path fill="#ae4934" d="M0 15 13 0H35L47 15V27H0Z"/>
+            <path fill="#fa9161" d="M0 15 13 0 25 15V27H0Z"/>
+            <path fill="var(--shore)" d="M-4 16 12-3H36L51 16H24L12 2 1 16ZM9 16h7v11H9Z"/>
+            <path fill="#ffe59a" d="M30 18h5v5h-5zm9 0h5v5h-5zM10 9h5v4h-5z"/>
+          </g>
+          <g fill="var(--shore)">
+            <use href="#pines" transform="translate(519 70) scale(1.5)"/>
+            <use href="#pines" transform="translate(558 12) scale(2.2)"/>
+            <use href="#fir" transform="translate(594 2) scale(2.9)"/>
+            <use href="#pines" transform="translate(438 129) scale(.52)"/>
+            <use href="#pines" transform="translate(108 72) scale(1.5)"/>
+            <path d="M0 111 170 134 225 151 250 155 208 164 312 200H0Z"/>
+          </g>
+        </g>
+      </defs>
+            <use href="#lake"/>
+          </svg>
+          <div class="themes" role="group" aria-label="Preview a Studio theme" hidden>
+            <button aria-pressed="true" data-choice="alpine">Alpine</button>
+            <button aria-pressed="false" data-choice="ember">Ember</button>
+            <button aria-pressed="false" data-choice="dusk">Dusk</button>
+            <button aria-pressed="false" data-choice="midnight">Midnight</button>
           </div>
-          <div class="beta-guide">
-            <h3>What’s new in Studio</h3>
-            <p><strong>Use your Windows GPU.</strong> Studio detects compatible NVIDIA, AMD and Intel GPUs via Vulkan. It falls back to CPU if the GPU can’t load the model.</p>
-            <p><strong>Make it yours.</strong> Choose a theme and font in Appearance, or follow your system theme.</p>
-            <p><strong>Keep models on an external drive.</strong> Pick a folder once or save it as your default. When you switch folders, review which models to move.</p>
-            <p><strong>See RAM and disk space separately.</strong> Try Load via disk for compatible Kimi Linear and Qwen4 models. This still uses RAM and can slow replies.</p>
-            <details>
-              <summary>Which download should I use?</summary>
-              <p>On Apple silicon, drag the app from the DMG into Applications. Metal and optional local image tools require Apple silicon. The Mac app is ad hoc signed and isn’t notarized.</p>
-              <p>On Windows, extract the full ZIP and open LLMario2 2.3.0 Beta 1.exe. The app is unsigned. Update your graphics driver for Vulkan support, or choose CPU in Settings.</p>
-              <p>Both standalone apps include Python. Model weights download separately. The portable ZIP requires Python 3.11+ and a separate worker on Windows.</p>
-            </details>
+          <p class="fine">Preview Studio’s themes here. Choose your theme and font in Appearance.</p>
+        </div>
+      </section>
+
+      <section class="native" id="native" aria-labelledby="native-title">
+        <div id="how">
+          <div class="kicker">Our inference kernel</div>
+          <h2 id="native-title">LLMario2 Native</h2>
+          <p>Our custom kernel powers LLMario2 Native, the default engine on Apple silicon and the default CPU engine on Windows. It comes built into Studio, ready for your first chat.</p>
+          <p>On an M4 Max, Native generated <strong>6.5% more visible tokens per second</strong> than upstream llama.cpp in our short Qwen2.5 test. On Kimi Linear the two engines were nearly tied.</p>
+        </div>
+        <div class="measure">
+          <div class="test-heading"><strong>Apple M4 Max · 64 GB</strong><span>Visible tokens/s</span></div>
+          <div class="pair">
+            <h3>Qwen2.5 0.5B · Metal</h3>
+            <div>LLMario2 Native <meter min="0" max="450" value="424.37" aria-label="Qwen Native"></meter><b>424.37</b></div>
+            <div>llama.cpp <meter min="0" max="450" value="398.47" aria-label="Qwen llama.cpp"></meter><b>398.47</b></div>
           </div>
-        </section>
+          <div class="pair">
+            <h3>Kimi Linear 48B-A3B · CPU</h3>
+            <div>LLMario2 Native <meter min="0" max="450" value="72.75" aria-label="Kimi Native"></meter><b>72.75</b></div>
+            <div>llama.cpp <meter min="0" max="450" value="71.83" aria-label="Kimi llama.cpp"></meter><b>71.83</b></div>
+          </div>
+          <p>Median of 10 warm requests per engine and model, excluding startup. Both used Q4_K_M. <a href="https://github.com/mannysinghx/LLMario/blob/70d8eb4270475e46099b06d059a2db285b4c0805/benchmarks/results/2026-12-21-apple-m4-max-64gb-llmario2/metrics.json">View measurements ↗</a></p>
+        </div>
       </section>
 
       <section id="benchmarks" class="section" aria-labelledby="bench-title">
         <div class="bench-kicker">LLMario2 2.3.0 Beta 1 &nbsp; / &nbsp; Linux · CUDA</div>
         <h2 id="bench-title">CPU vs. GPU benchmarks</h2>
-        <p class="section-lead">Explore 69 measured requests across eight models. Each CPU comparison uses the same machine as its GPU test. Open a model to see every run.</p>
+        <p class="section-lead">These 69 requests compare NVIDIA GPUs with their host CPUs using LLMario2 portable and llama.cpp on Linux. They measure hardware performance separately from the Native engine test above. Open a model to see every run.</p>
         <div class="bench-board" hidden>
           <div class="bench-controls">
             <div role="group" aria-label="GPU family">
@@ -108,7 +161,7 @@
           <p>We tested LLMario2 portable on RunPod using llama.cpp b13132, CUDA 12.8 and a 4,096-token context. Each warm worker received three uncached writing prompts at temperature zero. Every measured output reached 128 tokens. The logs confirmed GPU layer placement and zero GPU layers for CPU runs.</p>
           <p><strong>RTX 4090.</strong> We ran CPU, GPU, GPU, CPU and reversed the prompt order on the second pass. Streaming speed estimates the last 127 tokens from the first visible text to completion.</p>
           <p><strong>H100.</strong> We ran the GPU worker once, then CPU once. The local chat endpoint reported decode time for all 128 tokens, including any reasoning. Kimi K2 used three H100 SXMs and its CPU worker failed to start.</p>
-          <p>Request time includes prompt processing and generation, excluding model startup. Speedup uses unrounded medians. The two test methods differ, so compare devices within a row. These Linux results measure speed only. Windows Vulkan, Mac Metal and answer quality need separate tests.</p>
+          <p>Request time includes prompt processing and generation, excluding model startup. Speedup uses unrounded medians. The two test methods differ, so compare devices within a row. These Linux results measure speed only. They do not predict Windows Vulkan or Mac Metal performance or measure answer quality.</p>
         </details>
         <div class="bench-links"><strong>Raw samples · 21 Dec 2026</strong>
           <a href="https://github.com/mannysinghx/LLMario/blob/622cc4758a9f799e900305a761ce947a95c1c311/benchmarks/results/2026-12-21-llmario2-rtx4090/Samples.csv">RTX 4090 · 0.8B &amp; 9B ↗</a>
@@ -117,214 +170,56 @@
         </div>
       </section>
 
-      <section id="how" class="section">
-        <h2>How it works</h2>
-        <p class="section-lead">LLMario doesn't reinvent AI engines. It runs proven open-source engines for you, correctly configured for your machine.</p>
-        <div class="flow" role="list">
-          <div class="flow-step" role="listitem">
-            <div class="flow-num">1</div>
-            <h3>You ask</h3>
-            <p>Chat in the LLMario window, use the <code>llmario</code> command, or connect your own apps through the built-in local API.</p>
-          </div>
-          <div class="flow-arrow" aria-hidden="true">→</div>
-          <div class="flow-step" role="listitem">
-            <div class="flow-num">2</div>
-            <h3>LLMario plans</h3>
-            <p>It detects your chip and memory, estimates what the model needs, and refuses with a clear reason if it won't fit, instead of freezing your computer.</p>
-          </div>
-          <div class="flow-arrow" aria-hidden="true">→</div>
-          <div class="flow-step" role="listitem">
-            <div class="flow-num">3</div>
-            <h3>The right engine runs it</h3>
-            <p><strong>MLX</strong> (Apple's engine, usually fastest on Apple Silicon) or <strong>llama.cpp</strong> (runs everywhere, including Windows). LLMario starts, watches and stops it for you.</p>
-          </div>
-          <div class="flow-arrow" aria-hidden="true">→</div>
-          <div class="flow-step" role="listitem">
-            <div class="flow-num">4</div>
-            <h3>Answers stay on your computer</h3>
-            <p>Replies stream back as the model writes them. No accounts, no cloud, no telemetry. Your messages are never logged.</p>
-          </div>
+      <section class="section" id="start">
+        <div class="kicker">Getting started</div>
+        <h2>Your first chat in Studio</h2>
+        <div class="steps">
+          <article><span>01</span><h3>Install the beta</h3>
+            <p>On Apple silicon, open the DMG and drag LLMario2 into Applications. On Windows x64, extract the entire ZIP and open <strong>LLMario2 2.3.0 Beta 1.exe</strong> beside the _internal folder.</p>
+            <p class="fine">The Mac app is ad hoc signed and unnotarized. The Windows app is unsigned. Both include Python.</p>
+          </article>
+          <article id="models"><span>02</span><h3>Choose a model</h3>
+            <p>Open <strong>Discover</strong> and search by task or model name. Check the memory estimate, choose a version and confirm the download folder.</p>
+            <p>Already have a GGUF chat model? Open it directly in <strong>My models</strong> or scan your existing folder.</p>
+          </article>
+          <article id="configure"><span>03</span><h3>Start chatting</h3>
+            <p>Choose <strong>Load &amp; chat</strong>, type a question and press Return. Open <strong>Monitor</strong> to see the active engine and how fast your model responds.</p>
+            <p>Chats and attachments stay in memory until you quit. Save anything you want to keep before closing Studio.</p>
+          </article>
         </div>
       </section>
 
-      <section id="start" class="section">
-        <h2>Get started in 3 steps</h2>
-        <ol class="steps">
-          <li class="step">
-            <div class="step-head"><span class="step-num">1</span><h3>Install an engine</h3></div>
-            <p>Engines do the actual AI work. Install one (or both):</p>
-            <div class="tabs" data-tabs>
-              <div class="tab-list" role="tablist">
-                <button role="tab" aria-selected="true" data-tab="as">Apple Silicon</button>
-                <button role="tab" aria-selected="false" data-tab="intel">Intel Mac</button>
-                <button role="tab" aria-selected="false" data-tab="win" data-os="windows">Windows</button>
-              </div>
-              <div class="tab-panel" data-panel="as">
-                <p>Recommended: install both. MLX is usually fastest; llama.cpp runs the widest range of models.</p>
-                <div class="code"><pre><code>brew install llama.cpp</code></pre><button class="copy" type="button">Copy</button></div>
-                <div class="code"><pre><code>pip3 install mlx-lm</code></pre><button class="copy" type="button">Copy</button></div>
-                <p class="note">No Homebrew? Get it at <a href="https://brew.sh">brew.sh</a>.</p>
-              </div>
-              <div class="tab-panel" data-panel="intel" hidden>
-                <p>Intel Macs use llama.cpp. MLX needs Apple Silicon.</p>
-                <div class="code"><pre><code>brew install llama.cpp</code></pre><button class="copy" type="button">Copy</button></div>
-                <p class="note">No Homebrew? Get it at <a href="https://brew.sh">brew.sh</a>.</p>
-              </div>
-              <div class="tab-panel" data-panel="win" hidden>
-                <p>Windows uses llama.cpp. Run this in PowerShell or Command Prompt, then restart LLMario so it finds the engine:</p>
-                <div class="code"><pre><code>winget install ggml.llamacpp</code></pre><button class="copy" type="button">Copy</button></div>
-                <p class="note">No winget? Download a Windows zip from <a href="https://github.com/ggml-org/llama.cpp/releases">llama.cpp releases</a> and add its folder to your PATH.</p>
-              </div>
-            </div>
-          </li>
-          <li class="step">
-            <div class="step-head"><span class="step-num">2</span><h3>Install LLMario</h3></div>
-            <div class="tabs" data-tabs>
-              <div class="tab-list" role="tablist">
-                <button role="tab" aria-selected="true" data-tab="dmg">Mac</button>
-                <button role="tab" aria-selected="false" data-tab="exe" data-os="windows">Windows</button>
-                <button role="tab" aria-selected="false" data-tab="source">From source</button>
-              </div>
-              <div class="tab-panel" data-panel="dmg">
-                <p>Download <strong>LLMario for macOS</strong> (.dmg, Apple Silicon and Intel), open it, and drag LLMario into Applications. It is signed and notarized by Apple, so it opens without warnings.</p>
-                <a class="btn primary" href="https://github.com/mannysinghx/LLMario/releases/download/v0.2.6/LLMario-0.2.6-macos-universal.dmg">Download for macOS</a>
-              </div>
-              <div class="tab-panel" data-panel="exe" hidden>
-                <p>Download <strong>LLMario for Windows</strong> (10 and 11, 64-bit) and run the installer. It installs for your account only, with no admin rights needed. Windows 10 may also install Microsoft's WebView2 component; Windows 11 already has it.</p>
-                <a class="btn primary" href="https://github.com/mannysinghx/LLMario/releases/download/v0.2.6/LLMario-0.2.6-windows-x64-setup.exe">Download for Windows</a>
-                <p class="note"><strong>Preview:</strong> the installer isn't code-signed yet, so Windows may show "Windows protected your PC". Click <strong>More info</strong> → <strong>Run anyway</strong>.</p>
-                <p class="note">Just the command-line tool? Download <a href="https://github.com/mannysinghx/LLMario/releases/download/v0.2.6/llmario-0.2.6-windows-x64.zip">llmario for Windows (.zip)</a>, unzip it anywhere and run <code>llmario.exe</code>.</p>
-              </div>
-              <div class="tab-panel" data-panel="source" hidden>
-                <p>Builds and installs <code>LLMario.app</code> and the <code>llmario</code> command. Needs <a href="https://rustup.rs">Rust</a> and Xcode Command Line Tools (<code>xcode-select --install</code>). The script checks both first.</p>
-                <div class="code"><pre><code>git clone https://github.com/mannysinghx/LLMario.git &amp;&amp; cd LLMario &amp;&amp; ./scripts/install-macos.sh</code></pre><button class="copy" type="button">Copy</button></div>
-                <p class="note">Just the command-line tool: add <code>--cli-only</code>. Check prerequisites without installing: <code>--check</code>.</p>
-                <p class="note">On Windows, build the command-line tool with Rust and the Visual Studio Build Tools: <code>cargo install --path crates/cli --locked</code> in the cloned folder.</p>
-              </div>
-            </div>
-          </li>
-          <li class="step">
-            <div class="step-head"><span class="step-num">3</span><h3>Pick a model and chat</h3></div>
-            <ol class="howto">
-              <li>Open <strong>LLMario</strong>: from Launchpad or Spotlight on a Mac, or the Start menu on Windows.</li>
-              <li>Click <strong>Models</strong> → <strong>Library</strong>. Every model shows what it's good at, its size, and whether it fits your computer.</li>
-              <li>Click <strong>Download</strong> on one marked <span class="pill ok">recommended</span>. A small model like <em>Qwen3.5 4B</em> or <em>Gemma 4 E4B</em> is a good first choice.</li>
-              <li>Select it in the top bar and start typing. The first message loads the model, which takes a few seconds.</li>
-            </ol>
-            <p class="note">Already have a model file? Drag a <code>.gguf</code> file (or, on a Mac, an MLX model folder) onto the window. It's used where it is, never copied.</p>
-          </li>
-        </ol>
-      </section>
-
-      <section class="section">
-        <h2>What you get</h2>
-        <div class="grid">
-          <div class="card"><h3>🧭 Model library</h3><p>38 current open-model families with exact Hugging Face names. Search by task (chat, reasoning, coding, agents, multilingual, long context, small) and see what fits <em>your</em> computer before downloading.</p></div>
-          <div class="card"><h3>🧠 Memory check first</h3><p>LLMario estimates weights plus conversation memory before loading and explains the limit, with a smaller setting that would fit.</p></div>
-          <div class="card"><h3>⚙️ Right engine, automatically</h3><p>MLX on Apple Silicon, llama.cpp on Intel Macs and Windows. LLMario also knows which models your installed engine version can load, and tells you before you download.</p></div>
-          <div class="card"><h3>🔒 Private by default</h3><p>Runs offline once a model is downloaded. Local-only network access, no accounts, no telemetry, and messages are never written to logs.</p></div>
-          <div class="card"><h3>✅ Verified downloads</h3><p>Every file is checked against Hugging Face checksums and pinned to an exact version. Models already on your computer are reused.</p></div>
-          <div class="card"><h3>🔌 Works with your apps</h3><p>An OpenAI-compatible API on your own computer, so tools and scripts that speak OpenAI can use local models instead.</p></div>
+      <section class="section faq" id="faq">
+        <div>
+          <div class="kicker">LLMario2 2.3.0 Beta 1</div>
+          <h2>Studio questions</h2>
+          <a href="https://github.com/mannysinghx/LLMario/releases/tag/llmario2-v2.3.0-beta.1">Release notes ↗</a>
         </div>
-      </section>
-
-      <section id="models" class="section">
-        <h2>Models you can run</h2>
-        <p class="section-lead">A curated library of current open models, verified against Hugging Face. The app shows the full list with sizes and licenses.</p>
-        <div class="model-table">
-          <div class="mrow head"><span>Good for</span><span>Try</span></div>
-          <div class="mrow"><span>Everyday chat &amp; writing</span><span>Qwen3.5 9B · Gemma 4 12B / 26B-A4B · Mistral Small 3.2 · Llama 3.1 8B</span></div>
-          <div class="mrow"><span>Reasoning &amp; math</span><span>gpt-oss 20B · GLM-4.7 Flash · Qwen3.8 27B · Phi-4 · Qwen4 35B-A3B (needs about 27 GB of memory)</span></div>
-          <div class="mrow"><span>Coding &amp; agents</span><span>Qwen3 Coder 30B-A3B · Devstral Small 2 · gpt-oss 20B</span></div>
-          <div class="mrow"><span>Small &amp; fast (8 GB computers)</span><span>Qwen3.5 0.8B–4B · Gemma 4 E2B/E4B · LFM2.5 · SmolLM3 3B · Llama 3.2</span></div>
-          <div class="mrow"><span>Long documents</span><span>Gemma 4 (256K) · Qwen3.x (256K) · Nemotron 3.5 Lightning (up to 1M)</span></div>
+        <div>
+          <details><summary>Which GPU can I use?</summary>
+            <p>Apple silicon Macs use Metal. Windows Studio detects compatible NVIDIA, AMD and Intel Vulkan GPUs. Leave Device on Automatic or choose a GPU in Settings. If GPU loading fails, Studio retries with your selected CPU engine. We’re still verifying performance on physical Windows GPUs.</p>
+          </details>
+          <details><summary>Can I keep models on an external drive?</summary>
+            <p>Yes. Choose a folder for one download or set it as the default. In Settings, change the default folder and review which existing models to move. You can also keep them where they are.</p>
+            <p>Disk space and available RAM are shown separately. Load via disk can help with compatible Kimi Linear and Qwen4 models. It still needs RAM and can slow replies.</p>
+          </details>
+          <details><summary>Can I switch engines?</summary>
+            <p>Both desktop packages include LLMario2 Native and upstream llama.cpp. Choose Inference engine on Mac or CPU engine on Windows in Settings. Studio remembers your choice and reloads the active model.</p>
+          </details>
+          <details><summary>What stays on my computer?</summary>
+            <p>Local chat runs on your device. Model downloads and online searches need an internet connection. Optional web tools may send queries to external services. Local image tools are off by default and require Apple silicon.</p>
+          </details>
+          <details id="api"><summary>Which ZIP should I download?</summary>
+            <p>For Windows Studio, use the Windows x64 ZIP. On Mac, choose the Mac ZIP if you want the bundled command line. The portable ZIP requires Python 3.11 or newer and includes Apple silicon and Linux ARM64 workers. Windows needs a separate worker for that package.</p>
+          </details>
         </div>
-        <p class="note">Full list with exact file names: <a href="https://github.com/mannysinghx/LLMario/blob/main/docs/MODELS.md">docs/MODELS.md</a>. Check each model's license before commercial use.</p>
-      </section>
-
-      <section id="configure" class="section">
-        <h2>Configure</h2>
-        <div class="two">
-          <div>
-            <h3>In the app: Settings</h3>
-            <table class="t">
-              <thead><tr><th>Setting</th><th>What it does</th></tr></thead>
-              <tbody>
-                <tr><td>Performance profile</td><td><strong>Latency</strong>: one chat, fastest replies (default). <strong>Balanced</strong>: up to 4 requests at once, e.g. your chat plus other apps. <strong>Throughput</strong>: many parallel requests.</td></tr>
-                <tr><td>Context length</td><td>How much conversation the model remembers. Longer uses more memory.</td></tr>
-                <tr><td>Max reply length</td><td>Upper limit on tokens per answer. Raise it for "thinking" models.</td></tr>
-                <tr><td>Temperature</td><td>0 = predictable, higher = more creative.</td></tr>
-                <tr><td>System prompt</td><td>Instructions applied to every chat.</td></tr>
-                <tr><td>Chat history</td><td>Stored only on this computer. Turn it off or clear it anytime.</td></tr>
-              </tbody>
-            </table>
-          </div>
-          <div>
-            <h3>Advanced: config file</h3>
-            <p>Optional. Lives at <code>~/.llmario/config.toml</code> (Windows: <code>%USERPROFILE%\.llmario\config.toml</code>) and applies to the app, the command line and the API.</p>
-            <div class="code"><pre><code>[server]
-port = 11500              # local API port
-
-[runtime]
-profile = "latency"       # latency | balanced | throughput
-context = 16384           # tokens per conversation
-memory_limit_gb = 24      # cap LLMario's memory use
-
-[backends]
-prefer = "mlx"            # mlx | llamacpp</code></pre><button class="copy" type="button">Copy</button></div>
-            <p class="note">See the effective settings with <code>llmario config</code>. Models are stored in <code>~/.llmario/models</code>.</p>
-          </div>
-        </div>
-      </section>
-
-      <section id="api" class="section">
-        <h2>For developers</h2>
-        <div class="two">
-          <div>
-            <h3>Command line</h3>
-            <div class="code"><pre><code>llmario doctor                    # your hardware, engines, what fits
-llmario model catalog coding      # browse the library
-llmario model pull qwen3.5-9b     # best version for your machine
-llmario run qwen3.5-9b "Hello!"   # chat in the terminal
-llmario serve                     # start the local API
-llmario bench -m qwen3.5-9b       # measure speed and memory</code></pre><button class="copy" type="button">Copy</button></div>
-          </div>
-          <div>
-            <h3>OpenAI-compatible API</h3>
-            <p><code>llmario serve</code> listens on <code>http://127.0.0.1:11500/v1</code>, on your computer only unless you enable remote access with an API key.</p>
-            <div class="code"><pre><code>from openai import OpenAI
-client = OpenAI(base_url="http://127.0.0.1:11500/v1", api_key="local")
-r = client.chat.completions.create(
-    model="qwen3.5-9b",
-    messages=[{"role": "user", "content": "Hello!"}])
-print(r.choices[0].message.content)</code></pre><button class="copy" type="button">Copy</button></div>
-            <p class="note">Models that think before they answer: add <code>reasoning_effort="none"</code> to a request for a short, fast reply without thinking, or <code>--reasoning-effort none</code> to <code>llmario run</code>.</p>
-          </div>
-        </div>
-      </section>
-
-      <section id="faq" class="section">
-        <h2>Questions</h2>
-        <details><summary>Is it really private?</summary><p>Yes. Models run on your own computer. After a model is downloaded, LLMario works offline. The API listens only on your computer by default, messages are never logged, and there is no telemetry.</p></details>
-        <details><summary>Which computers work?</summary><p><strong>Mac:</strong> macOS 13 or later. Apple Silicon (M1 and newer) is fastest and can use both engines; Intel Macs use llama.cpp. <strong>Windows (preview):</strong> Windows 10 or 11, 64-bit, with llama.cpp. LLMario uses an NVIDIA graphics card when it finds one; otherwise models run on the processor, which is slower. Memory decides model size: 8 GB suits small models (1–4B), 16 GB mid-size (up to ~9B), and 32 GB+ larger ones. The app shows exactly what fits.</p></details>
-        <details><summary>A model says "too large" or "needs a newer engine"</summary><p><strong>Too large</strong>: pick a smaller model, or lower the context length in Settings. <strong>Needs a newer engine</strong>: the model needs a newer version of the engine than the one installed; hover over the badge to see which. Update it with <code>brew upgrade llama.cpp</code> or <code>pip3 install -U mlx-lm</code> on a Mac, or <code>winget upgrade ggml.llamacpp</code> on Windows, or choose the model's other engine version.</p></details>
-        <details><summary>"Engine not installed" / nothing happens when I chat</summary><p>Install an engine (step 1), then reopen LLMario. <strong>Models → Engines</strong> shows what LLMario found. <code>llmario doctor</code> gives full details.</p></details>
-        <details><summary>Windows says "Windows protected your PC"</summary><p>The Windows preview isn't code-signed yet, so Microsoft SmartScreen shows this for new apps. Click <strong>More info</strong> → <strong>Run anyway</strong>. Only do this for the installer downloaded from this site or the <a href="https://github.com/mannysinghx/LLMario/releases">GitHub releases page</a>. You can check the download against its <code>.sha256</code> file with <code>Get-FileHash</code> in PowerShell.</p></details>
-        <details><summary>macOS says the app can't be opened</summary><p>Official releases are notarized by Apple and open normally. If you received a build from someone else, prefer the GitHub release or install from source.</p></details>
-        <details><summary>Does it use Ollama or send data to a server?</summary><p>No. LLMario runs the open-source engines llama.cpp and MLX directly. LLMario2 2.3.0 Beta 1 also runs locally. If you enable web search, your search queries go to the provider you choose.</p></details>
-        <details><summary>How do I remove it?</summary><p><strong>Mac:</strong> delete LLMario from Applications. <strong>Windows:</strong> Settings → Apps → LLMario → Uninstall. Models and settings are in <code>~/.llmario</code> (Windows: <code>%USERPROFILE%\.llmario</code>); delete that folder to free the space. Remove a source-built command-line tool with <code>cargo uninstall llmario</code>.</p></details>
       </section>
     </main>
-
-    <footer class="footer">
-      <div><img src="icon.png" alt="" width="22" height="22" /> <strong>LLMario</strong> — open source under the Apache License 2.0.</div>
-      <div class="footer-links">
-        <a href="https://github.com/mannysinghx/LLMario">Source code</a>
-        <a href="https://github.com/mannysinghx/LLMario/blob/main/docs/MODELS.md">Model library</a>
-        <a href="https://github.com/mannysinghx/LLMario/blob/main/docs/TROUBLESHOOTING.md">Troubleshooting</a>
-        <a href="https://github.com/mannysinghx/LLMario/issues">Report an issue</a>
-      </div>
-      <p class="fine">Built on llama.cpp and MLX. Model names belong to their publishers; each model has its own license.</p>
+    <footer class="wrap">
+      <strong>LLMario2 2.3.0 Beta 1</strong>
+      <a href="#beta">Downloads ↑</a>
+      <a href="https://github.com/mannysinghx/LLMario/issues">Report an issue ↗</a>
+      <a href="https://github.com/mannysinghx/LLMario/blob/llmario2-v2.3.0-beta.1/LLMario2/docs/LICENSES.md">Licenses ↗</a>
     </footer>
   </body>
 </html>

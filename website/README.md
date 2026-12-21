@@ -1,4 +1,4 @@
-# LLMario website
+# LLMario2 website
 
 Single static page (HTML, CSS, JavaScript and icon) served by Caddy with strict
 security headers (`Caddyfile`). No external scripts, fonts, analytics or trackers.

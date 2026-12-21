@@ -1,4 +1,4 @@
-#benchmarks {scroll-margin-top:55px}
+
 .bench-kicker {font-size:12px;font-weight:700;color:var(--accent-strong);letter-spacing:.1em;text-transform:uppercase;margin-bottom:10px}
 .bench-board {
   --line:#ffffff20;--dim:#b6c0db;
@@ -34,7 +34,7 @@
 .bench-model small {display:block;margin-top:4px;font-weight:400;color:var(--dim)}
 .bench-chart svg {background:linear-gradient(to right,var(--line) 1px,transparent 1px) 0 0/25% 100%;border-right:1px solid var(--line)}
 .bench-value span,.bench-ratio span {position:absolute;clip-path:inset(50%);width:1px;height:1px;overflow:hidden}
-.bench-chart summary,.bench-controls button {scroll-margin-top:72px}
+.bench-chart summary,.bench-controls button {scroll-margin-top:4px}
 .bench-ratio {justify-self:end;border-radius:8px;padding:5px 10px;background:#aba1ff24;color:#d4cfff;font-size:14px}
 .bench-data {padding:0 22px 18px;font-size:14px;color:var(--dim);overflow:auto}
 .bench-data table {border-collapse:collapse;text-align:right;width:100%;color:white;margin:8px 0}
