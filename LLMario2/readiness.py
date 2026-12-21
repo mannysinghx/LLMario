@@ -89,6 +89,11 @@ def inspect(state, model_path=None, context=8192, power="auto",device="auto",low
                           estimated_MiB=plan["estimated_bytes"]//pc.M)
         return result
 
+def digit_prompt(digit):
+    # Isolate the payload from punctuation so small models can copy it literally.
+    return f"Copy the following digit exactly. Output nothing else.\n\n{digit}"
+
+
 def exercise(args, state):
     """Measure a live first and follow-up reply using disposable selection data."""
     import desktop
@@ -122,8 +127,8 @@ def exercise(args, state):
                           context=plan["context"],weights_MiB=model["size_bytes"]//pc.M,
                           startup_s=round(time.perf_counter()-start,4))
             history=[]
-            for question,reference in (("Reply with only the digit 5.","5"),
-                                       ("Now reply with only the digit 7.","7")):
+            for reference in ("5","7"):
+                question=digit_prompt(reference)
                 first=None
                 def visible(text):
                     nonlocal first

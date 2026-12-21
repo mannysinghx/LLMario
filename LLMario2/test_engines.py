@@ -47,6 +47,17 @@ class LiveTests(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(endpoint.pid, 0)
 
+    @unittest.skipUnless(QWEN, "set LLMARIO_TEST_QWEN to the Qwen2.5 Instruct GGUF")
+    def test_exact_digit_self_test(self):
+        import readiness
+        for engine in ("native","llamacpp"):
+            with self.subTest(engine=engine), tempfile.TemporaryDirectory() as tmp:
+                args=desktop.arguments().parse_args([QWEN,"--backend",engine,
+                                                     "--context","2048","--self-test"])
+                report=readiness.exercise(args,Path(tmp))
+                self.assertEqual(report["engine"],desktop.pc.ENGINES[engine])
+                self.assertEqual([turn["exact"] for turn in report["turns"]],[True,True])
+
     def test_selection(self):
         self.assertEqual(desktop.arguments().parse_args([]).backend,"native")
         self.assertEqual(set(desktop.pc.ENGINES),{"native","llamacpp"})

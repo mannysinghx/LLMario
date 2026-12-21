@@ -56,7 +56,8 @@ class Chat(ChatLayout):
         self.ready=False
         self.document=None
         self.test=None
-        self.test_prompt="Reply with only the digit 5."
+        import readiness
+        self.test_prompt=readiness.digit_prompt("5")
         self.output=""
         self.build(state_path())
         self.controls(False)
