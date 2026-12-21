@@ -10,16 +10,16 @@ def locate_worker(bundled):
         path=Path(chosen).expanduser()
         if not path.is_absolute():raise ValueError("LLMARIO_LOCAL_WORKER must be an absolute path")
         return path.resolve(strict=True)
+    if bundled.is_file():return bundled
     if os.name=="nt":
         installed=Path(__file__).resolve().parent/"windows-cpu/llama-server.exe"
         if installed.is_file():return installed
-    if bundled.is_file():return bundled
     if os.name=="nt":
         raise FileNotFoundError("See WINDOWS.md to install a CPU worker or set LLMARIO_LOCAL_WORKER to a trusted llama-server.exe.")
     raise FileNotFoundError("No compatible worker found. Set LLMARIO_LOCAL_WORKER to the absolute path of a trusted llama-server.")
 
 def capabilities(worker):
-    probe=subprocess.run([str(worker),"--help"],capture_output=True,timeout=30)
+    probe=subprocess.run([str(worker),"--help"],capture_output=True,timeout=30,creationflags=subprocess.CREATE_NO_WINDOW if os.name=="nt" else 0)
     text=(probe.stdout+probe.stderr).decode(errors="replace")
     required=["--api-key-file","--no-webui","--jinja","--cache-ram","--ctx-checkpoints","--flash-attn","--no-warmup","--cache-reuse","--ubatch-size"]
     missing=[flag for flag in required if flag not in text]

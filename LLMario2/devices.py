@@ -1,6 +1,7 @@
 """Route a trusted llama-server using only devices exposed by that executable."""
 from dataclasses import dataclass, asdict
 import re
+import os
 import subprocess
 
 @dataclass(frozen=True)
@@ -56,7 +57,8 @@ def inspect(worker, options=None, *, enumerate_devices=True):
         return Inventory((),selector,layers,"unsupported")
     try:
         result=subprocess.run([str(worker),"--list-devices"],capture_output=True,
-                              text=True,errors="replace",timeout=8)
+                              text=True,errors="replace",timeout=8,
+                              creationflags=subprocess.CREATE_NO_WINDOW if os.name=="nt" else 0)
         if result.returncode==0:
             text=result.stdout+"\n"+result.stderr
             found=parse(text)
@@ -88,7 +90,7 @@ def apply(cmd,plan,inventory,preference,native):
     def flag(key,value):
         if key in cmd:cmd[cmd.index(key)+1]=str(value)
         else:cmd.extend([key,str(value)])
-    if selected=="cpu" or (native=="cpu-arm" and selected is None):
+    if selected=="cpu" or (native in ("cpu-arm","cpu-x64") and selected is None):
         if inventory.layers:flag(inventory.layers,0)
         if inventory.selector:flag("--device","none")
         plan.pop("metal_chunk",None)
@@ -114,9 +116,9 @@ def apply(cmd,plan,inventory,preference,native):
     return route
 
 def for_launch(worker,options,native,preference):
-    # The supplied Linux ARM build is CPU-only. Keep the original launch flags
+    # The supplied Linux ARM and Windows x64 builds are CPU-only. Keep the original launch flags
     # and avoid spawning a second program for an invariant query.
-    if native=="cpu-arm" and preference in ("auto","cpu"):
+    if native in ("cpu-arm","cpu-x64") and preference in ("auto","cpu"):
         return Inventory((),False,"--n-gpu-layers","bundled CPU")
     if native=="metal" and preference=="auto":
         return Inventory((),True,"--n-gpu-layers","native Metal")

@@ -7,7 +7,7 @@ LINUX=platform.system()=="Linux"
 BIN=ROOT/("linux" if LINUX else "bin")
 from platforms import binaries
 GATEWAY,WORKER=binaries(ROOT)
-STOCK=WORKER.with_name("llama-server.exe" if os.name=="nt" else "llama-server")
+STOCK=WORKER.parent/"upstream"/"llama-server.exe" if os.name=="nt" else WORKER.with_name("llama-server")
 ENGINES={"native":"LLMario2 Native","llamacpp":"llama.cpp"}
 
 def engine_worker(engine):
@@ -21,7 +21,7 @@ def engine_worker(engine):
     return STOCK
 
 def bundled(worker):
-    return worker in (WORKER, STOCK)
+    return worker in (WORKER, STOCK) and (GATEWAY.is_file() or (os.name=="nt" and WORKER.parent.name=="windows-amd64" and worker.is_file()))
 
 M=1024**2
 

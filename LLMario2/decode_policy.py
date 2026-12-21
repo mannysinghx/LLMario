@@ -39,7 +39,7 @@ def candidate(cmd,plan):
         return None
     if plan["backend"]=="metal" and plan["route"]=="metal":
         return "sg4" if plan.get("mv_layout")!="sg4" else "sg1"
-    if plan["backend"]=="cpu-arm" and plan["route"]=="cpu":
+    if plan["backend"] in ("cpu-arm","cpu-x64") and plan["route"]=="cpu":
         count=int(cmd[cmd.index("--threads")+1])
         if count>=3:return "cpu-"+str(count-1)
     return None

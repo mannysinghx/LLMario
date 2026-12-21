@@ -1,0 +1,806 @@
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -4733,6 +4733,16 @@
+     return ctx->get_logits();
+ }
+ 
++// Private static worker only. The caller has synchronized this decode
++// and does not submit another graph while inspecting the row.
++extern "C" const float * llmario_plain_row(llama_context * ctx, int32_t i) {
++    if (ctx->get_sampled_token_ith(i) != LLAMA_TOKEN_NULL ||
++        ctx->get_sampled_probs_ith(i) || ctx->get_sampled_logits_ith(i)) {
++        return nullptr;
++    }
++    return ctx->get_logits_ith(i);
++}
++
+ float * llama_get_logits_ith(llama_context * ctx, int32_t i) {
+     ctx->synchronize();
+ 
+--- a/src/llama-mmap.cpp
++++ b/src/llama-mmap.cpp
+@@ -712,6 +712,13 @@
+         int fd = file->file_id();
+         int flags = MAP_SHARED;
+         if (numa) { prefetch = 0; }
++#if defined(__APPLE__)
++        // Optional for the private Metal worker. Keep lazy ranges and page
++        // protections intact. Let the unified-memory driver fault weights in.
++        if (std::getenv("LLMARIO_METAL_DEMAND")) {
++            prefetch = 0;
++        }
++#endif
+ #ifdef __linux__
+         if (posix_fadvise(fd, 0, 0, POSIX_FADV_SEQUENTIAL)) {
+             LLAMA_LOG_WARN("warning: posix_fadvise(.., POSIX_FADV_SEQUENTIAL) failed: %s\n",
+--- a/src/llama-vocab.cpp
++++ b/src/llama-vocab.cpp
+@@ -3797,6 +3797,11 @@
+ }
+ 
+ static std::string llama_decode_text(const std::string & text) {
++    // The GPT byte alphabet maps printable, non-space ASCII to itself.
++    // Keep the full Unicode and invalid-sequence handling for all other text.
++    if (std::all_of(text.begin(), text.end(), [](unsigned char c) { return 0x21 <= c && c <= 0x7e; })) {
++        return text;
++    }
+     std::string decoded_text;
+     decoded_text.reserve(text.size());
+ 
+--- /dev/null
++++ b/tools/server/decode-policy.h
+@@ -0,0 +1,59 @@
++#pragma once
++#include <algorithm>
++#include <cstdint>
++
++// One controller per request. The sampler still verifies every proposed token.
++struct decode_policy {
++    int limit = 0;
++    int cooldown = 0, misses = 0, rejected = 0, probes = 0, paused = 0, adjustments = 0;
++    int offered = 0, kept = 0, maximum = 0;
++    bool enabled = false;
++
++    void start(int depth) {
++        *this = {};
++        enabled = depth > 0;
++        maximum = std::max(0, depth);
++        limit = std::min(maximum, 4);
++    }
++
++    int budget(int available, int concurrency) {
++        if (!enabled || available <= 0) return available;
++        if (cooldown > 0) {
++            --cooldown;
++            ++paused;
++            return 0;
++        }
++        ++probes;
++        // Keep verification batches small when several sequences are decoding.
++        const int cap = concurrency >= 4 ? 4 : maximum;
++        return std::min({available, cap, limit});
++    }
++
++    void empty() {
++        if (!enabled) return;
++        if (++misses >= 4) {
++            misses = 0;
++            cooldown = 3;
++        }
++    }
++
++    void verify(int n, int accepted) {
++        if (!enabled || n <= 0 || accepted < 0 || accepted > n) return;
++        offered += n;
++        kept += accepted;
++        misses = 0;
++        const int previous = limit;
++        if (accepted == n) {
++            limit = std::min(maximum, limit + std::max(1, limit/2));
++            rejected = 0;
++        } else {
++            limit = std::max(1, std::min(limit, accepted + 1));
++            rejected = accepted == 0 ? rejected + 1 : 0;
++            if (rejected >= 2) {
++                cooldown = 6;
++                rejected = 0;
++            }
++        }
++        adjustments += previous != limit;
++    }
++};
+--- /dev/null
++++ b/tools/server/flow.h
+@@ -0,0 +1,76 @@
++#pragma once
++#include <algorithm>
++#include <cstdint>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <string>
++#ifdef __APPLE__
++#include <sys/sysctl.h>
++#endif
++
++namespace flow {
++inline bool enabled(const char * key) {
++    const char * v = std::getenv(key);
++    return v && std::strcmp(v, "1") == 0;
++}
++
++inline int pressure() {
++#ifdef __APPLE__
++    int value = 0;
++    size_t len = sizeof(value);
++    if (sysctlbyname("kern.memorystatus_vm_pressure_level", &value, &len, nullptr, 0) == 0)
++        return value == 4 ? 2 : value == 2 ? 1 : 0;
++#elif defined(__linux__)
++    std::ifstream mem("/proc/meminfo");
++    std::string name, units;
++    uint64_t total = 0, value;
++    while (mem >> name >> value >> units) {
++        if (name == "MemTotal:") total = value;
++        if (name == "MemAvailable:" && total) return value < total / 20 ? 2 : value < total / 10 ? 1 : 0;
++    }
++#endif
++    return 0;
++}
++
++struct budget {
++    static constexpr size_t quantum = 64ULL << 20;
++    size_t hard = 0, soft = 0;
++    int level = 0;
++    int64_t sampled = -1, last_save = -1;
++    void start(size_t ceiling) {
++        hard = ceiling;
++        // Begin at the warning watermark when the planner already approved growth.
++        // This is a ceiling only. A warning cannot increase the active limit.
++        soft = std::min(ceiling, std::max(size_t(1) << 30, hard / 2));
++    }
++    void sample(int64_t now, int pressure_level) {
++        sampled = now;
++        level = pressure_level;
++        if (level == 2) soft = std::min(hard, quantum);
++        else if (level == 1) soft = std::min(soft, hard / 2 + hard % 2);
++        else if (last_save >= 0 && now - last_save >= 60000000) {
++            soft = std::min(soft, size_t(1) << 30);
++        }
++    }
++    void reserve(size_t used, size_t incoming, int64_t now) {
++        last_save = now;
++        if (level || incoming > hard) return;
++        const size_t demand = std::min(used, hard - incoming) + incoming;
++        const size_t pad = (quantum - demand % quantum) % quantum;
++        soft = std::max(soft, demand + std::min(pad, hard - demand));
++    }
++};
++
++// After three deferrals serve the oldest task first. Equal scores retain engine order.
++struct priority {
++    int age;
++    int remaining;
++    int id;
++    bool operator<(const priority & b) const {
++        if ((age >= 3) != (b.age >= 3)) return age >= 3;
++        if (age >= 3) return age == b.age ? id < b.id : age > b.age;
++        return remaining < b.remaining;
++    }
++};
++}
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1,3 +1,4 @@
++#include <mutex>
+ #include "server-context.h"
+ #include <atomic>
+ #include <thread>
+@@ -21,6 +22,7 @@
+ #include "log.h"
+ #include "sampling.h"
+ #include "speculative.h"
++#include "decode-policy.h"
+ #include "mtmd.h"
+ #include "mtmd-helper.h"
+ #include "base64.hpp"
+@@ -269,6 +271,8 @@
+ };
+ 
+ struct server_slot {
++    flow::priority prefill = {};
++    decode_policy governor;
+     int id;
+ 
+     llama_context * ctx_tgt = nullptr;
+@@ -811,6 +815,10 @@
+                 "  graph reallocs = %10d    / %5d        (same size) / (changed size)\n",
+                 llama_perf_context(ctx_tgt).n_reallocs_same, llama_perf_context(ctx_tgt).n_reallocs_diff);
+ 
++        if (governor.enabled) {
++            SLT_INF(*this, "decode policy probes=%d paused=%d adjustments=%d kept=%d offered=%d\n",
++                    governor.probes, governor.paused, governor.adjustments, governor.kept, governor.offered);
++        }
+         const int32_t n_draft_total       = stats.n_draft_tokens;
+         const int32_t n_draft_accepted    = stats.n_draft_accepted;
+         const int32_t n_draft_verif_steps = stats.n_draft_verif_steps;
+@@ -1048,6 +1056,40 @@
+ //
+ 
+ struct server_context_impl {
++    // One-shot handoff from native context checks to the next text request.
++    // Match the entire rendered byte string, never an approximate prefix.
++    std::mutex checked_mutex;
++    std::string checked_text;
++    llama_tokens checked_ids;
++
++    void forget_checked() {
++        std::lock_guard<std::mutex> lock(checked_mutex);
++        checked_text.clear();
++        checked_ids.clear();
++    }
++
++    void remember_checked(const json & prompt, llama_tokens ids) {
++        std::lock_guard<std::mutex> lock(checked_mutex);
++        checked_text.clear();
++        checked_ids.clear();
++        if (!prompt.is_string() || ids.empty() || ids.size() > 262144) return;
++        const auto & text = prompt.get<std::string>();
++        if (text.size() > 1024*1024) return;
++        checked_text = text;
++        checked_ids = std::move(ids);
++    }
++
++    bool take_checked(const json & prompt, std::vector<server_tokens> & inputs) {
++        std::lock_guard<std::mutex> lock(checked_mutex);
++        bool hit = !checked_ids.empty() && prompt.is_string()
++            && checked_text == prompt.get<std::string>();
++        if (hit) inputs.emplace_back(checked_ids, false);
++        checked_text.clear();
++        checked_ids.clear();
++        if (std::getenv("LLMARIO_PROFILE")) fprintf(stderr,"P27_HANDOFF %d\n", int(hit));
++        return hit;
++    }
++
+     friend struct server_context;
+ 
+ public:
+@@ -1169,6 +1211,7 @@
+     int64_t t_last_load_progress_ms = 0;
+ 
+     void destroy() {
++        forget_checked();
+         spec.reset();
+         spec_init.reset();
+ 
+@@ -2092,6 +2135,10 @@
+         // the per-request limit takes priority over the global one
+         slot.n_predict_max = task.params.n_predict != -1 ? task.params.n_predict : params_base.n_predict;
+ 
++        slot.prefill = {};
++        static const bool adaptive_decode = flow::enabled("LLMARIO_ADAPTIVE_DECODE");
++        slot.governor.start(adaptive_decode && spec && task.type == SERVER_TASK_TYPE_COMPLETION
++                ? common_speculative_n_max(spec.get()) : 0);
+         slot.task = std::make_unique<const server_task>(std::move(task));
+ 
+         if (slot.task->type == SERVER_TASK_TYPE_TTS) {
+@@ -2149,14 +2196,16 @@
+         if (!incomplete) {
+             size_t pos = std::min(slot.n_sent_text, slot.generated.text.size());
+ 
+-            const std::string str_test = slot.generated.text.substr(pos);
++            // Avoid a redundant string copy when there are no stop strings.
++            const bool has_stops = !slot.task->params.antiprompt.empty();
++            const std::string str_test = has_stops ? slot.generated.text.substr(pos) : std::string();
+             bool send_text = true;
+ 
+-            size_t stop_pos = slot.find_stopping_strings(str_test, token_str.size(), true);
++            size_t stop_pos = has_stops ? slot.find_stopping_strings(str_test, token_str.size(), true) : std::string::npos;
+             if (stop_pos != std::string::npos) {
+                 slot.generated.truncate(pos + stop_pos);
+                 pos = std::min(slot.n_sent_text, slot.generated.text.size());
+-            } else if (slot.has_next_token && !llama_vocab_is_eog(vocab, result.tok) ) {
++            } else if (has_stops && slot.has_next_token && !llama_vocab_is_eog(vocab, result.tok) ) {
+                 stop_pos = slot.find_stopping_strings(str_test, token_str.size(), false);
+                 send_text = stop_pos == std::string::npos;
+             }
+@@ -3546,6 +3595,7 @@
+     }
+ 
+     void update_slots() {
++        if (prompt_cache) prompt_cache->refresh();
+ #ifdef DEBUG_TIMINGS
+         static int64_t t_prev = 0;
+         int64_t t_start = ggml_time_us();
+@@ -3869,7 +3919,14 @@
+                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+ 
+-                const int n_draft_max = slot.get_n_draft_max();
++                int n_draft_max = slot.get_n_draft_max();
++                // Outstanding checkpoint replays must run unchanged.
++                if (slot.governor.enabled && slot.spec_draft.empty() && !slot.spec_is_replay) {
++                    const int busy = std::count_if(slots.begin(), slots.end(), [](const server_slot & s) {
++                        return s.is_processing();
++                    });
++                    n_draft_max = slot.governor.budget(n_draft_max, busy);
++                }
+ 
+                 if (n_draft_max > 0) {
+                     GGML_ASSERT(slot.can_speculate());
+@@ -3929,6 +3986,7 @@
+             auto & ckpt  = slot.spec_ckpt;
+ 
+             slot.stats.n_draft_tokens += draft.size();
++            if (draft.empty()) slot.governor.empty();
+ 
+             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
+             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+@@ -3987,7 +4045,7 @@
+         if (params_base.cont_batching || batch.size() == 0) {
+             bool add_ok = true; // false means the batch is full, skip remaining slots
+ 
+-            iterate(slots, [&](server_slot & slot) {
++            auto fill = [&](server_slot & slot) {
+                 if (!add_ok || batch.size() >= n_batch) {
+                     return; // batch is full, skip remaining slots
+                 }
+@@ -4446,6 +4504,34 @@
+ 
+                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+ 
++                    // Keep a short rewind window without reducing the prefill width.
++                    // The server's normal prefix, sequence and memory checks still apply.
++                    static const bool short_tail = std::getenv("LLMARIO_SHORT_TAIL") != nullptr;
++                    // The adaptive checkpoint filter below discards ordinary
++                    // user boundaries. Avoid splitting the prefill there.
++                    static const bool joined = std::getenv("LLMARIO_JOIN_PREFILL") != nullptr;
++                    const bool join_user = joined && short_tail && do_checkpoint && !has_mtmd &&
++                        params_base.n_parallel == 1 && !ctx_dft && !input_tokens.has_mtmd &&
++                        params_base.n_ctx_checkpoints == 2 && std::getenv("LLMARIO_ADAPT_CHECKPOINTS") &&
++                        slot.task->type == SERVER_TASK_TYPE_COMPLETION;
++                    // A short fresh prompt can be replayed in one microbatch.
++                    // Retain both rewind points for documents and continuations.
++                    if (join_user && slot.stats.n_prompt_cached == 0 &&
++                            slot.task->n_tokens() <= std::min(128, n_ubatch)) {
++                        do_checkpoint = false;
++                    }
++                    // A single retained checkpoint supersedes the earlier
++                    // tail copy. Keep the final four-token rewind boundary.
++                    static const bool single_rewind = std::getenv("LLMARIO_SINGLE_REWIND") != nullptr;
++                    const bool one_tail = single_rewind && do_checkpoint && !has_mtmd &&
++                        params_base.n_parallel == 1 && !ctx_dft && !input_tokens.has_mtmd &&
++                        params_base.n_ctx_checkpoints == 1 && !slot.task->is_child() &&
++                        slot.task->type == SERVER_TASK_TYPE_COMPLETION;
++                    const bool local_tail = short_tail && do_checkpoint && !has_mtmd &&
++                        params_base.n_parallel == 1 && !ctx_dft && !input_tokens.has_mtmd &&
++                        params_base.n_ctx_checkpoints == 2 && slot.task->n_tokens() >= 256;
++                    const int tail_width = local_tail ? std::min(64, n_ubatch) : n_ubatch;
++
+                     // add prompt tokens for processing in the current batch
+                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                         // get next token to process
+@@ -4484,7 +4570,7 @@
+                         slot.prompt.tokens.push_back(cur_tok);
+ 
+                         // break at the last user message, or at user messages at least min step past the last checkpoint
+-                        if (do_checkpoint && spans.is_user_start(slot.prompt.n_tokens())) {
++                        if (do_checkpoint && !one_tail && !join_user && spans.is_user_start(slot.prompt.n_tokens())) {
+                             const auto pos = slot.prompt.n_tokens();
+                             const auto & checkpoints = slot.prompt.checkpoints;
+ 
+@@ -4499,10 +4585,11 @@
+                         //  - 4
+                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+                         if (do_checkpoint) {
+-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
++                            const int checkpoint_offsets[] = {4 + tail_width, 4};
+ 
+                             bool should_break = false;
+                             for (int offset : checkpoint_offsets) {
++                                if (one_tail && offset != 4) continue;
+                                 const int n_last = std::min(n_batch, offset);
+                                 if (slot.task->n_tokens() == slot.prompt.n_tokens() + n_last) {
+                                     should_break = true;
+@@ -4572,6 +4659,17 @@
+ 
+                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
+                     //       yet processed and therefore it is not part of the checkpoint.
++                    // Single-user text only. Keep the final rollback point for
++                    // continuations. Spend a second copy only on long new inputs.
++                    // Preserve upstream batch boundaries and all reuse checks.
++                    if (do_checkpoint && params_base.n_parallel == 1 && !ctx_dft &&
++                            !input_tokens.has_mtmd && std::getenv("LLMARIO_ADAPT_CHECKPOINTS")) {
++                        const int64_t remaining = slot.task->n_tokens() - n_tokens_start;
++                        const int64_t fresh = slot.task->n_tokens() - slot.stats.n_prompt_cached;
++                        const bool document = fresh >= (local_tail ? 256 : 1024) && params_base.n_ctx_checkpoints >= 2;
++                        do_checkpoint = remaining == 4 ||
++                            (document && remaining == std::min(n_batch, 4 + tail_width));
++                    }
+                     if (do_checkpoint) {
+                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+                     }
+@@ -4580,7 +4678,51 @@
+                 if (!slot_batched) {
+                     slot_batched = &slot;
+                 }
+-            });
++            };
++            static const bool flow_batch = flow::enabled("LLMARIO_BATCH_FLOW");
++            const bool reorder = flow_batch && params_base.cont_batching && slots.size() > 1 &&
++                std::all_of(slots.begin(), slots.end(), [](const server_slot & s) {
++                    return !s.is_processing() || (s.task->type == SERVER_TASK_TYPE_COMPLETION &&
++                        !s.task->is_child() && s.task->child_tasks.empty());
++                });
++            if (!reorder) {
++                iterate(slots, fill);
++            } else {
++                std::vector<server_slot *> pending;
++                int64_t demand = batch.size();
++                int shortest = n_batch;
++                int longest = 0;
++                bool aged = false;
++                for (auto & s : slots) {
++                    if (!s.is_processing() || (s.state != SLOT_STATE_STARTED && s.state != SLOT_STATE_PROCESSING_PROMPT)) continue;
++                    auto & rank = s.prefill;
++                    rank.id = s.task->id;
++                    const int reused = s.state == SLOT_STATE_STARTED ?
++                        (s.task->params.cache_prompt ? s.prompt.tokens.get_common_prefix(s.task->tokens) : 0) :
++                        s.prompt.n_tokens();
++                    rank.remaining = std::max(1, int(s.task->n_tokens()) - reused);
++                    demand += rank.remaining;
++                    shortest = std::min(shortest, rank.remaining);
++                    longest = std::max(longest, rank.remaining);
++                    aged = aged || rank.age >= 3;
++                    pending.push_back(&s);
++                }
++                // Avoid disrupting compatible batches which fit already. Shortest
++                // first matters when a long prefill would occupy another cycle.
++                if (pending.size() > 1 && (aged || (demand > n_batch && longest > n_batch &&
++                        shortest <= n_batch / 2))) {
++                    std::stable_sort(pending.begin(), pending.end(), [](const server_slot * a, const server_slot * b) {
++                        return a->prefill < b->prefill;
++                    });
++                    SRV_TRC("flow pack pending=%zu first=%d remaining=%d age=%d\n", pending.size(),
++                            pending[0]->id, pending[0]->prefill.remaining, pending[0]->prefill.age);
++                }
++                iterate(pending, [&](server_slot & s) {
++                    const auto before = batch.size();
++                    fill(s);
++                    s.prefill.age = batch.size() == before ? std::min(1000000, s.prefill.age + 1) : 0;
++                });
++            }
+         }
+     }
+ 
+@@ -4860,7 +5002,9 @@
+             llama_token id;
+             {
+                 scoped_timer timer(t_sampl, n_sampl);
+-                id = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
++                id = !slot.can_speculate() && slot.task->params.sampling.n_probs == 0
++                    ? p19_server_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx)
++                    : common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, tok_idx);
+             }
+ 
+             slot.i_batch = -1;
+@@ -4943,6 +5087,7 @@
+ 
+                 GGML_ASSERT(accepted.size() >= 1);
+ 
++                if (!slot.spec_is_replay) slot.governor.verify(int(n_draft), int(accepted.size()) - 1);
+                 const uint32_t n_rollback = slot.spec_draft.size() + 1 - accepted.size();
+ 
+                 // the recurrent snapshots are only guaranteed for batches of up to n_rs_seq + 1 tokens, so a longer draft uses its checkpoint
+@@ -5355,7 +5500,9 @@
+             inputs.push_back(process_mtmd_prompt(ctx_server.mctx, prompt.get<std::string>(), files, ctx_server.init_opt));
+         } else {
+             // Everything else, including multimodal completions.
+-            inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
++            if (ctx_server.mctx || !std::getenv("LLMARIO_HANDOFF") || !ctx_server.take_checked(prompt, inputs)) {
++                inputs = tokenize_input_prompts(ctx_server.vocab, ctx_server.mctx, prompt, true, true, ctx_server.init_opt);
++            }
+         }
+ 
+         // tasks.reserve(inputs.size()); // TODO: this is inaccurate due to child tasks
+@@ -5371,6 +5518,17 @@
+                     params,
+                     meta->logit_bias_eog,
+                     data);
++
++            // Private desktop worker. Reject before posting any task or changing KV.
++            if (std::getenv("LLMARIO_INLINE_BUDGET")) {
++                const int limit = task.params.n_predict;
++                const int reserve = limit > 0 ? std::min(128, limit) : 128;
++                const int64_t count = task.tokens.size();
++                if (count + reserve > meta->slot_n_ctx) {
++                    throw std::invalid_argument("LLMARIO_BUDGET " + std::to_string(count) + " " +
++                            std::to_string(meta->slot_n_ctx) + " " + std::to_string(reserve));
++                }
++            }
+ 
+             task.apply_chat_session(chat_session);
+ 
+@@ -7283,7 +7441,9 @@
+     if (ctx_server.mctx != nullptr) {
+         n_tokens = process_mtmd_chat_prompt(ctx_server.mctx, session, files, ctx_server.init_opt, true).size();
+     } else {
+-        n_tokens = tokenize_mixed(ctx_server.vocab, prompt, true, true).size();
++        auto ids = tokenize_mixed(ctx_server.vocab, prompt, true, true);
++        n_tokens = ids.size();
++        if (std::getenv("LLMARIO_HANDOFF")) ctx_server.remember_checked(prompt, std::move(ids));
+     }
+ 
+     json response = {{"input_tokens", static_cast<int64_t>(n_tokens)}};
+--- a/tools/server/server-slot-sched.cpp
++++ b/tools/server/server-slot-sched.cpp
+@@ -61,6 +61,40 @@
+ // server_prompt_cache
+ //
+ 
++void server_prompt_cache::refresh() {
++    if (!capacity.hard) return;
++    const auto now = ggml_time_us();
++    if (capacity.sampled >= 0 && now - capacity.sampled < 1000000) return;
++    const int level = flow::pressure();
++    if (level != capacity.level || capacity.sampled < 0) {
++        SRV_INF("flow pressure=%d hard=%zu soft=%zu\n", level, capacity.hard, capacity.soft);
++    }
++    capacity.sample(now, level);
++    if (limit_size != capacity.soft) {
++        limit_size = capacity.soft;
++        SRV_INF("flow resize bytes=%zu pressure=%d\n", limit_size, capacity.level);
++        compact(0);
++        update();
++    }
++}
++
++// Drop redundant rollback points before losing entire histories. Keep the newest
++// checkpoint and all serialized main/draft state. Live slots retain their references.
++void server_prompt_cache::compact(size_t incoming) {
++    if (!capacity.hard || incoming > limit_size) return;
++    size_t used = size();
++    for (auto & entry : states) {
++        auto & points = entry.prompt.checkpoints;
++        while (points.size() > 1 && used > limit_size - incoming) {
++            const size_t n = points.front()->size();
++            points.pop_front();
++            used -= n;
++            SRV_TRC("flow compact bytes=%zu\n", n);
++        }
++        if (used <= limit_size - incoming) break;
++    }
++}
++
+ size_t server_prompt_cache::size() const {
+     size_t res = 0;
+ 
+@@ -100,6 +134,11 @@
+ 
+     const size_t state_size_new = state_size_tgt + state_size_dft + checkpoints_size;
+ 
++    refresh();
++    if (capacity.hard && state_size_new > limit_size) {
++        capacity.reserve(0, state_size_new, ggml_time_us());
++        limit_size = capacity.soft;
++    }
+     // skip over-limit entries to avoid disturbing the cache
+     if (limit_size > 0 && state_size_new > limit_size) {
+         SRV_WRN(" - prompt state size %.3f MiB exceeds cache size limit %.3f MiB, skipping\n",
+@@ -121,6 +160,14 @@
+     }
+ 
+     if (limit_size > 0) {
++        if (capacity.hard) {
++            capacity.reserve(size(), state_size_new, ggml_time_us());
++            if (limit_size != capacity.soft) {
++                limit_size = capacity.soft;
++                SRV_TRC("flow grow bytes=%zu hard=%zu\n", limit_size, capacity.hard);
++            }
++            compact(state_size_new);
++        }
+         // make room before allocating the new vectors to avoid breaching the limit
+         while (!states.empty() && size() + state_size_new > limit_size) {
+             SRV_WRN(" - making room for prompt cache entry, removing oldest entry (size = %.3f MiB)\n",
+@@ -141,6 +188,7 @@
+         SRV_ERR("failed to allocate memory for prompt cache state: %s\n", e.what());
+ 
+         limit_size = std::max<size_t>(1, 0.4*size());
++        capacity = {}; // never re-expand after allocation failure
+ 
+         SRV_WRN(" - cache size limit reduced to %.3f MiB\n", limit_size / (1024.0 * 1024.0));
+ 
+--- a/tools/server/server-slot-sched.h
++++ b/tools/server/server-slot-sched.h
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "server-common.h"
++#include "flow.h"
+ #include "server-task.h"
+ 
+ #include <list>
+@@ -81,8 +82,15 @@
+     server_prompt_cache(int32_t limit_size_mib, size_t limit_tokens) {
+         this->limit_size   = 1024ull*1024ull*(limit_size_mib < 0 ? 0 : limit_size_mib);
+         this->limit_tokens = limit_tokens;
++        if (flow::enabled("LLMARIO_DYNAMIC_KV") && limit_size > 0) {
++            capacity.start(limit_size);
++            limit_size = capacity.soft;
++        }
+     }
+ 
++    flow::budget capacity;
++    void refresh();
++    void compact(size_t incoming);
+     std::list<server_prompt_cache_state> states;
+ 
+     // in bytes, 0 = no limit
+--- /dev/null
++++ b/common/p19-max.h
+@@ -0,0 +1,88 @@
++#pragma once
++#include <cmath>
++#include <cfloat>
++#include <cstdint>
++#if defined(__aarch64__) && defined(__ARM_NEON)
++#include <arm_neon.h>
++#elif defined(__SSE2__) || defined(_M_X64)
++#include <emmintrin.h>
++#endif
++
++namespace p19 {
++// Defer index lookup until only one winning block remains. A later larger value cancels an
++// earlier tie. Nonfinite scores always require the full reference sampler.
++inline int unique_max(const float * x, int n) {
++    if (!x || n < 1) return -1;
++    float top = -FLT_MAX;
++    int result = -1;
++    bool tied = false;
++    int i = 0;
++#if (defined(__aarch64__) && defined(__ARM_NEON)) || defined(__SSE2__) || defined(_M_X64)
++    constexpr int block = 256;
++    int winner = -1;
++    for (; i <= n-block; i+=block) {
++#if defined(__aarch64__) && defined(__ARM_NEON)
++        float32x4_t peak[4];
++        uint32x4_t magnitude[4];
++        for (int k=0;k<4;++k) {
++            peak[k]=vdupq_n_f32(-FLT_MAX);
++            magnitude[k]=vdupq_n_u32(0);
++        }
++        for (int j=i;j<i+block;j+=16) {
++            for (int k=0;k<4;++k) {
++                auto y=vld1q_f32(x+j+4*k);
++                peak[k]=vmaxq_f32(peak[k],y);
++                magnitude[k]=vmaxq_u32(magnitude[k],vreinterpretq_u32_f32(vabsq_f32(y)));
++            }
++        }
++        for (int k=1;k<4;++k) {
++            peak[0]=vmaxq_f32(peak[0],peak[k]);
++            magnitude[0]=vmaxq_u32(magnitude[0],magnitude[k]);
++        }
++        if (vmaxvq_u32(magnitude[0])>=0x7f800000u) return -1;
++        float high=vmaxvq_f32(peak[0]);
++#else
++        __m128 peak=_mm_set1_ps(-FLT_MAX);
++        __m128 valid=_mm_castsi128_ps(_mm_set1_epi32(-1));
++        for (int j=i;j<i+block;j+=4) {
++            auto y=_mm_loadu_ps(x+j);
++            valid=_mm_and_ps(valid,_mm_cmple_ps(_mm_andnot_ps(_mm_set1_ps(-0.f),y),_mm_set1_ps(FLT_MAX)));
++            peak=_mm_max_ps(peak,y);
++        }
++        if (_mm_movemask_ps(valid)!=15) return -1;
++        float lanes[4], high=-FLT_MAX;
++        _mm_storeu_ps(lanes,peak);
++        for (float y: lanes) if (y>high) high=y;
++#endif
++        if (high>top || winner<0) {
++            top=high;
++            winner=i;
++            tied=false;
++        } else if (high==top) {
++            tied=true;
++        }
++    }
++    // Even monotonically increasing logits revisit at most one full block.
++    // A tie across blocks can still be superseded by the scalar tail.
++    if (winner>=0) {
++        if (tied) {
++            result=winner; // placeholder until a higher tail score or fallback
++        } else {
++            for (int j=winner;j<winner+block;++j) if (x[j]==top) {
++                if (result>=0) { tied=true; break; }
++                result=j;
++            }
++        }
++    }
++#endif
++    for (;i<n;++i) {
++        if (!std::isfinite(x[i])) return -1;
++        if (result<0 || x[i]>top) {
++            top=x[i];
++            result=i;
++            tied=false;
++        } else if (x[i]==top) tied=true;
++    }
++    return tied ? -1 : result;
++}
++}
+--- a/common/sampling.cpp
++++ b/common/sampling.cpp
+@@ -1,4 +1,6 @@
+ #include "sampling.h"
++#include "p19-max.h"
++#include <cstdlib>
+ 
+ #include "common.h"
+ #include "fit.h"
+@@ -609,6 +611,47 @@
+     }
+ 
+     return gsmpl->chain;
++}
++
++// Private server only. Callers needing candidates continue through the full chain.
++static bool p19_plain(common_sampler * s) {
++    const auto & p=s->params;
++    static const common_params_sampling defaults;
++    // Qwen4 ships top-k 20. A positive top-k retains a unique maximum
++    // under this exact greedy chain. Keep the fallback for ties and biases.
++    static const bool qwen_greedy = std::getenv("LLMARIO_QWEN_GREEDY") != nullptr;
++    return !s->grmr && !s->rbudget && !p.backend_sampling && !p.ignore_eos &&
++        p.temp==0 && p.dynatemp_range==0 && p.mirostat==0 && p.n_probs==0 &&
++        p.penalty_freq==0 && p.penalty_present==0 && p.penalty_repeat==1 &&
++        p.dry_multiplier==0 && p.xtc_probability==0 && p.typ_p==1 &&
++        p.top_n_sigma<0 && p.adaptive_target<0 && p.logit_bias.empty() &&
++        p.min_keep==0 && (p.top_k==defaults.top_k || (qwen_greedy && p.top_k==20)) && p.top_p==defaults.top_p &&
++        p.min_p==defaults.min_p && p.samplers==defaults.samplers;
++}
++
++extern "C" const float * llmario_plain_row(llama_context *, int32_t);
++
++llama_token p19_server_sample(common_sampler * s,llama_context * ctx,int idx) {
++    static const bool profile=std::getenv("LLMARIO_PROFILE")!=nullptr;
++    static const bool enabled=std::getenv("LLMARIO_REFERENCE")==nullptr;
++    const auto t0=profile ? ggml_time_us() : 0;
++    llama_synchronize(ctx);
++    const auto t1=profile ? ggml_time_us() : 0;
++    llama_token token=LLAMA_TOKEN_NULL;
++    const float * row = enabled && p19_plain(s) ? llmario_plain_row(ctx,idx) : nullptr;
++    if (row) {
++        const llama_vocab * vocab=llama_model_get_vocab(llama_get_model(ctx));
++        int32_t suppressed=0;
++        llama_vocab_get_suppress_tokens(vocab,&suppressed);
++        if (!suppressed) {
++            const auto tm=s->tm();
++            token=p19::unique_max(row,llama_vocab_n_tokens(vocab));
++        }
++    }
++    const bool direct=token!=LLAMA_TOKEN_NULL;
++    if (!direct) token=common_sampler_sample(s,ctx,idx);
++    if (profile) fprintf(stderr,"P19_SAMPLE %lld %lld %d\n",(long long)(t1-t0),(long long)(ggml_time_us()-t1),int(direct));
++    return token;
+ }
+ 
+ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
+--- a/common/sampling.h
++++ b/common/sampling.h
+@@ -65,6 +65,7 @@
+ // if grammar_first is true, the grammar is applied before the samplers (slower)
+ // useful in cases where all the resulting candidates (not just the sampled one) must fit the grammar
+ //
++llama_token p19_server_sample(common_sampler *, llama_context *, int);
+ llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first = false);
+ 
+ // generalized version of common_sampler_sample
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2355,7 +2355,7 @@
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size()) {
++                if (params.n_max <= (int) result.size() || (dp.n_max > 0 && dp.n_max <= (int) result.size())) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;

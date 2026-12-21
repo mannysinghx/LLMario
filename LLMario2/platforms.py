@@ -24,6 +24,9 @@ def binaries(root,system=None,machine=None):
             if not arm_dot_product(flags):return root/"linux/gateway", root/"runtimes/linux-arm64/runtime"
             return root/"linux/gateway",root/"linux/server"
         return root/"bin/gateway",root/"bin/runtime"
+    if system=="Windows" and machine in ("amd64","x86_64"):
+        local=root/"runtimes/windows-amd64"
+        return local/"gateway.exe",local/"runtime.exe"
     suffix=".exe" if system=="Windows" else ""
     local=root/"runtimes"/(system.lower()+"-"+machine)
     return local/("gateway"+suffix),local/("runtime"+suffix)

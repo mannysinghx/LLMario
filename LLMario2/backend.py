@@ -22,6 +22,8 @@ class Backend:
 def detect(bundled,system=None,machine=None):
     system=system or platform.system()
     machine=(machine or platform.machine()).lower()
+    if bundled and system=="Windows" and machine in {"amd64","x86_64"}:
+        return Backend("cpu-x64",True)
     if bundled and machine in {"arm64","aarch64"}:
         if system=="Darwin":return Backend("metal",True,True)
         if system=="Linux":return Backend("cpu-arm",True)
@@ -36,6 +38,8 @@ def environment(env,plan):
         env["LLMARIO_Q8_SHORT"]="1"
         if plan.get("adaptive_checkpoints") and plan.get("rollback_points")==1:
             env["LLMARIO_SINGLE_REWIND"]="1"
+    if plan.get("backend")=="cpu-x64" and plan.get("selection")=="guarded" and plan.get("route")=="cpu":
+        env["LLMARIO_QWEN_GREEDY"]="1"
     env.pop("LLMARIO_BYTE_LANES",None)
     env.pop("LLMARIO_GROW_CHUNKS",None)
     env.pop("LLMARIO_Q6_BYTES",None)
@@ -96,6 +100,8 @@ def kernel_policy(target, route):
     """Describe dispatch ownership, not execution of every layer."""
     if target=="metal" and (route=="metal" or route.lower().startswith("mtl")):
         return "metal-family-and-shape"
+    if target=="cpu-x64" and route=="cpu":
+        return "x64-avx2"
     if target=="cpu-arm" and route=="cpu":
         return "arm-dot-product"
     if target=="metal" and route=="cpu":

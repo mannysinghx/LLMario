@@ -7,7 +7,7 @@ from pathlib import Path
 
 @functools.lru_cache(maxsize=1)
 def reader():
-    library={"darwin":"bin/libggufskip.dylib","linux":"linux/libggufskip.so"}.get(sys.platform)
+    library={"win32":"runtimes/windows-amd64/ggufskip.dll","darwin":"bin/libggufskip.dylib","linux":"linux/libggufskip.so"}.get(sys.platform)
     if not library:return None
     try:
         fn=ctypes.CDLL(str(Path(__file__).resolve().parent/library)).skip_strings

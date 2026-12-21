@@ -1,0 +1,71 @@
+name: LLMario2 Windows standalone
+on:
+  workflow_dispatch:
+  push:
+    branches: ['codex/llmario2-windows-*']
+    paths: ['LLMario2/**', '.github/workflows/llmario2-standalone.yml']
+permissions:
+  contents: read
+  actions: read
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: LLMario2
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Run engine selection tests
+        run: python -B -m unittest test_windows_native
+      - name: Check out the pinned upstream for a clean manual build
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/checkout@v4
+        with:
+          repository: ggml-org/llama.cpp
+          ref: 756aea708a097e27c1aa437c4f1a2059c592ab8a
+          path: LLMario2/engine
+          persist-credentials: false
+      - name: Compile the native worker
+        if: github.event_name == 'workflow_dispatch'
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath
+          Import-Module "$vs\Common7\Tools\Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          ./build-native-windows.ps1
+      - name: Use the pinned native build
+        if: github.event_name == 'push'
+        uses: actions/download-artifact@v4
+        with:
+          name: llmario2-x64
+          github-token: ${{ github.token }}
+          run-id: 50589064379
+          path: LLMario2
+      - name: Verify native runtime
+        if: github.event_name == 'push'
+        run: |
+          if ((Get-FileHash runtimes/windows-amd64/runtime.exe).Hash -ne 'b8ac23317bac55126958cc7bbe1acbac215f60e6be995879f46d047a0f4f9281') {throw 'Native engine hash mismatch'}
+      - name: Install packaging dependencies
+        run: python -m pip install --disable-pip-version-check pyinstaller==6.16.0 PySide6==6.9.3 pillow==11.3.0
+      - name: Package desktop and verify extracted distribution
+        run: ./build-windows.ps1
+      - name: Save model test evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-evidence
+          path: LLMario2/dist/windows-results.json
+          if-no-files-found: ignore
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-standalone
+          path: LLMario2/dist/*.zip
+          compression-level: 0
+          if-no-files-found: error

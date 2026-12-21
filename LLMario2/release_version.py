@@ -1,6 +1,6 @@
 """Shared version for LLMario2 packages and the native Studio window."""
-VERSION = "2.1.0-beta.1"
-BUILD = 2
+VERSION = "2.2.0-beta.1"
+BUILD = 3
 SHORT_VERSION, _, BETA = VERSION.partition("-beta.")
 LABEL = SHORT_VERSION + (f" Beta {BETA}" if BETA else "")
 APP_NAME = f"LLMario2 {LABEL}"

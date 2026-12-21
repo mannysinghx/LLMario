@@ -7,6 +7,9 @@ import desktop, picker, suitability, library
 from chat_ui import ChatLayout
 
 def state_path():
+    if sys.platform=="win32" and getattr(sys,"frozen",False):
+        import os
+        return Path(os.environ["LOCALAPPDATA"])/"LLMario2"/"Beta 1"
     if getattr(sys,"frozen",False):
         # Keep the standalone Beta 1 settings and library across upgrades.
         if (Path(sys.executable).resolve().parents[1]/"Resources"/"standalone.flag").is_file():
@@ -193,6 +196,7 @@ class Chat(ChatLayout):
         self.jobs.put(("ask",(question,self.thinking.get(),self.turns)))
     def loop(self):
         from contextlib import ExitStack
+        state = getattr(self, "state", None) or state_path()
         with ExitStack() as stack:
             while True:
                 op,value=self.jobs.get()
@@ -210,7 +214,7 @@ class Chat(ChatLayout):
                         continue
                     if op=="doctor":
                         import readiness
-                        info=readiness.inspect(state_path(),engine=value or "native")
+                        info=readiness.inspect(state,engine=value or "native")
                         self.events.put(("setup", info))
                         continue
                     if op=="media":
@@ -254,7 +258,7 @@ class Chat(ChatLayout):
                                 emit("webProgress","Restoring the chat model…")
                                 try:
                                     wait_for_memory(desktop.pc.admission(model,plan['context']),self.stop)
-                                    endpoint,model,plan,mode,reuse=stack.enter_context(desktop.session(args,state_path()))
+                                    endpoint,model,plan,mode,reuse=stack.enter_context(desktop.session(args,state))
                                     emit("mediaRestored",session_label(model,plan,mode))
                                 except Exception as exc:
                                     # Keep any finished image, or the original image error.
@@ -275,13 +279,13 @@ class Chat(ChatLayout):
                         else:
                             args.model=Path(model["path"])
                             try:
-                                result=desktop.kv.qualify(args,state_path(),self.stop,lambda i:self.events.put(("progress",f"Cache test {i} of 12")))
+                                result=desktop.kv.qualify(args,state,self.stop,lambda i:self.events.put(("progress",f"Cache test {i} of 12")))
                                 note="Cache check passed." if result["passed"] else "Cache check failed. Using default precision."
                             except desktop.Cancelled:note="Cache check cancelled."
                             except Exception as exc:note=f"Cache check unavailable. {str(exc)[:150]}"
                             self.events.put(("notice",note))
                             if self.closing:return
-                        endpoint,model,plan,mode,reuse=stack.enter_context(desktop.session(args,state_path()))
+                        endpoint,model,plan,mode,reuse=stack.enter_context(desktop.session(args,state))
                         self.events.put(("thinking",endpoint.controls))
                         self.events.put(("path",Path(model["path"])))
                         self.events.put(("ready",session_label(model,plan,mode)))
@@ -425,6 +429,9 @@ if __name__=="__main__":
     if sys.argv[1:2]==["--cli"]:
         desktop.main(state_path(),sys.argv[2:])
         raise SystemExit(0)
+    if sys.platform == "win32" and getattr(sys,"frozen",False) and (len(sys.argv)==1 or sys.argv[1]=="--studio-test"):
+        import windows_studio
+        raise SystemExit(windows_studio.run(state_path(),Chat.loop))
     if sys.platform == "darwin" and len(sys.argv) == 1:
         try:
             import studio_host

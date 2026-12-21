@@ -2,6 +2,7 @@ let imageConfig={enabled:false}, imageCaps={}, photos=[], imageTool="auto";
 const imageLabels={auto:"Automatic",find:"Find photos",vision:"Describe / OCR",create:"Create",edit:"Edit",cutout:"Remove background",combine:"Research & create"};
 const artwork={style:"Natural",shape:"Square",quality:"Fast"};
 async function zImageDetails(){
+  if(windowsHost)return notice("Z-Image Turbo requires Apple silicon.");
   const {installed,folder}=await native("zImageStatus");
   const body=modal("Z-Image Turbo",el("strong",null,"Tongyi-MAI · Local text to image"),
     el("p",null,"Create an image from your description. Direct mode uses your words without a chat rewrite, style additions or an app content filter."),
@@ -28,13 +29,15 @@ function imageSettings(body){
   const group=el("div","image-options");
   body.classList.add("preferences");
   const checks={};
-  for(const [k,title,desc] of [
+  for(let [k,title,desc] of [
     ["enabled","Image tools","Optional · Off by default. Models run only when needed."],
     ["find","Online image search","Uses SearXNG and public image hosts in Auto or Web Search."],
     ["vision","Vision & OCR","Describe screenshots and compare photos locally with Qwen3-VL."],
     ["create","Create & edit","Choose a local generator in chat. Edits use FLUX.2 Klein."]]){
     const input=checks[k]=el("input");input.type="checkbox";
-    input.checked=k==="enabled"?imageConfig.enabled:imageConfig[k]!==false;
+    if(windowsHost && ["vision","create"].includes(k)){
+      input.disabled=true;desc="Available on Apple silicon only.";
+    }else input.checked=k==="enabled"?imageConfig.enabled:imageConfig[k]!==false;
     const row=el("label","radio-card"),copy=el("div");
     copy.append(el("strong",null,title),el("small",null,desc));
     row.append(input,copy);group.append(row);

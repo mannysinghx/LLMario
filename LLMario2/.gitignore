@@ -8,3 +8,7 @@
 __pycache__/
 *.gguf
 .DS_Store
+
+/runtimes/
+/sampler.*
+/test.obj

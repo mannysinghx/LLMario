@@ -1,4 +1,4 @@
-"""macOS desktop host. The existing worker loop owns all engine sessions and turns."""
+"""Shared Studio host. The existing worker loop owns all engine sessions and turns."""
 import json
 import os
 from pathlib import Path
@@ -10,9 +10,12 @@ import subprocess
 import tempfile
 import threading
 
-import AppKit as ns
-import WebKit
-import objc
+if os.name == "nt":
+    from PySide6.QtWidgets import QApplication, QFileDialog
+else:
+    import AppKit as ns
+    import WebKit
+    import objc
 import hub_models
 import library
 import model_fetch
@@ -42,6 +45,26 @@ def read_json(path, default):
 
 
 def choose(kind, initial=None):
+    if os.name == "nt":
+        directory = str(initial or Path.home())
+        if kind == "folder":
+            # Passing a missing path as the constructor's directory can
+            # prefill the filename box with "models" on Windows.
+            panel = QFileDialog(None, "Choose folder")
+            initial_dir = Path(directory)
+            if not initial_dir.is_dir():
+                initial_dir = next((d for d in initial_dir.parents if d.is_dir()),Path.home())
+            panel.setDirectory(str(initial_dir))
+            panel.setFileMode(QFileDialog.Directory)
+            panel.setOption(QFileDialog.ShowDirsOnly, True)
+            if not panel.exec():
+                return None
+            selected = panel.selectedFiles()
+            path = selected[0] if selected else panel.directory().absolutePath()
+        else:
+            pattern = "Model (*.gguf)" if kind == "model" else "Document (*.txt *.md *.csv)"
+            path = QFileDialog.getOpenFileName(None, "Open", directory, pattern)[0]
+        return Path(path) if path else None
     panel = ns.NSOpenPanel.openPanel()
     folder = kind == "folder"
     panel.setCanChooseDirectories_(folder)
@@ -242,7 +265,7 @@ class Studio:
             def storage():
                 try:
                     mount = next((p for p in path.parents if p.is_mount()), Path("/"))
-                    return dict(volume=mount.name or "Mac", free=shutil.disk_usage(path).free)
+                    return dict(volume=mount.name or (mount.drive if os.name=="nt" else "Mac"), free=shutil.disk_usage(path).free)
                 except OSError:
                     return None
             self.background(request, storage)
@@ -316,6 +339,9 @@ class Studio:
                 return self.images.import_image(data['encoded'])
             path=self.images.files[data['id']]
             if path.parent.name!='Creations':raise ValueError('Only saved creations can be revealed.')
+            if os.name=="nt":
+                os.startfile(str(path.parent))
+                return
             ns.NSWorkspace.sharedWorkspace().activateFileViewerSelectingURLs_([ns.NSURL.fileURLWithPath_(str(path))])
             return
         if op == "appearance":
@@ -356,6 +382,11 @@ class Studio:
             def launch():
                 from urllib.parse import urlsplit
                 web.public_address(urlsplit(url).hostname)
+                if os.name=="nt":
+                    import webbrowser
+                    if not webbrowser.open(url):
+                        raise ValueError("Could not open the browser.")
+                    return
                 import objc
                 with objc.autorelease_pool():
                     if not ns.NSWorkspace.sharedWorkspace().openURL_(ns.NSURL.URLWithString_(url)):
@@ -477,6 +508,9 @@ class Studio:
             if op=="unload":self.current_model=None
             self.jobs.put((op, self.settings["backend"] if op=="doctor" else None))
         elif op == "copy":
+            if os.name=="nt":
+                QApplication.clipboard().setText(data["text"])
+                return
             board = ns.NSPasteboard.generalPasteboard()
             board.clearContents()
             board.setString_forType_(data["text"], ns.NSPasteboardTypeString)
@@ -545,82 +579,83 @@ class Studio:
 PENDING = object()
 
 
-class Host(ns.NSObject, protocols=[objc.protocolNamed("WKScriptMessageHandler")]):
-    def userContentController_didReceiveScriptMessage_(self, controller, msg):
-        if not msg.frameInfo().isMainFrame() or self.studio.closing:
-            return
-        url = msg.frameInfo().request().URL()
-        if not url or not url.isFileURL() or Path(url.path()).resolve() != UI / "index.html":
-            return
-        request, op, data = json.loads(msg.body())
-        try:
-            value = self.studio.dispatch(op, data, request)
-            if value is not PENDING:
-                self.studio.events.put(("result", [request, value, None]))
-        except Exception as exc:
-            self.studio.events.put(("result", [request, None, str(exc)[:500]]))
+if os.name != "nt":
+    class Host(ns.NSObject, protocols=[objc.protocolNamed("WKScriptMessageHandler")]):
+        def userContentController_didReceiveScriptMessage_(self, controller, msg):
+            if not msg.frameInfo().isMainFrame() or self.studio.closing:
+                return
+            url = msg.frameInfo().request().URL()
+            if not url or not url.isFileURL() or Path(url.path()).resolve() != UI / "index.html":
+                return
+            request, op, data = json.loads(msg.body())
+            try:
+                value = self.studio.dispatch(op, data, request)
+                if value is not PENDING:
+                    self.studio.events.put(("result", [request, value, None]))
+            except Exception as exc:
+                self.studio.events.put(("result", [request, None, str(exc)[:500]]))
 
-    def poll_(self, timer):
-        if self.studio.closing:
-            if self.studio.moving:
-                self.studio.drain()
+        def poll_(self, timer):
+            if self.studio.closing:
+                if self.studio.moving:
+                    self.studio.drain()
+                if not self.studio.worker.is_alive() and not (self.studio.transfer and self.studio.transfer.is_alive()):
+                    timer.invalidate()
+                    ns.NSApp.replyToApplicationShouldTerminate_(True)
+                return
+            items = self.studio.drain()
+            if items:
+                self.view.evaluateJavaScript_completionHandler_("receive(" + json.dumps(items) + ")", None)
+
+        def applicationShouldTerminate_(self, sender):
+            self.studio.close()
+            self.window.orderOut_(None)
+            self.studio.worker.join(timeout=0.15)
             if not self.studio.worker.is_alive() and not (self.studio.transfer and self.studio.transfer.is_alive()):
-                timer.invalidate()
-                ns.NSApp.replyToApplicationShouldTerminate_(True)
-            return
-        items = self.studio.drain()
-        if items:
-            self.view.evaluateJavaScript_completionHandler_("receive(" + json.dumps(items) + ")", None)
+                if self.studio.moving:
+                    self.studio.drain()
+                return ns.NSTerminateNow
+            return ns.NSTerminateLater
 
-    def applicationShouldTerminate_(self, sender):
-        self.studio.close()
-        self.window.orderOut_(None)
-        self.studio.worker.join(timeout=0.15)
-        if not self.studio.worker.is_alive() and not (self.studio.transfer and self.studio.transfer.is_alive()):
-            if self.studio.moving:
-                self.studio.drain()
-            return ns.NSTerminateNow
-        return ns.NSTerminateLater
-
-    def applicationShouldTerminateAfterLastWindowClosed_(self, sender):
-        return True
+        def applicationShouldTerminateAfterLastWindowClosed_(self, sender):
+            return True
 
 
-def run(state, engine_loop):
-    app = ns.NSApplication.sharedApplication()
-    app.setActivationPolicy_(ns.NSApplicationActivationPolicyRegular)
-    host = Host.alloc().init()
-    app.setDelegate_(host)
-    menu = ns.NSMenu.new()
-    for label, actions in [
-        ("LLMario", [("Quit LLMario", "terminate:", "q")]),
-        ("Edit", [("Undo","undo:","z"),("Cut","cut:","x"),("Copy","copy:","c"),
-                  ("Paste","paste:","v"),("Select all","selectAll:","a")]),
-        ("Window", [("Minimize","performMiniaturize:","m"),("Close","performClose:","w")])
-    ]:
-        item = menu.addItemWithTitle_action_keyEquivalent_(label, None, "")
-        sub = ns.NSMenu.alloc().initWithTitle_(label)
-        for title, action, key in actions:
-            sub.addItemWithTitle_action_keyEquivalent_(title, action, key)
-        item.setSubmenu_(sub)
-    app.setMainMenu_(menu)
-    rect = ns.NSMakeRect(0, 0, 1180, 760)
-    mask = ns.NSWindowStyleMaskTitled | ns.NSWindowStyleMaskClosable | ns.NSWindowStyleMaskMiniaturizable | ns.NSWindowStyleMaskResizable
-    window = host.window = ns.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(rect, mask, ns.NSBackingStoreBuffered, False)
-    window.setReleasedWhenClosed_(False)
-    window.setTitle_(APP_NAME)
-    window.setMinSize_((820, 550))
-    config = WebKit.WKWebViewConfiguration.new()
-    config.userContentController().addScriptMessageHandler_name_(host, "studio")
-    view = host.view = WebKit.WKWebView.alloc().initWithFrame_configuration_(rect, config)
-    view.setAllowsLinkPreview_(False)
-    window.setContentView_(view)
-    window.center()
-    host.studio = Studio(state, engine_loop)
-    timer = ns.NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(0.032, host, "poll:", None, True)
-    # Quit runs a nested modal loop until the worker exits.
-    ns.NSRunLoop.currentRunLoop().addTimer_forMode_(timer, ns.NSModalPanelRunLoopMode)
-    view.loadFileURL_allowingReadAccessToURL_(ns.NSURL.fileURLWithPath_(str(UI / "index.html")), ns.NSURL.fileURLWithPath_(str(UI)))
-    window.makeKeyAndOrderFront_(None)
-    app.activateIgnoringOtherApps_(True)
-    app.run()
+    def run(state, engine_loop):
+        app = ns.NSApplication.sharedApplication()
+        app.setActivationPolicy_(ns.NSApplicationActivationPolicyRegular)
+        host = Host.alloc().init()
+        app.setDelegate_(host)
+        menu = ns.NSMenu.new()
+        for label, actions in [
+            ("LLMario", [("Quit LLMario", "terminate:", "q")]),
+            ("Edit", [("Undo","undo:","z"),("Cut","cut:","x"),("Copy","copy:","c"),
+                      ("Paste","paste:","v"),("Select all","selectAll:","a")]),
+            ("Window", [("Minimize","performMiniaturize:","m"),("Close","performClose:","w")])
+        ]:
+            item = menu.addItemWithTitle_action_keyEquivalent_(label, None, "")
+            sub = ns.NSMenu.alloc().initWithTitle_(label)
+            for title, action, key in actions:
+                sub.addItemWithTitle_action_keyEquivalent_(title, action, key)
+            item.setSubmenu_(sub)
+        app.setMainMenu_(menu)
+        rect = ns.NSMakeRect(0, 0, 1180, 760)
+        mask = ns.NSWindowStyleMaskTitled | ns.NSWindowStyleMaskClosable | ns.NSWindowStyleMaskMiniaturizable | ns.NSWindowStyleMaskResizable
+        window = host.window = ns.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(rect, mask, ns.NSBackingStoreBuffered, False)
+        window.setReleasedWhenClosed_(False)
+        window.setTitle_(APP_NAME)
+        window.setMinSize_((820, 550))
+        config = WebKit.WKWebViewConfiguration.new()
+        config.userContentController().addScriptMessageHandler_name_(host, "studio")
+        view = host.view = WebKit.WKWebView.alloc().initWithFrame_configuration_(rect, config)
+        view.setAllowsLinkPreview_(False)
+        window.setContentView_(view)
+        window.center()
+        host.studio = Studio(state, engine_loop)
+        timer = ns.NSTimer.scheduledTimerWithTimeInterval_target_selector_userInfo_repeats_(0.032, host, "poll:", None, True)
+        # Quit runs a nested modal loop until the worker exits.
+        ns.NSRunLoop.currentRunLoop().addTimer_forMode_(timer, ns.NSModalPanelRunLoopMode)
+        view.loadFileURL_allowingReadAccessToURL_(ns.NSURL.fileURLWithPath_(str(UI / "index.html")), ns.NSURL.fileURLWithPath_(str(UI)))
+        window.makeKeyAndOrderFront_(None)
+        app.activateIgnoringOtherApps_(True)
+        app.run()

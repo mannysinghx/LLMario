@@ -319,7 +319,8 @@ def _session(args,state,probe=None,spare=None):
         worker=spare or pc.engine_worker(getattr(args,"backend","native"))
     except OSError as error:
         raise StartupFailure(str(error)) from error
-    external=not pc.bundled(worker) or not pc.GATEWAY.exists()
+    external=not pc.bundled(worker)
+    header_only=external or not pc.GATEWAY.is_file()
     try:
         opts=portable.capabilities(worker) if external else ""
     except (OSError,ValueError,subprocess.TimeoutExpired) as error:
@@ -329,14 +330,14 @@ def _session(args,state,probe=None,spare=None):
     inventory=devices.for_launch(worker,opts if external else None,native,preference)
     retry_cpu=False
     state.mkdir(exist_ok=True,parents=True,mode=0o700)
-    store=state/("portable.json" if external else "selection.json")
+    store=state/("portable.json" if header_only else "selection.json")
     with tempfile.TemporaryDirectory(dir=state) as folder:
         work=Path(folder)
         path=args.model.resolve() if args.model else None
         if spare and path is None and not store.exists() and (state/"selection.json").is_file():
             saved=json.loads((state/"selection.json").read_text())
             path=Path((saved.get("header") or tomllib.loads(saved["registry"])["models"][0])["path"])
-        if external:
+        if header_only:
             if path is None and store.exists():path=Path(json.loads(store.read_text())["path"])
             if path is None:raise ValueError("Choose a GGUF model")
             if args.verify:raise ValueError("Full registration requires the bundled registry tool.")
@@ -442,7 +443,7 @@ def _session(args,state,probe=None,spare=None):
                 events=readiness_events(signals,output,plan)
                 spawn_start=time.monotonic()
                 try:
-                    child=subprocess.Popen(cmd,env=backend.environment(pc.gguf_env(instance),plan),stdout=output,stderr=output,start_new_session=os.name=="posix")
+                    child=subprocess.Popen(cmd,env=backend.environment(pc.gguf_env(instance),plan),stdout=output,stderr=output,start_new_session=os.name=="posix",creationflags=subprocess.CREATE_NO_WINDOW if os.name=="nt" else 0)
                 except OSError as error:
                     raise StartupFailure(str(error),Path(model["path"])) from error
                 watch=None
@@ -484,7 +485,7 @@ def _session(args,state,probe=None,spare=None):
                     if (isinstance(meter,tuning.Prefill) and plan.get("execution")=="metal-staged"
                             and 0<plan["open_seconds"]<600):
                         meter.samples["open"]=[plan["open_seconds"]]
-                    if external:
+                    if header_only:
                         store.write_text(json.dumps(dict(path=str(path))))
                     elif not reuse:remember(work,model,store)
                     try:

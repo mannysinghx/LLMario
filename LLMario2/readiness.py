@@ -18,7 +18,7 @@ def inspect(state, model_path=None, context=8192, power="auto",device="auto",low
     worker=pc.engine_worker(engine)
     if not worker.is_file() or not os.access(worker,os.X_OK):
         raise PermissionError("Worker is not executable. Extract the archive with executable permissions or set LLMARIO_LOCAL_WORKER to a trusted executable.")
-    bundled=pc.bundled(worker) and pc.GATEWAY.is_file()
+    bundled=pc.bundled(worker)
     try:
         options=portable.capabilities(worker)
     except subprocess.TimeoutExpired as error:
@@ -110,7 +110,7 @@ def exercise(args, state):
         start=time.perf_counter()
         with desktop.session(args,Path(folder)) as (endpoint,model,plan,mode,_):
             result["engine"]=plan["engine"]
-            result["kernel_policy"]=backend.kernel_policy(backend.detect(pc.bundled(endpoint.worker) and pc.GATEWAY.is_file()).target,plan["route"])
+            result["kernel_policy"]=backend.kernel_policy(backend.detect(pc.bundled(endpoint.worker)).target,plan["route"])
             for flag in ("explicit_fit", "demand_weights", "short_tail", "early_metal"):
                 result[flag] = bool(plan.get(flag))
             result["mv_layout"]=plan.get("mv_layout","standard")

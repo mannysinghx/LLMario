@@ -177,7 +177,7 @@ def scan(folder, requested=8192, policy="auto", cancel=None, *, recursive=False,
     battery = power_source.read()
     try:
         worker = portable.locate_worker(pc.WORKER)
-        device = backend.detect(worker == pc.WORKER and pc.GATEWAY.is_file())
+        device = backend.detect(pc.bundled(worker))
         warning = ""
     except (ValueError, OSError) as exc:
         device = backend.detect(False)

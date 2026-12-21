@@ -22,10 +22,13 @@ const labels = {chat:"Chat",reasoning:"Reasoning",coding:"Coding",agents:"Agents
 let seq=0, catalog=[], folder, previousFolder, storageVolume, available, monitorOpen=false, activeTask, transfer, chat, loaded, busy, pending;
 let openSettingsAfterCheck=false, setup, session="", stats="", controls={}, attachment, latestRequest=0;
 
+const windowsHost = !window.webkit?.messageHandlers?.studio;
+const windowsRequests = [];
 function native(op, data={}) {
   return new Promise((resolve,reject) => {
     const id = ++seq;
     requests.set(id,{resolve,reject});
+    if(windowsHost){windowsRequests.push([id,op,data]);return;}
     window.webkit.messageHandlers.studio.postMessage(JSON.stringify([id,op,data]));
   });
 }

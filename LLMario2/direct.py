@@ -48,7 +48,7 @@ def prepare(home,model,port,requested=8192,limit=None,mode="auto",worker=None):
     secret=home/"access"
     with os.fdopen(os.open(secret,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600),"w") as f:f.write(key+"\n")
     apple=pc.bundled(worker) and platform.system()=="Darwin" and platform.machine()=="arm64"
-    cpu=pc.LINUX and pc.bundled(worker)
+    cpu=(pc.LINUX or os.name=="nt") and pc.bundled(worker)
     headroom=plan["available_bytes"]-plan["estimated_bytes"]
     wide=apple and headroom>2048*pc.M and not plan["reduced"] and mode!="conservative"
     count=str(threads())
@@ -100,7 +100,7 @@ def apply_profile(cmd,plan,profile,external_options=None):
         if profile=="eco" and "--sleep-idle-seconds" in external_options:
             setflag("--sleep-idle-seconds",300)
         return
-    cpu=pc.LINUX
+    cpu=pc.LINUX or os.name=="nt"
     if profile=="eco":
         setflag("--sleep-idle-seconds",300)
         n=max(1,n//2) if cpu else min(n,2)
@@ -133,7 +133,7 @@ def personal_profile(cmd,plan,power,options=None):
     else:
         # Restore the four-thread lean profile for GPU-backed interactive work.
         apply_profile(cmd,plan,"lean",options)
-        if device.target=="cpu-arm":
+        if device.target in ("cpu-arm","cpu-x64"):
             n=int(cmd[cmd.index("--threads-batch")+1])
             # Keep full prompt parallelism. Leave one core for the desktop
             # during bandwidth-bound decoding on small multicore CPUs.
@@ -193,7 +193,7 @@ def select_execution(cmd,plan):
             or plan.get("fallback") or plan.get("reduced")
             or plan.get("loading") in ("mapped-compact","cpu-unpacked")):
         return
-    if plan.get("route")=="cpu" and plan.get("backend")=="cpu-arm":
+    if plan.get("route")=="cpu" and plan.get("backend") in ("cpu-arm","cpu-x64"):
         # Recheck the process budget after placement. Preserve a separate
         # prompt pool and leave one core free on larger personal hosts.
         budget=threads()
@@ -241,7 +241,7 @@ def desktop_limits(cmd, plan, model, recovery=False):
     plan["buffer_budget_bytes"] = budget
     # Automatic fitting scans the vocabulary again. Skip it only when the
     # bundled worker already has a complete placement and ample headroom.
-    layers = {("metal", "metal"): "999", ("cpu-arm", "cpu"): "0"}.get(
+    layers = {("metal", "metal"): "999", ("cpu-arm", "cpu"): "0", ("cpu-x64", "cpu"): "0"}.get(
         (plan.get("backend"), plan.get("route")))
     def pinned(flag, value):
         return cmd.count(flag) == 1 and cmd[cmd.index(flag)+1:cmd.index(flag)+2] == [value]

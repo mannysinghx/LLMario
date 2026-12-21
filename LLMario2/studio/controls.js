@@ -8,7 +8,7 @@ async function advancedControls(){
   const path=loaded;
   const p=await native("modelControls",{path});
   if(path!==loaded||busy)return;
-  const intro=el("p","muted","Saved on this Mac for "+(local.get(path)?.title||path.split("/").pop())+". Changes apply to the next request.");
+  const intro=el("p","muted","Saved on this computer for "+(local.get(path)?.title||path.split("/").pop())+". Changes apply to the next request.");
   const list=el("div","control-list"), actions=el("div","settings-actions");
   const inputs={};
   function section(label,help){

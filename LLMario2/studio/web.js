@@ -12,7 +12,7 @@ function showWebMode(){
 }
 function webSettings(){
   const provider=el("select"), key=el("input"),allow=el("input"),block=el("input"),cache=el("input");
-  for(const name of ["SearXNG","Brave","Tavily"])provider.add(new Option(name==="SearXNG"?"SearXNG · on this Mac":name,name));
+  for(const name of ["SearXNG","Brave","Tavily"])provider.add(new Option(name==="SearXNG"?"SearXNG · on this computer":name,name));
   provider.value=webConfig.provider;
   key.type="password";key.autocomplete="off";key.placeholder="Only kept until you quit";
   allow.placeholder="All public sites";block.placeholder="example.com, example.org";
@@ -33,7 +33,7 @@ function webSettings(){
   },"btn primary");
   const actions=el("div","settings-actions");
   actions.append(clear,el("div","spacer"),btn("Cancel",()=>dialog.close(),"btn ghost"),save);
-  modal("Web settings",el("p","muted","Local mode stays offline. Web Search and Auto may share your current question with search providers and contact public sites. SearXNG forwards searches to external search engines. Your model, attachments and chat history stay on this Mac."),
+  modal("Web settings",el("p","muted","Local mode stays offline. Web Search and Auto may share your current question with search providers and contact public sites. SearXNG forwards searches to external search engines. Your model, attachments and chat history stay on this computer."),
     field("Search provider",provider),secret,
     field("Only read these domains (optional)",allow),field("Never read these domains",block),
     el("p","muted small","Separate domains with commas. Filters apply to results and pages, including subdomains. Blocks take priority."),
