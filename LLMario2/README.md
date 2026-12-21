@@ -4,6 +4,23 @@
 
 LLMario2 is a separate desktop build with a local inference engine, model discovery, GGUF downloads, chat, optional web research and optional image tools. The original LLMario app and release line remain available. The Mac source build offers LLMario2 Native (default) and upstream llama.cpp in Settings. See [engine setup](QUICKSTART.md#choose-the-inference-engine) for build requirements.
 
+## Engine performance
+
+On an Apple M4 Max with 64 GB, **LLMario2 Native** generated **6.5% more tokens per second** than upstream llama.cpp on Qwen2.5 Metal. The two engines finished the Kimi CPU request about 2 ms apart.
+
+| Model and device | Engine | First text | Full reply | Visible tokens/s |
+|---|---|---:|---:|---:|
+| Qwen2.5 0.5B Q4_K_M · Metal | LLMario2 Native | 14.5 ms | 217.2 ms | **424.37** |
+| | llama.cpp | 15.0 ms | 230.9 ms | 398.47 |
+| Kimi Linear 48B-A3B Q4_K_M · CPU | LLMario2 Native | 205.6 ms | 416.2 ms | **72.75** |
+| | llama.cpp | 207.9 ms | 418.5 ms | 71.83 |
+
+Medians from ten warm requests per engine and model on December 21, 2026. Each pair used the same GGUF and prompt with zero cached prompt tokens. All 40 replies matched the expected output. The updated Mac package also passed all 16 exact-digit checks. These short tests exclude startup.
+
+[Prompts, methodology and historical Vortex results](../benchmarks/results/2026-12-21-apple-m4-max-64gb-llmario2/SUMMARY.md) · [Machine-readable metrics](../benchmarks/results/2026-12-21-apple-m4-max-64gb-llmario2/metrics.json)
+
+The engine picker is in the current Mac source build. The published Beta 1 downloads below predate that change.
+
 ## Standalone downloads
 
 | Platform | Download | SHA-256 |
@@ -29,7 +46,7 @@ Local chat runs on your computer. Web tools can send queries to external service
 
 The older Python portable ZIP requires Python 3.11 or later and includes Apple silicon and Linux ARM64 workers. It requires a separate worker on Windows.
 
-For the exact standalone build sources, see the [Mac DMG tag](https://github.com/mannysinghx/LLMario/tree/llmario2-beta-1-standalone/LLMario2) and the [Windows Native tag](https://github.com/mannysinghx/LLMario/tree/llmario2-beta-1-windows-native/LLMario2). The instructions below build the earlier ZIP packages in this directory.
+For the exact standalone build sources, see the [Mac DMG tag](https://github.com/mannysinghx/LLMario/tree/llmario2-beta-1-standalone/LLMario2) and the [Windows Native tag](https://github.com/mannysinghx/LLMario/tree/llmario2-beta-1-windows-native/LLMario2). The instructions below build ZIP packages from this checkout.
 
 This directory contains the app source, selected regression tests and native patches. The original Rust workspace builds separately. For a packaging build, verify and extract the portable release and copy its `bin/` and `linux/` directories here. These prebuilt binaries are distributed as release assets. The [native notes](native/README.md) describe engine development.
 
@@ -40,7 +57,7 @@ mkdir -p tmp dist home
 python3.13 -m pip install --target tmp/vendor PyInstaller==6.22.3
 python3.13 -m pip install --target tmp/webkit-vendor -r requirements-mac-ui.txt
 python3.13 -B -m unittest discover
-bash build-app.sh
+LLMARIO_STOCK_SERVER=/absolute/path/to/llama-server bash build-app.sh
 python3.13 -B package.py
 ```
 

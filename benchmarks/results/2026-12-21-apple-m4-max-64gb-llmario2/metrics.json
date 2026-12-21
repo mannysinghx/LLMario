@@ -1,0 +1,180 @@
+{
+  "date": "2026-12-21",
+  "hardware": "Apple M4 Max, 64 GB",
+  "context": 2048,
+  "temperature": 0,
+  "workloads": {
+    "qwen": {
+      "model": "qwen2.5-0.5b-instruct-q4_k_m.gguf",
+      "route": "metal",
+      "prompt": "Repeat this sequence exactly, with no spaces or extra words:\n1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31,32",
+      "prompt_tokens": 117,
+      "visible_tokens": 86,
+      "engines": {
+        "LLMario2 Native": {
+          "requests": 10,
+          "median": {
+            "first_s": 0.014498708304017782,
+            "total_s": 0.21720525017008185,
+            "decode_tps": 424.3714976136918
+          },
+          "total_s_range": [
+            0.20951941702514887,
+            0.22014929167926311
+          ]
+        },
+        "llama.cpp": {
+          "requests": 10,
+          "median": {
+            "first_s": 0.014993937453255057,
+            "total_s": 0.23090737429447472,
+            "decode_tps": 398.46660808642673
+          },
+          "total_s_range": [
+            0.22127145808190107,
+            0.23396691726520658
+          ]
+        },
+        "Vortex": {
+          "requests": 10,
+          "median": {
+            "first_s": 0.03031431301496923,
+            "total_s": 0.309054437559098,
+            "decode_tps": 308.89644572460406
+          },
+          "total_s_range": [
+            0.29057341581210494,
+            0.314819292165339
+          ]
+        }
+      }
+    },
+    "kimi": {
+      "model": "moonshotai_Kimi-Linear-48B-A3B-Instruct-Q4_K_M.gguf",
+      "route": "cpu",
+      "prompt": "Count from 1 to 8, separated by commas. Output only the numbers and commas.",
+      "prompt_tokens": 26,
+      "visible_tokens": 15,
+      "engines": {
+        "LLMario2 Native": {
+          "requests": 10,
+          "median": {
+            "first_s": 0.20560008333995938,
+            "total_s": 0.416164604248479,
+            "decode_tps": 72.75125790532985
+          },
+          "total_s_range": [
+            0.400001083035022,
+            0.5257725003175437
+          ]
+        },
+        "llama.cpp": {
+          "requests": 10,
+          "median": {
+            "first_s": 0.20785250002518296,
+            "total_s": 0.41846485435962677,
+            "decode_tps": 71.83443065850237
+          },
+          "total_s_range": [
+            0.402841208036989,
+            0.6112667499110103
+          ]
+        },
+        "Vortex": {
+          "requests": 10,
+          "median": {
+            "first_s": 0.6019442086108029,
+            "total_s": 1.0935395208653063,
+            "decode_tps": 30.945428642176402
+          },
+          "total_s_range": [
+            1.0676640421152115,
+            1.1574450829066336
+          ]
+        }
+      }
+    }
+  },
+  "digit_self_tests": [
+    {
+      "engine": "llama.cpp",
+      "route": "cpu",
+      "model_architecture": "kimi-linear",
+      "worker_sha256": "87e3fc318dca1fd24c9a70e4ee46ecac64f62dd1b17d1dbc69aaecc8e2cb6d7b",
+      "exact": [
+        true,
+        true
+      ]
+    },
+    {
+      "engine": "LLMario2 Native",
+      "route": "cpu",
+      "model_architecture": "kimi-linear",
+      "worker_sha256": "fd2c0ba3a3507ed7e0d6a89c5258803633c744569df3944b735a13c419324941",
+      "exact": [
+        true,
+        true
+      ]
+    },
+    {
+      "engine": "llama.cpp",
+      "route": "metal",
+      "model_architecture": "qwen2",
+      "worker_sha256": "87e3fc318dca1fd24c9a70e4ee46ecac64f62dd1b17d1dbc69aaecc8e2cb6d7b",
+      "exact": [
+        true,
+        true
+      ]
+    },
+    {
+      "engine": "LLMario2 Native",
+      "route": "metal",
+      "model_architecture": "qwen2",
+      "worker_sha256": "fd2c0ba3a3507ed7e0d6a89c5258803633c744569df3944b735a13c419324941",
+      "exact": [
+        true,
+        true
+      ]
+    },
+    {
+      "engine": "llama.cpp",
+      "route": "metal",
+      "model_architecture": "qwen2",
+      "worker_sha256": "87e3fc318dca1fd24c9a70e4ee46ecac64f62dd1b17d1dbc69aaecc8e2cb6d7b",
+      "exact": [
+        true,
+        true
+      ]
+    },
+    {
+      "engine": "LLMario2 Native",
+      "route": "metal",
+      "model_architecture": "qwen2",
+      "worker_sha256": "fd2c0ba3a3507ed7e0d6a89c5258803633c744569df3944b735a13c419324941",
+      "exact": [
+        true,
+        true
+      ]
+    },
+    {
+      "engine": "llama.cpp",
+      "route": "metal",
+      "model_architecture": "qwen2",
+      "worker_sha256": "87e3fc318dca1fd24c9a70e4ee46ecac64f62dd1b17d1dbc69aaecc8e2cb6d7b",
+      "exact": [
+        true,
+        true
+      ]
+    },
+    {
+      "engine": "LLMario2 Native",
+      "route": "metal",
+      "model_architecture": "qwen2",
+      "worker_sha256": "fd2c0ba3a3507ed7e0d6a89c5258803633c744569df3944b735a13c419324941",
+      "exact": [
+        true,
+        true
+      ]
+    }
+  ]
+}

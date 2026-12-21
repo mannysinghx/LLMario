@@ -30,6 +30,10 @@ Chat starts in **Local** mode. **Auto** and **Web Search** can send queries to a
 
 [Release notes and checksums](https://github.com/mannysinghx/LLMario/releases/tag/llmario2-beta-1) · [Beta setup and engine details](LLMario2/README.md) · [Website](https://llmario.com/#beta)
 
+### LLMario2 Native and upstream llama.cpp
+
+On an M4 Max with 64 GB, Native generated **424.37 tokens/s** on Qwen2.5 0.5B Metal versus **398.47** for upstream llama.cpp. Kimi Linear 48B-A3B CPU reply times were nearly tied at 416 ms and 418 ms. These are medians from ten warm requests per engine and model. [See the engine comparison and trial data](LLMario2/README.md#engine-performance).
+
 ### MacBook Pro benchmark
 
 LLMario2 completed a Qwen3.5 9B document lookup test **about 2× as fast as Ollama** on a MacBook Pro with an M4 Max chip. Each timed session included startup and three order lookups.
@@ -80,6 +84,7 @@ llama.cpp. Linux/CUDA paths are implemented but not yet validated on real hardwa
 ## Contents
 
 - [LLMario2 Beta 1](#llmario2-beta-1)
+- [Native and upstream llama.cpp](#llmario2-native-and-upstream-llamacpp)
 - [MacBook Pro benchmark](#macbook-pro-benchmark)
 - [Desktop app](#desktop-app)
 - [Install](#install)
