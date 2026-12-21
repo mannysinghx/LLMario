@@ -1,0 +1,143 @@
+{
+  "version": "2.3.0-beta.1",
+  "source": "626077a7e2ca495c1389c416a9bd83557ec276f5",
+  "launcher": "420f306beb96dbc5daff3615b00e6ba99cab4ee1",
+  "platform": "Linux x86_64",
+  "provider": "RunPod",
+  "gpu": "NVIDIA GeForce RTX 4090",
+  "gpu_mib": 24564,
+  "driver": "595.112.13",
+  "cpu": "AMD Ryzen Threadripper PRO 3955WX 16-Cores",
+  "threads": 6,
+  "worker": "llama.cpp b13132 CUDA 12.8",
+  "model": "Qwen3.5-27B-Q4_K_M.gguf",
+  "context": 4096,
+  "prompts": [
+    "Write a detailed 600 word guide to growing tomatoes. Explain each step and give examples.",
+    "Write a detailed 600 word guide to building a bookshelf. Explain each step and give examples.",
+    "Write a detailed 600 word guide to making bread. Explain each step and give examples."
+  ],
+  "reply_tokens": 128,
+  "source_of_measurements": "RunPod container SAMPLES lines, rounded as printed",
+  "runs": {
+    "cpu": [
+      {
+        "layers": 0,
+        "launch_s": 15.3018,
+        "samples": [
+          {
+            "prompt": 0,
+            "first_ms": 3971.831,
+            "total_ms": 45530.784,
+            "decode_tps": 3.0559
+          },
+          {
+            "prompt": 1,
+            "first_ms": 3961.128,
+            "total_ms": 44143.004,
+            "decode_tps": 3.1606
+          },
+          {
+            "prompt": 2,
+            "first_ms": 4298.827,
+            "total_ms": 47618.962,
+            "decode_tps": 2.9317
+          }
+        ]
+      },
+      {
+        "layers": 0,
+        "launch_s": 16.207,
+        "samples": [
+          {
+            "prompt": 2,
+            "first_ms": 3936.791,
+            "total_ms": 42840.752,
+            "decode_tps": 3.2644
+          },
+          {
+            "prompt": 1,
+            "first_ms": 4088.324,
+            "total_ms": 45890.087,
+            "decode_tps": 3.0381
+          },
+          {
+            "prompt": 0,
+            "first_ms": 3865.727,
+            "total_ms": 42583.235,
+            "decode_tps": 3.2802
+          }
+        ]
+      }
+    ],
+    "CUDA0": [
+      {
+        "layers": 65,
+        "launch_s": 7.315,
+        "samples": [
+          {
+            "prompt": 0,
+            "first_ms": 202.972,
+            "total_ms": 2699.738,
+            "decode_tps": 50.8658
+          },
+          {
+            "prompt": 1,
+            "first_ms": 168.735,
+            "total_ms": 2664.792,
+            "decode_tps": 50.8802
+          },
+          {
+            "prompt": 2,
+            "first_ms": 163.856,
+            "total_ms": 2662.819,
+            "decode_tps": 50.8211
+          }
+        ]
+      },
+      {
+        "layers": 65,
+        "launch_s": 7.2443,
+        "samples": [
+          {
+            "prompt": 2,
+            "first_ms": 205.082,
+            "total_ms": 2721.705,
+            "decode_tps": 50.4645
+          },
+          {
+            "prompt": 1,
+            "first_ms": 167.674,
+            "total_ms": 2663.806,
+            "decode_tps": 50.8787
+          },
+          {
+            "prompt": 0,
+            "first_ms": 164.572,
+            "total_ms": 2684.806,
+            "decode_tps": 50.3921
+          }
+        ]
+      }
+    ]
+  },
+  "summary": {
+    "cpu": {
+      "first_ms": 3966.4795,
+      "total_ms": 44836.894,
+      "decode_tps": 3.10825,
+      "launch_s": 15.7544
+    },
+    "CUDA0": {
+      "first_ms": 168.2045,
+      "total_ms": 2674.799,
+      "decode_tps": 50.84345,
+      "launch_s": 7.27965
+    }
+  },
+  "speedup": {
+    "decode": 16.35758063218853,
+    "completion": 16.76271525449202,
+    "first_text": 23.58129241488783
+  }
+}
