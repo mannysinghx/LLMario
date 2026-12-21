@@ -278,8 +278,30 @@ impl Plan<'_> {
 
     #[cfg(target_os = "macos")]
     fn on_metal(&self) -> Result<Launched> {
-        let mut backend =
-            engine_backend::metal::MetalBackend::new(self.weights.clone(), self.backend_opts)?;
+        let mut backend = engine_backend::metal::MetalBackend::with_weight_residency(
+            self.weights.clone(),
+            self.backend_opts,
+            std::env::var("VORTEX_RESIDENT_WEIGHTS").is_ok_and(|v| v == "1"),
+        )?;
+        // Explicit opt-in: SIMD matrix arithmetic changes rounding during prefill.
+        backend.set_grouped_experts(std::env::var("VORTEX_GROUPED_MOE").is_ok_and(|v| v == "1"));
+        backend.set_simd_prefill(
+            std::env::var("VORTEX_SIMD_DELTA").is_ok_and(|v| v == "1"),
+            std::env::var("VORTEX_SIMD_Q8").is_ok_and(|v| v == "1"),
+        );
+        backend.set_delta_rows(std::env::var("VORTEX_DELTA_ROWS").is_ok_and(|v| v == "1"));
+        backend.set_split_q8(std::env::var("VORTEX_SPLIT_Q8").is_ok_and(|v| v == "1"));
+        backend.set_large_q8(std::env::var("VORTEX_LARGE_Q8").is_ok_and(|v| v == "1"));
+        backend.set_paired_gate(std::env::var("VORTEX_PAIRED_GATE").is_ok_and(|v| v == "1"));
+        backend.set_narrow_q8(std::env::var("VORTEX_NARROW_Q8").is_ok_and(|v| v == "1"));
+        backend.set_token_major_attention(
+            std::env::var("VORTEX_TOKEN_MAJOR_ATTENTION").is_ok_and(|v| v == "1"),
+        );
+        backend.set_fused_experts(std::env::var("VORTEX_FUSED_MOE").is_ok_and(|v| v == "1"));
+        backend.set_prefill_tiles(
+            std::env::var("VORTEX_WIDE_Q8").is_ok_and(|v| v == "1"),
+            std::env::var("VORTEX_ADAPTIVE_MOE").is_ok_and(|v| v == "1"),
+        );
         backend.alloc_kv_pool(self.tier0_blocks as usize, self.block_bytes)?;
         let store = backend
             .kv_store()

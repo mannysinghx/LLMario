@@ -31,7 +31,11 @@
 //! the next token is chosen on the host from the shared logits buffer, by the same code as the
 //! CPU backend (so a NaN is reported the same way).
 //!
-//! # The same result whatever else is in the batch
+//! # The same result whatever else is in the batch (default mode)
+//!
+//! The optional grouped expert kernels use SIMD-group matrix accumulation
+//! for large K-quant batches. Switching between those and GEMV can change
+//! rounding. The optional SIMD prefill kernels also change rounding. See [`MetalBackend::set_grouped_experts`].
 //!
 //! A token's logits depend on its own sequence and not, in any bit, on the other rows of the
 //! batch or on how many there are. So every kernel takes its sums in an order that the token
@@ -271,12 +275,26 @@ struct GemvParams {
     bias_offset: u32,
     group_rows: u32,
     threads: u32,
-    /// The small-batch kernels only: with `indirect`, output row `t` uses the matrix at
+    /// Expert kernels: with `indirect`, output row `t` uses the matrix at
     /// `weight_offset + picks[t] * expert_stride` and input row `t / x_div`.
     expert_stride: u64,
     x_div: u32,
     indirect: u32,
 }
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SplitQ8Params {
+    weight_offset: u64,
+    cols: u32,
+    row_bytes: u32,
+    tokens: u32,
+    first: u32,
+    second: u32,
+    _pad: u32,
+}
+
+const _: () = assert!(size_of::<SplitQ8Params>() == 32);
 
 /// Whether `moe_route` can route among `experts`: a lane of its SIMD group (of `width`) holds
 /// every `width`-th expert and marks the ones taken in a 64-bit mask.
@@ -289,6 +307,32 @@ fn route_fits(experts: usize, width: usize) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FusedParams {
+    gate_offset: u64,
+    up_offset: u64,
+    gate_stride: u64,
+    up_stride: u64,
+    rows: u32,
+    cols: u32,
+    row_bytes: u32,
+    tokens: u32,
+    x_div: u32,
+    _pad: u32,
+}
+
+const _: () = assert!(size_of::<FusedParams>() == 56);
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct GroupParams {
+    experts: u32,
+    k: u32,
+    tokens: u32,
+    tile_width: u32,
 }
 
 #[repr(C)]
@@ -326,7 +370,7 @@ struct AttnParams {
     /// 1: each token attends to the positions its indexer chose (`cells` and `lens`).
     sparse: u32,
     cap: u32,
-    _pad: u32,
+    token_major: u32,
 }
 
 #[repr(C)]
@@ -378,6 +422,40 @@ const _: () = assert!(size_of::<AttnParams>() == 88);
 const _: () = assert!(size_of::<IndexParams>() == 88);
 const _: () = assert!(size_of::<KvStoreParams>() == 48);
 
+fn paired_gate_kernel(dtype: Dtype) -> Option<Kernel> {
+    match dtype {
+        Dtype::Q4_K => Some(Kernel::PairedQ4K),
+        Dtype::Q5_K => Some(Kernel::PairedQ5K),
+        _ => None,
+    }
+}
+
+fn fused_kernel(dtype: Dtype) -> Option<Kernel> {
+    match dtype {
+        Dtype::Q4_K => Some(Kernel::FusedQ4K),
+        Dtype::Q5_K => Some(Kernel::FusedQ5K),
+        Dtype::Q6_K => Some(Kernel::FusedQ6K),
+        _ => None,
+    }
+}
+
+fn grouped_kernel(dtype: Dtype, adaptive: bool) -> Option<Kernel> {
+    if adaptive {
+        return match dtype {
+            Dtype::Q4_K => Some(Kernel::AdaptiveQ4K),
+            Dtype::Q5_K => Some(Kernel::AdaptiveQ5K),
+            Dtype::Q6_K => Some(Kernel::AdaptiveQ6K),
+            _ => None,
+        };
+    }
+    match dtype {
+        Dtype::Q4_K => Some(Kernel::GroupedQ4K),
+        Dtype::Q5_K => Some(Kernel::GroupedQ5K),
+        Dtype::Q6_K => Some(Kernel::GroupedQ6K),
+        _ => None,
+    }
+}
+
 fn gemv_kernel(dtype: Dtype) -> Result<Kernel> {
     Ok(match dtype {
         Dtype::F32 => Kernel::GemvF32,
@@ -395,6 +473,28 @@ fn gemv_kernel(dtype: Dtype) -> Result<Kernel> {
             )));
         }
     })
+}
+
+// A 260x8192 projection at 511 tokens has only 40 wide groups.
+// The smaller tile provides 144 groups without splitting the reduction.
+fn narrow_projection(rows: usize, cols: usize, tokens: usize) -> bool {
+    rows <= 320 && cols >= 4096 && tokens >= 64
+}
+
+// Qwen4 combined QKV/gate and SSM output. The latter shape is
+// also used by the attention output. Both have complete 32-row tiles.
+fn large_projection(rows: usize, cols: usize, tokens: usize) -> bool {
+    tokens >= 64 && matches!((rows, cols), (12288, 2048) | (2048, 4096))
+}
+
+fn projection_grid(kernel: Kernel, rows: usize, tokens: usize) -> Grid {
+    let (threads, features, batch) = match kernel {
+        Kernel::NarrowQ8 => (128, 32, 32),
+        Kernel::LargeQ8 | Kernel::SplitQ8 => (128, 32, 64),
+        Kernel::WideQ8 => (256, 64, 64),
+        _ => (TILE_THREADS, GEMM_ROWS, GEMM_TOKENS),
+    };
+    Grid::Sized(threads, rows.div_ceil(features), tokens.div_ceil(batch), 1)
 }
 
 /// The tile kernel of the format `dtype`.
@@ -601,6 +701,7 @@ struct Buffers {
     /// shared expert's gate (one per token) and output.
     probs: Buf,
     picks: Buf,
+    expert_map: Buf,
     pick_weights: Buf,
     expert_gate: Buf,
     expert_up: Buf,
@@ -673,6 +774,7 @@ pub struct KernelTime {
 
 pub struct MetalBackend {
     // The buffers that wrap memory owned further down are declared, and so dropped, first.
+    residency: Option<gpu::WeightResidency>,
     pool_buf: Option<Buf>,
     /// The ranges of the model's files that hold matrices the kernels read, each shared as it
     /// is mapped: `(file, start, end, buffer)`. Tables read on the host, and layers never run,
@@ -680,12 +782,25 @@ pub struct MetalBackend {
     weights_bufs: Vec<(u32, usize, usize, Buf)>,
     bufs: Buffers,
     gpu: Gpu,
+    grouped: bool,
+    simd_delta: bool,
+    delta_rows: bool,
+    simd_q8: bool,
+    wide_q8: bool,
+    narrow_q8: bool,
+    large_q8: bool,
+    split_q8: bool,
+    token_major_attention: bool,
+    adaptive: bool,
+    fused: bool,
+    paired_gate: bool,
     pool: Option<SharedPool>,
     weights: Arc<ModelWeights>,
     opts: BackendOptions,
     layout: KvLayout,
     /// GPU seconds of every pass since the backend was built or the profile was last set.
     gpu_seconds: f64,
+    host_timing: bool,
     layer_vectors: Vec<LayerVectors>,
     /// What the output projection reads: the final norm, or a hyper-connection mix.
     head_vectors: ConnectVectors,
@@ -717,7 +832,22 @@ pub struct MetalBackend {
 impl MetalBackend {
     /// A backend for `weights` on the system's GPU.
     pub fn new(weights: Arc<ModelWeights>, opts: BackendOptions) -> Result<MetalBackend> {
-        MetalBackend::with_small_threadgroups(weights, opts, GEMV_THREADS)
+        Self::with_weight_residency(weights, opts, false)
+    }
+
+    /// Request early Metal residency for GPU weight spans on supported systems.
+    /// The hint can increase memory pressure and is disabled by default.
+    pub fn with_weight_residency(
+        weights: Arc<ModelWeights>,
+        opts: BackendOptions,
+        enabled: bool,
+    ) -> Result<Self> {
+        Self::build(weights, opts, GEMV_THREADS, enabled)
+    }
+
+    /// Whether Metal accepted a residency set for this backend.
+    pub fn weight_residency_requested(&self) -> bool {
+        self.residency.is_some()
     }
 
     /// As [`MetalBackend::new`], with the threadgroups of the small-batch matrix kernels held
@@ -730,6 +860,15 @@ impl MetalBackend {
         opts: BackendOptions,
         most_threads: usize,
     ) -> Result<MetalBackend> {
+        Self::build(weights, opts, most_threads, false)
+    }
+
+    fn build(
+        weights: Arc<ModelWeights>,
+        opts: BackendOptions,
+        most_threads: usize,
+        resident: bool,
+    ) -> Result<Self> {
         let cfg = weights.config();
         if let Some(what) = weights.metal_refusal() {
             return Err(EngineError::Unsupported(format!(
@@ -860,6 +999,13 @@ impl MetalBackend {
             let buf = unsafe { gpu.wrap(base, end - start)? };
             weights_bufs.push((part, start, end, buf));
         }
+        // Let Metal prepare the mapped weights while we build the remaining
+        // buffers. Host-only embedding tables stay outside this request.
+        let residency = if resident {
+            gpu.request_weights(weights_bufs.iter().map(|(_, _, _, b)| b))
+        } else {
+            None
+        };
         // An expert's matrices are read from the first expert's, at a stride: all of a layer's
         // must lie in one buffer.
         let span_of = |m: &Matrix| {
@@ -1057,6 +1203,10 @@ impl MetalBackend {
             gate: floats(t * inter)?,
             up: floats(t * inter)?,
             probs: floats((t * moe_experts).max(1))?,
+            // At most ceil(assignments/16) + experts descriptors (three words each).
+            expert_map: gpu.alloc(
+                4 * (1 + t * moe_k + 3 * ((t * moe_k).div_ceil(16) + moe_experts.min(256))),
+            )?,
             picks: gpu.alloc((t * moe_k).max(1) * 4)?,
             pick_weights: floats((t * moe_k).max(1))?,
             expert_gate: floats((t * moe_k * moe_inter).max(1))?,
@@ -1104,15 +1254,29 @@ impl MetalBackend {
         // SAFETY: a new buffer nothing else refers to; no kernel is running.
         unsafe { bufs.counters.view_mut::<u32>(2) }.fill(0);
         Ok(MetalBackend {
+            residency,
             pool_buf: None,
             weights_bufs,
             bufs,
             gpu,
+            grouped: false,
+            simd_delta: false,
+            delta_rows: false,
+            simd_q8: false,
+            wide_q8: false,
+            narrow_q8: false,
+            large_q8: false,
+            split_q8: false,
+            token_major_attention: false,
+            adaptive: false,
+            fused: false,
+            paired_gate: false,
             pool: None,
             weights,
             opts,
             layout,
             gpu_seconds: 0.0,
+            host_timing: false,
             layer_vectors,
             head_vectors,
             qwen4,
@@ -1181,6 +1345,34 @@ impl MetalBackend {
         let few = tokens <= GEMV_TOKENS;
         let kernel = if few {
             gemv_kernel(m.dtype)?
+        } else if self.simd_q8
+            && m.dtype == Dtype::Q8_0
+            && m.cols % 32 == 0
+            && self.gpu.width(Kernel::DenseSimdQ8) == 32
+            && self.gpu.max_group(Kernel::DenseSimdQ8) >= TILE_THREADS
+        {
+            if self.large_q8
+                && bias.is_none()
+                && large_projection(m.rows, m.cols, tokens)
+                && self.gpu.width(Kernel::LargeQ8) == 32
+                && self.gpu.max_group(Kernel::LargeQ8) >= TILE_THREADS
+            {
+                Kernel::LargeQ8
+            } else if self.narrow_q8
+                && narrow_projection(m.rows, m.cols, tokens)
+                && self.gpu.width(Kernel::NarrowQ8) == 32
+                && self.gpu.max_group(Kernel::NarrowQ8) >= TILE_THREADS
+            {
+                Kernel::NarrowQ8
+            } else if self.wide_q8
+                && tokens >= 64
+                && self.gpu.width(Kernel::WideQ8) == 32
+                && self.gpu.max_group(Kernel::WideQ8) >= 256
+            {
+                Kernel::WideQ8
+            } else {
+                Kernel::DenseSimdQ8
+            }
         } else {
             gemm_kernel(m.dtype)?
         };
@@ -1216,12 +1408,7 @@ impl MetalBackend {
                 1,
             )
         } else {
-            Grid::Sized(
-                TILE_THREADS,
-                m.rows.div_ceil(GEMM_ROWS),
-                tokens.div_ceil(GEMM_TOKENS),
-                1,
-            )
+            projection_grid(kernel, m.rows, tokens)
         };
         pass.run(
             kernel,
@@ -1241,7 +1428,7 @@ impl MetalBackend {
 
     /// Encodes `y[r] = E[picks[r]] . x[r / x_div]` for `rows` rows: each row a token's chosen
     /// expert, where `m` is expert 0's matrix and the experts follow it at `stride` bytes.
-    /// Always the small-batch kernels, whose sums for one row are those of a plain call.
+    /// A nonzero tile bound selects the shared expert map for supported formats.
     #[allow(clippy::too_many_arguments)]
     fn gemv_experts(
         &self,
@@ -1252,6 +1439,7 @@ impl MetalBackend {
         y: &Buf,
         rows: usize,
         x_div: usize,
+        tiles: usize,
     ) -> Result<()> {
         let (weights_buf, weight_offset) = self.weights_buf(m)?;
         let kernel = gemv_kernel(m.dtype)?;
@@ -1274,6 +1462,15 @@ impl MetalBackend {
             x_div: x_div as u32,
             indirect: 1,
         };
+        if let Some(grouped) = grouped_kernel(m.dtype, self.adaptive).filter(|_| tiles != 0) {
+            pass.run(
+                grouped,
+                &params,
+                &[(weights_buf, 0), (x, 0), (y, 0), (&self.bufs.expert_map, 0)],
+                Grid::Sized(128, m.rows.div_ceil(64), tiles, 1),
+            );
+            return Ok(());
+        }
         pass.run(
             kernel,
             &params,
@@ -1436,6 +1633,65 @@ impl MetalBackend {
     pub fn set_profile(&mut self, on: bool) {
         self.gpu.set_profiling(on);
         self.gpu_seconds = 0.0;
+    }
+
+    /// Opt in to grouped K-quant expert prefill. SIMD matrix reductions can
+    /// round differently from the default, batch-invariant reference path.
+    pub fn set_grouped_experts(&mut self, enabled: bool) {
+        self.grouped = enabled;
+    }
+
+    /// Enable Stage 8B.3 and 8B.4 independently. These use a different
+    /// reduction order during prefill, so both are disabled by default.
+    pub fn set_simd_prefill(&mut self, delta: bool, q8: bool) {
+        self.simd_delta = delta;
+        self.simd_q8 = q8;
+    }
+
+    /// Share each SIMD DeltaNet input across four state rows in prefill.
+    pub fn set_delta_rows(&mut self, enabled: bool) {
+        self.delta_rows = enabled;
+    }
+
+    /// Stage 8B.5 and 8B.6 variants of the SIMD Q8 and grouped MoE paths.
+    pub fn set_prefill_tiles(&mut self, wide_q8: bool, adaptive: bool) {
+        self.wide_q8 = wide_q8;
+        self.adaptive = adaptive;
+    }
+
+    /// Report CPU stages without serializing individual GPU kernels.
+    pub fn set_host_timing(&mut self, enabled: bool) {
+        self.host_timing = enabled;
+    }
+
+    /// Write joined Q8 QKV and gate projections directly into their consumers.
+    pub fn set_split_q8(&mut self, enabled: bool) {
+        self.split_q8 = enabled;
+    }
+
+    /// Enable 32x64 tiles for large Q8 QKV and output projections.
+    pub fn set_large_q8(&mut self, enabled: bool) {
+        self.large_q8 = enabled;
+    }
+
+    /// Enable 32x32 tiles for deep Q8 projections with few output rows.
+    pub fn set_narrow_q8(&mut self, enabled: bool) {
+        self.narrow_q8 = enabled;
+    }
+
+    /// Schedule neighboring prefill queries together to reuse KV pages.
+    pub fn set_token_major_attention(&mut self, enabled: bool) {
+        self.token_major_attention = enabled;
+    }
+
+    /// Reuse packed data across adjacent Q4_K and Q5_K gate/up sub-blocks.
+    pub fn set_paired_gate(&mut self, enabled: bool) {
+        self.paired_gate = enabled;
+    }
+
+    /// Fuse matching gate and up projections and SwiGLU in adaptive MoE prefill.
+    pub fn set_fused_experts(&mut self, enabled: bool) {
+        self.fused = enabled;
     }
 
     /// Whether the MoE block's independent calls may run together (on by default). Off, they
@@ -1662,6 +1918,35 @@ impl MetalBackend {
     ) -> Result<()> {
         let b = &self.bufs;
         match pair {
+            Pair::Joined(m)
+                if self.split_q8
+                    && self.large_q8
+                    && self.simd_q8
+                    && m.dtype == Dtype::Q8_0
+                    && large_projection(m.rows, m.cols, t)
+                    && a_width + b_width == m.rows
+                    && a_width % 32 == 0
+                    && b_width % 32 == 0
+                    && self.gpu.width(Kernel::SplitQ8) == 32
+                    && self.gpu.max_group(Kernel::SplitQ8) >= TILE_THREADS =>
+            {
+                let (weights, weight_offset) = self.weights_buf(m)?;
+                let params = SplitQ8Params {
+                    weight_offset,
+                    cols: m.cols as u32,
+                    row_bytes: m.row_bytes as u32,
+                    tokens: t as u32,
+                    first: a_width as u32,
+                    second: b_width as u32,
+                    _pad: 0,
+                };
+                pass.run(
+                    Kernel::SplitQ8,
+                    &params,
+                    &[(weights, 0), (&b.n, 0), (a, 0), (b_out, 0)],
+                    projection_grid(Kernel::SplitQ8, m.rows, t),
+                );
+            }
             Pair::Joined(m) => {
                 self.gemv(pass, m, &b.n, &b.joined, None, t)?;
                 let width = a_width + b_width;
@@ -1744,21 +2029,54 @@ impl MetalBackend {
             &[(&b.conv_out, 0)],
             Grid::Threads(2 * q.k_heads, t, 1),
         );
-        pass.run(
-            Kernel::DeltaRule,
-            &params,
-            &[
-                (&b.conv_out, 0),
-                (&b.z, 0),
-                (&b.beta, 0),
-                (&b.alpha, 0),
-                (&b.state, 0),
-                (&b.token_slot, 0),
-                (&b.vectors, 0),
-                (&b.dn_out, 0),
-            ],
-            Grid::Sized(threads, q.v_heads, 1, 1),
-        );
+        let (rule, groups) = if self.delta_rows {
+            (Kernel::DeltaRows128, 32)
+        } else {
+            (Kernel::DeltaSimd128, 128)
+        };
+        if self.simd_delta
+            && t > GEMV_TOKENS
+            && q.ssm_dim == 128
+            && self.gpu.width(rule) == 32
+            && self.gpu.width(Kernel::DeltaGate128) == 32
+        {
+            pass.run(
+                rule,
+                &params,
+                &[
+                    (&b.conv_out, 0),
+                    (&b.beta, 0),
+                    (&b.alpha, 0),
+                    (&b.state, 0),
+                    (&b.token_slot, 0),
+                    (&b.vectors, 0),
+                    (&b.dn_out, 0),
+                ],
+                Grid::Groups(groups, q.v_heads, 1),
+            );
+            pass.run(
+                Kernel::DeltaGate128,
+                &params,
+                &[(&b.z, 0), (&b.vectors, 0), (&b.dn_out, 0)],
+                Grid::Groups(q.v_heads, t, 1),
+            );
+        } else {
+            pass.run(
+                Kernel::DeltaRule,
+                &params,
+                &[
+                    (&b.conv_out, 0),
+                    (&b.z, 0),
+                    (&b.beta, 0),
+                    (&b.alpha, 0),
+                    (&b.state, 0),
+                    (&b.token_slot, 0),
+                    (&b.vectors, 0),
+                    (&b.dn_out, 0),
+                ],
+                Grid::Sized(threads, q.v_heads, 1, 1),
+            );
+        }
         self.gemv(pass, &d.out, &b.dn_out, &b.proj, None, t)
     }
 
@@ -1825,6 +2143,8 @@ impl MetalBackend {
         let hidden = cfg.hidden_size as usize;
         let streams = self.qwen4.map_or(1, |q| q.streams);
         let wide = streams * hidden;
+        let clock = || self.host_timing.then(Instant::now);
+        let start = clock();
         if let (Some(book), Some(q)) = (self.book.as_mut(), self.qwen4) {
             let len = q.slot_len;
             // SAFETY: no kernel is running, since the previous batch was waited for, and this
@@ -1838,6 +2158,7 @@ impl MetalBackend {
             unsafe { self.bufs.token_slot.view_mut::<u32>(t) }
                 .copy_from_slice(&book.token_slot()[..t]);
         }
+        let hints = clock();
         // Hint every row the gathers below read, so that their page faults overlap (the
         // rows are read only after the index copies and the embeddings' dequantising).
         self.advice.advise(
@@ -1854,6 +2175,7 @@ impl MetalBackend {
             self.advice
                 .advise(&self.weights, &p.table, rows, Table::Ngram);
         }
+        let gather = clock();
         let b = &self.bufs;
         // SAFETY: all the views below: no kernel is running, since the previous batch was
         // waited for, and each buffer has exactly one view, alive only inside this block.
@@ -1915,12 +2237,31 @@ impl MetalBackend {
             .pool_buf
             .as_ref()
             .ok_or_else(|| fault("the KV pool has not been allocated".to_owned()))?;
+        let encode = clock();
+        let mut submit = None;
         // The pool releases the temporary objects Metal makes while a command buffer is built.
         let seconds = objc2::rc::autoreleasepool(|_| -> Result<f64> {
             let pass = self.gpu.pass()?;
             self.encode(&pass, batch, pool_buf)?;
-            pass.finish()
+            submit = clock();
+            if self.host_timing {
+                pass.finish_timed(true)
+            } else {
+                pass.finish()
+            }
         })?;
+        if let (Some(begin), Some(h), Some(g), Some(e), Some(s)) =
+            (start, hints, gather, encode, submit)
+        {
+            eprintln!(
+                "host tokens={t} state_us={} hints_us={} gather_us={} encode_us={} finish_us={}",
+                (h - begin).as_micros(),
+                (g - h).as_micros(),
+                (e - g).as_micros(),
+                (s - e).as_micros(),
+                s.elapsed().as_micros()
+            );
+        }
         self.gpu_seconds += seconds;
         Ok(())
     }
@@ -2156,7 +2497,7 @@ impl MetalBackend {
                             combine_width: self.gpu.width(Kernel::AttentionCombine) as u32,
                             sparse: u32::from(sparse),
                             cap: self.index_cap as u32,
-                            _pad: 0,
+                            token_major: u32::from(self.token_major_attention && t > 1),
                         };
                         pass.run(
                             Kernel::Attention,
@@ -2171,7 +2512,11 @@ impl MetalBackend {
                                 (&b.cells, 0),
                                 (&b.lens, 0),
                             ],
-                            Grid::Groups(segs as usize, heads as usize, count),
+                            if attention.token_major != 0 {
+                                Grid::Groups(count, heads as usize, segs as usize)
+                            } else {
+                                Grid::Groups(segs as usize, heads as usize, count)
+                            },
                         );
                         pass.run(
                             Kernel::AttentionCombine,
@@ -2223,6 +2568,42 @@ impl MetalBackend {
                     };
                     let e0 = &m.experts[0];
                     let rows = t * k;
+                    let tile_width = if self.adaptive { 32 } else { 16 };
+                    let tiles = if self.grouped
+                        && t >= 32
+                        && m.experts.len() <= 256
+                        && self.gpu.max_group(Kernel::MoeGroup) >= 256
+                        && [e0.gate.dtype, e0.up.dtype, e0.down.dtype]
+                            .iter()
+                            .all(|&dt| {
+                                grouped_kernel(dt, self.adaptive).is_some_and(|g| {
+                                    self.gpu.width(g) == 32 && self.gpu.max_group(g) >= 128
+                                })
+                            }) {
+                        rows.div_ceil(tile_width) + m.experts.len()
+                    } else {
+                        0
+                    };
+                    // A mixed-format pair keeps the independent dequantizers.
+                    let gate = &e0.gate;
+                    let up = &e0.up;
+                    let paired = paired_gate_kernel(gate.dtype).filter(|&kernel| {
+                        self.paired_gate
+                            && gate.cols % 256 == 0
+                            && self.gpu.width(kernel) == 32
+                            && self.gpu.max_group(kernel) >= 128
+                    });
+                    let fusion = paired
+                        .or_else(|| fused_kernel(gate.dtype))
+                        .filter(|&kernel| {
+                            self.fused
+                                && self.adaptive
+                                && tiles > 0
+                                && (gate.dtype, gate.rows, gate.cols, gate.row_bytes)
+                                    == (up.dtype, up.rows, up.cols, up.row_bytes)
+                                && self.gpu.width(kernel) == 32
+                                && self.gpu.max_group(kernel) >= 128
+                        });
                     // The router and the shared expert read only `n`, so they run beside the
                     // routing and the chosen experts. Levels, separated by barriers:
                     pass.concurrent(|| {
@@ -2258,30 +2639,85 @@ impl MetalBackend {
                             );
                         }
                         pass.barrier();
+                        if tiles != 0 {
+                            pass.run(
+                                Kernel::MoeGroup,
+                                &GroupParams {
+                                    experts: params.experts,
+                                    k: params.k,
+                                    tokens: params.tokens,
+                                    tile_width: tile_width as u32,
+                                },
+                                &[(&b.picks, 0), (&b.expert_map, 0)],
+                                Grid::Sized(256, 1, 1, 1),
+                            );
+                            pass.barrier();
+                        }
                         // 3: the chosen experts' gate and up, and the shared expert's down.
-                        self.gemv_experts(
-                            pass,
-                            &e0.gate,
-                            strides[0],
-                            &b.n,
-                            &b.expert_gate,
-                            rows,
-                            k,
-                        )?;
-                        self.gemv_experts(pass, &e0.up, strides[1], &b.n, &b.expert_up, rows, k)?;
+                        if let Some(kernel) = fusion {
+                            let (gate_buf, gate_offset) = self.weights_buf(gate)?;
+                            let (up_buf, up_offset) = self.weights_buf(up)?;
+                            let args = FusedParams {
+                                gate_offset,
+                                up_offset,
+                                gate_stride: strides[0],
+                                up_stride: strides[1],
+                                rows: gate.rows as u32,
+                                cols: gate.cols as u32,
+                                row_bytes: gate.row_bytes as u32,
+                                tokens: rows as u32,
+                                x_div: k as u32,
+                                _pad: 0,
+                            };
+                            pass.run(
+                                kernel,
+                                &args,
+                                &[
+                                    (gate_buf, 0),
+                                    (&b.n, 0),
+                                    (&b.expert_gate, 0),
+                                    (&b.expert_map, 0),
+                                    (up_buf, 0),
+                                ],
+                                Grid::Sized(128, gate.rows.div_ceil(32), tiles, 1),
+                            );
+                        } else {
+                            self.gemv_experts(
+                                pass,
+                                &e0.gate,
+                                strides[0],
+                                &b.n,
+                                &b.expert_gate,
+                                rows,
+                                k,
+                                tiles,
+                            )?;
+                            self.gemv_experts(
+                                pass,
+                                &e0.up,
+                                strides[1],
+                                &b.n,
+                                &b.expert_up,
+                                rows,
+                                k,
+                                tiles,
+                            )?;
+                        }
                         if let Some(shared) = &m.shared {
                             self.gemv(pass, &shared.ffn.down, &b.gate, &b.shared_out, None, t)?;
                         }
                         Ok(())
                     })?;
                     // Serial again: the chosen experts' activation and down, then the combine.
-                    let count = (rows * e0.gate.rows) as u32;
-                    pass.run(
-                        Kernel::Swiglu,
-                        &count,
-                        &[(&b.expert_gate, 0), (&b.expert_up, 0)],
-                        Grid::Threads(count as usize, 1, 1),
-                    );
+                    if fusion.is_none() {
+                        let count = (rows * e0.gate.rows) as u32;
+                        pass.run(
+                            Kernel::Swiglu,
+                            &count,
+                            &[(&b.expert_gate, 0), (&b.expert_up, 0)],
+                            Grid::Threads(count as usize, 1, 1),
+                        );
+                    }
                     self.gemv_experts(
                         pass,
                         &e0.down,
@@ -2290,6 +2726,7 @@ impl MetalBackend {
                         &b.expert_out,
                         rows,
                         1,
+                        tiles,
                     )?;
                     pass.run(
                         Kernel::MoeCombine,
@@ -2474,6 +2911,7 @@ impl ComputeBackend for MetalBackend {
 
 #[cfg(test)]
 mod tests {
+    mod matmul_bench;
     use super::gpu::SHADER_SOURCE;
     use super::*;
 
@@ -2579,6 +3017,619 @@ mod tests {
             // SAFETY: the pass has finished.
             let got = unsafe { yb.view::<u32>(rows) }.to_vec();
             assert_eq!(got, want, "{cols} columns, {group_rows} rows a threadgroup");
+        }
+    }
+
+    // SAFETY for these helpers: all writes are to fresh buffers and reads
+    // happen only after pass.finish(). Compare against the original shaders.
+    fn prefill_data(gpu: &Gpu, count: usize, seed: usize) -> Buf {
+        let b = gpu.alloc(count * 4).unwrap();
+        // SAFETY: just allocated, no kernel has seen it.
+        for (i, v) in unsafe { b.view_mut::<f32>(count) }.iter_mut().enumerate() {
+            *v = (((i * 71 + i / 7 + seed) % 251) as f32 - 125.0) / 1024.0;
+        }
+        b
+    }
+
+    #[test]
+    fn token_major_attention_matches_original_across_remapped_pages() {
+        let gpu = Gpu::new().unwrap();
+        assert_eq!(gpu.width(Kernel::Attention), 32);
+        let words = |v: &[u32]| {
+            let b = gpu.alloc(v.len() * 4).unwrap();
+            // SAFETY: fresh buffer with exactly v.len() words.
+            unsafe { b.view_mut::<u32>(v.len()) }.copy_from_slice(v);
+            b
+        };
+        // A full segment followed by one value, a full page or a partial second page.
+        let positions = words(&[64, 79, 86]);
+        let offsets = words(&[0; 3]);
+        let table = words(&[3, 1, 5, 0, 4, 2]);
+        let q = prefill_data(&gpu, 3 * 4 * 256, 17);
+        let pool = gpu.alloc(6 * 32768).unwrap();
+        // SAFETY: fresh buffer. Populate both K and V with finite FP16 values.
+        for (i, x) in unsafe { pool.view_mut::<u16>(6 * 16384) }
+            .iter_mut()
+            .enumerate()
+        {
+            *x = 0x3000 + ((i * 71 + i / 7) % 2047) as u16;
+        }
+        let run = |token_major| {
+            let p = AttnParams {
+                slot_bytes: 32768,
+                key_base: 0,
+                value_base: 16384,
+                token_bytes: 1024,
+                heads: 4,
+                kv_heads: 2,
+                head_dim: 256,
+                block_tokens: 16,
+                f16: 1,
+                width: 32,
+                tokens: 3,
+                scale: 0.0625,
+                first_token: 0,
+                segs: 2,
+                combine_threads: 256,
+                combine_width: 32,
+                sparse: 0,
+                cap: 0,
+                token_major,
+            };
+            let count = 3 * 4 * 2 * 258;
+            let out = prefill_data(&gpu, count, 0);
+            let pass = gpu.pass().unwrap();
+            pass.run(
+                Kernel::Attention,
+                &p,
+                &[
+                    (&q, 0),
+                    (&out, 0),
+                    (&pool, 0),
+                    (&positions, 0),
+                    (&offsets, 0),
+                    (&table, 0),
+                    (&table, 0),
+                    (&table, 0),
+                ],
+                if token_major != 0 {
+                    Grid::Groups(3, 4, 2)
+                } else {
+                    Grid::Groups(2, 4, 3)
+                },
+            );
+            pass.finish().unwrap();
+            // SAFETY: completed pass, all segments valid.
+            unsafe { out.view::<u32>(count) }.to_vec()
+        };
+        let expected = run(0);
+        for (i, (a, b)) in expected.iter().zip(run(1)).enumerate() {
+            assert_eq!(*a, b, "partial word {i}");
+        }
+    }
+
+    #[test]
+    fn simd_delta_matches_outputs_and_revisited_slots() {
+        let gpu = Gpu::new().unwrap();
+        let (t, heads, channels) = (39usize, 4usize, 1024usize);
+        let slot_len = 128 * 128 * heads + 32;
+        let conv = prefill_data(&gpu, t * channels, 13);
+        let beta = prefill_data(&gpu, t * heads, 10);
+        let alpha = prefill_data(&gpu, t * heads, 3);
+        let z = prefill_data(&gpu, t * heads * 128, 42);
+        let vectors = prefill_data(&gpu, 136, 7);
+        let slots = gpu.alloc(t * 4).unwrap();
+        // SAFETY: fresh, no GPU work submitted. Slot 2 is a canary.
+        for (i, slot) in unsafe { slots.view_mut::<u32>(t) }.iter_mut().enumerate() {
+            *slot = u32::from(i % 9 < 3);
+        }
+        let p = DeltaParams {
+            k_heads: 2,
+            v_heads: heads as u32,
+            head_dim: 128,
+            taps: 0,
+            channels: channels as u32,
+            tokens: t as u32,
+            slot_len: slot_len as u32,
+            layer_base: 16,
+            conv_len: 16,
+            conv_offset: 0,
+            dt_offset: 0,
+            a_offset: 4,
+            norm_offset: 8,
+            eps: 1e-6,
+            groups: 4,
+            _pad: 0,
+        };
+        let run = |variant| {
+            let state = prefill_data(&gpu, slot_len * 3, 22);
+            let out = prefill_data(&gpu, t * heads * 128, 99);
+            let pass = gpu.pass().unwrap();
+            if let Some((kernel, groups)) = variant {
+                pass.run(
+                    kernel,
+                    &p,
+                    &[
+                        (&conv, 0),
+                        (&beta, 0),
+                        (&alpha, 0),
+                        (&state, 0),
+                        (&slots, 0),
+                        (&vectors, 0),
+                        (&out, 0),
+                    ],
+                    Grid::Groups(groups, heads, 1),
+                );
+                pass.run(
+                    Kernel::DeltaGate128,
+                    &p,
+                    &[(&z, 0), (&vectors, 0), (&out, 0)],
+                    Grid::Groups(heads, t, 1),
+                );
+            } else {
+                pass.run(
+                    Kernel::DeltaRule,
+                    &p,
+                    &[
+                        (&conv, 0),
+                        (&z, 0),
+                        (&beta, 0),
+                        (&alpha, 0),
+                        (&state, 0),
+                        (&slots, 0),
+                        (&vectors, 0),
+                        (&out, 0),
+                    ],
+                    Grid::Sized(128, heads, 1, 1),
+                );
+            }
+            pass.finish().unwrap();
+            (out, state)
+        };
+        let (want, old_state) = run(None);
+        for variant in [(Kernel::DeltaSimd128, 128), (Kernel::DeltaRows128, 32)] {
+            let (got, state) = run(Some(variant));
+            for (expected, actual, count) in [
+                (&want, &got, t * heads * 128),
+                (&old_state, &state, slot_len * 3),
+            ] {
+                // SAFETY: both passes finished and no view writes to the buffers.
+                let (x, y) = unsafe { (expected.view::<f32>(count), actual.view::<f32>(count)) };
+                for (i, (&a, &b)) in x.iter().zip(y).enumerate() {
+                    assert!(
+                        (a - b).abs() < 1e-5 * (1.0 + a.abs()),
+                        "index {i}: {a} vs {b}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn dense_q8_simd_matches_reference_on_partial_tiles_with_bias() {
+        let gpu = Gpu::new().unwrap();
+        let (rows, cols, tokens) = (71usize, 96usize, 77usize);
+        let stride = cols / 32 * 34;
+        let bytes = 16 + stride * rows;
+        let w = gpu.alloc(bytes).unwrap();
+        // SAFETY: fresh buffer. Use half scales 0.5 and 1 for exact binary sums.
+        for (i, blk) in unsafe { w.view_mut::<u8>(bytes) }[16..]
+            .chunks_exact_mut(34)
+            .enumerate()
+        {
+            blk[..2].copy_from_slice(&[0, if i % 2 == 0 { 56 } else { 60 }]);
+            for (j, v) in blk[2..].iter_mut().enumerate() {
+                *v = (i * 51 + j * 73 + i * j) as u8;
+            }
+        }
+        let x = prefill_data(&gpu, tokens * cols, 31);
+        let vectors = prefill_data(&gpu, rows + 4, 24);
+        for has_bias in [0, 1] {
+            let params = GemvParams {
+                weight_offset: 16,
+                rows: rows as u32,
+                cols: cols as u32,
+                row_bytes: stride as u32,
+                tokens: tokens as u32,
+                has_bias,
+                bias_offset: 4,
+                group_rows: 64,
+                threads: 128,
+                expert_stride: 0,
+                x_div: 1,
+                indirect: 0,
+            };
+            let eval = |kernel| {
+                let out = prefill_data(&gpu, rows * tokens, 0);
+                let pass = gpu.pass().unwrap();
+                pass.run(
+                    kernel,
+                    &params,
+                    &[(&w, 0), (&x, 0), (&out, 0), (&vectors, 0)],
+                    projection_grid(kernel, rows, tokens),
+                );
+                pass.finish().unwrap();
+                // SAFETY: the pass is complete.
+                unsafe { out.view::<f32>(rows * tokens) }.to_vec()
+            };
+            let expected = eval(Kernel::GemmQ8_0);
+            for which in [Kernel::DenseSimdQ8, Kernel::WideQ8, Kernel::NarrowQ8] {
+                let actual = eval(which);
+                for (i, (a, b)) in expected.iter().zip(actual).enumerate() {
+                    assert_eq!(*a, b, "{which:?} index {i}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn large_q8_matches_wide_on_every_simd_tail() {
+        assert!(large_projection(12288, 2048, 511));
+        assert!(large_projection(2048, 4096, 463));
+        assert!(!large_projection(2048, 4096, 1));
+        assert!(!large_projection(2047, 4096, 511));
+        let gpu = Gpu::new().unwrap();
+        let rows = 96usize;
+        let cols = 160usize;
+        let stride = cols / 32 * 34;
+        let len = rows * stride + 16;
+        let weights = gpu.alloc(len).unwrap();
+        // SAFETY: the buffer is new and not yet bound to a GPU pass.
+        for (i, b) in unsafe { weights.view_mut::<u8>(len) }[16..]
+            .chunks_exact_mut(34)
+            .enumerate()
+        {
+            b[..2].copy_from_slice(&[i as u8, 40 + (i % 10) as u8]);
+            for (j, v) in b[2..].iter_mut().enumerate() {
+                *v = (i * 73 + j * 31 + i * j) as u8;
+            }
+        }
+        let x = prefill_data(&gpu, 128 * cols, 17);
+        for tokens in [64usize, 65, 79, 80, 81, 95, 96, 97, 111, 112, 113, 127, 128] {
+            let p = GemvParams {
+                weight_offset: 16,
+                rows: rows as u32,
+                cols: cols as u32,
+                row_bytes: stride as u32,
+                tokens: tokens as u32,
+                has_bias: 0,
+                bias_offset: 0,
+                group_rows: 64,
+                threads: 128,
+                expert_stride: 0,
+                x_div: 1,
+                indirect: 0,
+            };
+            let run = |kernel| {
+                let out = prefill_data(&gpu, 128 * rows, 9);
+                let pass = gpu.pass().unwrap();
+                pass.run(
+                    kernel,
+                    &p,
+                    &[(&weights, 0), (&x, 0), (&out, 0), (&x, 0)],
+                    projection_grid(kernel, rows, tokens),
+                );
+                pass.finish().unwrap();
+                // SAFETY: the pass finished. Include padding to detect excess stores.
+                unsafe { out.view::<u32>(128 * rows) }.to_vec()
+            };
+            let joined = run(Kernel::LargeQ8);
+            assert!(run(Kernel::WideQ8) == joined, "tokens={tokens}");
+            for first in [32, 64] {
+                let second = rows - first;
+                let a = gpu.alloc(129 * first * 4).unwrap();
+                let b = gpu.alloc(129 * second * 4).unwrap();
+                let params = SplitQ8Params {
+                    weight_offset: p.weight_offset,
+                    cols: p.cols,
+                    row_bytes: p.row_bytes,
+                    tokens: p.tokens,
+                    first: first as u32,
+                    second: second as u32,
+                    _pad: 0,
+                };
+                let pass = gpu.pass().unwrap();
+                pass.run(
+                    Kernel::SplitQ8,
+                    &params,
+                    &[(&weights, 0), (&x, 0), (&a, 0), (&b, 0)],
+                    projection_grid(Kernel::SplitQ8, rows, tokens),
+                );
+                pass.finish().unwrap();
+                for (buf, width, offset) in [(&a, first, 0), (&b, second, first)] {
+                    // SAFETY: the GPU has completed and each allocation has 129 rows.
+                    let bits = unsafe { buf.view::<u32>(129 * width) };
+                    for t in 0..tokens {
+                        let start = t * rows + offset;
+                        assert_eq!(
+                            &bits[t * width..(t + 1) * width],
+                            &joined[start..start + width]
+                        );
+                    }
+                    assert!(bits[tokens * width..].iter().all(|&x| x == 0));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn grouped_experts_preserve_assignment_order_and_partial_tiles() {
+        let gpu = Gpu::new().unwrap();
+        // A hot expert, an empty expert, a singleton, and a partial output tile.
+        // Two K blocks per weight row exercise offsets across superblocks.
+        let (tokens, k, experts, rows, cols) = (137usize, 2usize, 5usize, 67usize, 512usize);
+        let n = k * tokens;
+        let tiles = n.div_ceil(16) + experts;
+        let picks = gpu.alloc(n * 4).unwrap();
+        let map = gpu.alloc((1 + n + tiles * 3) * 4).unwrap();
+        let vectors = gpu.alloc(4).unwrap();
+        let x = gpu.alloc(n * cols * 4).unwrap();
+        let reference = gpu.alloc(n * rows * 4).unwrap();
+        let actual = gpu.alloc(n * rows * 4).unwrap();
+        // SAFETY: fresh buffers with no GPU access.
+        unsafe {
+            for (i, p) in picks.view_mut::<u32>(n).iter_mut().enumerate() {
+                *p = if i % 2 == 0 {
+                    4
+                } else if i == 1 {
+                    1
+                } else {
+                    (i % 3).min(1) as u32 * 2
+                };
+            }
+            for (i, a) in x.view_mut::<f32>(n * cols).iter_mut().enumerate() {
+                *a = (i % 7) as f32 - 3.0;
+            }
+        }
+        for adaptive in [false, true] {
+            let width = if adaptive { 32 } else { 16 };
+            let route = GroupParams {
+                experts: experts as u32,
+                k: k as u32,
+                tokens: tokens as u32,
+                tile_width: width,
+            };
+            let pass = gpu.pass().unwrap();
+            pass.run(
+                Kernel::MoeGroup,
+                &route,
+                &[(&picks, 0), (&map, 0)],
+                Grid::Sized(256, 1, 1, 1),
+            );
+            pass.finish().unwrap();
+            // SAFETY: the grouping pass has completed.
+            let index = unsafe { map.view::<u32>(1 + n + tiles * 3) };
+            let mut ids = index[1..=n].to_vec();
+            ids.sort_unstable();
+            assert_eq!(ids, (0..n as u32).collect::<Vec<_>>());
+            let mut next = 0;
+            for tile in index[1 + n..][..index[0] as usize * 3].chunks_exact(3) {
+                assert_eq!(tile[1] as usize, next);
+                assert!((1..=width).contains(&tile[2]));
+                next += tile[2] as usize;
+            }
+            assert_eq!(next, n);
+            for (dtype, block) in [
+                (Dtype::Q4_K, 144usize),
+                (Dtype::Q5_K, 176),
+                (Dtype::Q6_K, 210),
+            ] {
+                let row_bytes = 2 * block;
+                let stride = rows * row_bytes;
+                let bytes = experts * stride + 16;
+                let w = gpu.alloc(bytes).unwrap();
+                // Integer inputs and unit scales keep all partial sums exactly representable.
+                // SAFETY: fresh buffer, no GPU access.
+                unsafe {
+                    for (i, b) in w.view_mut::<u8>(bytes)[16..]
+                        .chunks_exact_mut(block)
+                        .enumerate()
+                    {
+                        for (j, v) in b.iter_mut().enumerate() {
+                            *v = (i * 31 + j * 17 + i * j) as u8;
+                        }
+                        if block == 210 {
+                            b[208..].copy_from_slice(&[0, 60]);
+                        } else {
+                            b[..4].copy_from_slice(&[0, 60, 0, 60]);
+                        }
+                    }
+                }
+                let kernel = gemv_kernel(dtype).unwrap();
+                let (gr, threads) = gemv_shape(
+                    cols,
+                    gpu.width(kernel),
+                    gpu.max_group(kernel).min(GEMV_THREADS),
+                );
+                for div in [1, k] {
+                    let params = GemvParams {
+                        weight_offset: 16,
+                        rows: rows as u32,
+                        cols: cols as u32,
+                        row_bytes: row_bytes as u32,
+                        tokens: n as u32,
+                        has_bias: 0,
+                        bias_offset: 0,
+                        group_rows: gr as u32,
+                        threads: threads as u32,
+                        expert_stride: stride as u64,
+                        x_div: div as u32,
+                        indirect: 1,
+                    };
+                    // SAFETY: all preceding passes have completed.
+                    unsafe { actual.view_mut::<f32>(rows * n) }.fill(f32::NAN);
+                    let pass = gpu.pass().unwrap();
+                    pass.run(
+                        kernel,
+                        &params,
+                        &[
+                            (&w, 0),
+                            (&x, 0),
+                            (&reference, 0),
+                            (&vectors, 0),
+                            (&picks, 0),
+                        ],
+                        Grid::Shared(
+                            threads,
+                            gemv_shared_bytes(gr, cols),
+                            rows.div_ceil(gr),
+                            n,
+                            1,
+                        ),
+                    );
+                    pass.run(
+                        grouped_kernel(dtype, adaptive).unwrap(),
+                        &params,
+                        &[(&w, 0), (&x, 0), (&actual, 0), (&map, 0)],
+                        Grid::Sized(128, rows.div_ceil(64), tiles, 1),
+                    );
+                    pass.finish().unwrap();
+                    // SAFETY: both matrix kernels have finished.
+                    let (want, got) = unsafe {
+                        (
+                            reference.view::<f32>(rows * n),
+                            actual.view::<f32>(rows * n),
+                        )
+                    };
+                    for (i, (a, b)) in want.iter().zip(got).enumerate() {
+                        assert_eq!(a, b, "{dtype:?} divisor {div} element {i}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn fused_moe_matches_separate_projections_and_swiglu() {
+        let gpu = Gpu::new().unwrap();
+        // Two full and one partial fused tile in the feature dimension.
+        // Scatter a hot expert, three tails and an empty expert across tokens.
+        let (rows, cols, experts, k) = (67usize, 512usize, 5usize, 2usize);
+        let counts = [51usize, 29, 13, 1, 0];
+        let n = counts.iter().sum::<usize>();
+        let tiles = n.div_ceil(32) + experts;
+        let picks = gpu.alloc(n * 4).unwrap();
+        let map = gpu.alloc((1 + n + 3 * tiles) * 4).unwrap();
+        let x = prefill_data(&gpu, n / k * cols, 42);
+        let outputs = || gpu.alloc(n * rows * 4).unwrap();
+        let (gate, up, fused) = (outputs(), outputs(), outputs());
+        // SAFETY: no GPU work has started. 17 is coprime to 94.
+        let ids = unsafe { picks.view_mut::<u32>(n) };
+        let mut i = 0;
+        for (expert, count) in counts.into_iter().enumerate() {
+            for _ in 0..count {
+                ids[(17 * i) % n] = expert as u32;
+                i += 1;
+            }
+        }
+        let pass = gpu.pass().unwrap();
+        pass.run(
+            Kernel::MoeGroup,
+            &GroupParams {
+                experts: experts as u32,
+                k: k as u32,
+                tokens: (n / k) as u32,
+                tile_width: 32,
+            },
+            &[(&picks, 0), (&map, 0)],
+            Grid::Sized(256, 1, 1, 1),
+        );
+        pass.finish().unwrap();
+        for (dtype, block) in [
+            (Dtype::Q4_K, 144usize),
+            (Dtype::Q5_K, 176),
+            (Dtype::Q6_K, 210),
+        ] {
+            let row_bytes = 2 * block;
+            let matrix = rows * row_bytes;
+            // Independent offsets and padding catch accidentally reused gate addressing.
+            let weights = |offset: usize, stride: usize, seed: usize| {
+                let size = offset + stride * experts;
+                let weights = gpu.alloc(size).unwrap();
+                // SAFETY: new buffer, not shared with any pass.
+                let bytes = unsafe { weights.view_mut::<u8>(size) };
+                bytes.fill(0);
+                for e in 0..experts {
+                    let start = offset + e * stride;
+                    for (r, b) in bytes[start..start + matrix]
+                        .chunks_exact_mut(block)
+                        .enumerate()
+                    {
+                        for (j, v) in b.iter_mut().enumerate() {
+                            *v = (seed * (j + 1) + 13 * e + r * 19 + r * j) as u8;
+                        }
+                        if block == 210 {
+                            b[208..].copy_from_slice(&[0, 12]);
+                        } else {
+                            b[..4].copy_from_slice(&[0, 16, 0, 14]);
+                        }
+                    }
+                }
+                weights
+            };
+            let g = weights(16, matrix, 11);
+            let u = weights(32, matrix + 16, 107);
+            for kernel in fused_kernel(dtype)
+                .into_iter()
+                .chain(paired_gate_kernel(dtype))
+            {
+                // SAFETY: previous passes completed. Missing output writes must fail.
+                unsafe { fused.view_mut::<f32>(rows * n) }.fill(f32::NAN);
+                let pass = gpu.pass().unwrap();
+                for (w, y, off, stride) in [(&g, &gate, 16, matrix), (&u, &up, 32, matrix + 16)] {
+                    let p = GemvParams {
+                        weight_offset: off,
+                        rows: rows as u32,
+                        cols: cols as u32,
+                        row_bytes: row_bytes as u32,
+                        tokens: n as u32,
+                        has_bias: 0,
+                        bias_offset: 0,
+                        group_rows: 64,
+                        threads: 128,
+                        expert_stride: stride as u64,
+                        x_div: k as u32,
+                        indirect: 1,
+                    };
+                    pass.run(
+                        grouped_kernel(dtype, true).unwrap(),
+                        &p,
+                        &[(w, 0), (&x, 0), (y, 0), (&map, 0)],
+                        Grid::Sized(128, rows.div_ceil(64), tiles, 1),
+                    );
+                }
+                pass.run(
+                    Kernel::Swiglu,
+                    &((n * rows) as u32),
+                    &[(&gate, 0), (&up, 0)],
+                    Grid::Threads(n * rows, 1, 1),
+                );
+                let p = FusedParams {
+                    gate_offset: 16,
+                    up_offset: 32,
+                    gate_stride: matrix as u64,
+                    up_stride: (matrix + 16) as u64,
+                    rows: rows as u32,
+                    cols: cols as u32,
+                    row_bytes: row_bytes as u32,
+                    tokens: n as u32,
+                    x_div: k as u32,
+                    _pad: 0,
+                };
+                pass.run(
+                    kernel,
+                    &p,
+                    &[(&g, 0), (&x, 0), (&fused, 0), (&map, 0), (&u, 0)],
+                    Grid::Sized(128, rows.div_ceil(32), tiles, 1),
+                );
+                pass.finish().unwrap();
+                // SAFETY: all buffer writes are complete.
+                let (a, b) = unsafe { (gate.view::<f32>(n * rows), fused.view::<f32>(n * rows)) };
+                assert!(a.iter().any(|v| v.abs() > 0.01));
+                for (j, (x, y)) in a.iter().zip(b).enumerate() {
+                    assert_eq!(x, y, "{kernel:?} element {j}");
+                }
+            }
         }
     }
 

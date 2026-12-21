@@ -11,7 +11,8 @@ use objc2_metal::{
     MTLBarrierScope, MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
     MTLCommandQueue, MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
     MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType, MTLGPUFamily, MTLHazardTrackingMode,
-    MTLLanguageVersion, MTLLibrary, MTLResource, MTLResourceOptions, MTLSize,
+    MTLLanguageVersion, MTLLibrary, MTLResidencySet, MTLResidencySetDescriptor, MTLResource,
+    MTLResourceOptions, MTLSize,
 };
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
@@ -66,9 +67,29 @@ pub(super) enum Kernel {
     GemmQ4K,
     GemmQ5K,
     GemmQ6K,
+    MoeGroup,
+    GroupedQ4K,
+    GroupedQ5K,
+    GroupedQ6K,
+    DeltaSimd128,
+    DeltaRows128,
+    DeltaGate128,
+    DenseSimdQ8,
+    WideQ8,
+    NarrowQ8,
+    LargeQ8,
+    SplitQ8,
+    AdaptiveQ4K,
+    AdaptiveQ5K,
+    AdaptiveQ6K,
+    FusedQ4K,
+    FusedQ5K,
+    FusedQ6K,
+    PairedQ4K,
+    PairedQ5K,
 }
 
-pub(super) const KERNEL_NAMES: [&str; 42] = [
+pub(super) const KERNEL_NAMES: [&str; 62] = [
     "fused_rmsnorm_residual",
     "rope_inplace",
     "kv_store",
@@ -111,6 +132,26 @@ pub(super) const KERNEL_NAMES: [&str; 42] = [
     "fused_dequant_gemm_q4_k",
     "fused_dequant_gemm_q5_k",
     "fused_dequant_gemm_q6_k",
+    "moe_group",
+    "grouped_q4_k",
+    "grouped_q5_k",
+    "grouped_q6_k",
+    "delta_simd128",
+    "delta_rows128",
+    "delta_gate128",
+    "dense_simd_q8_0",
+    "wide_q8",
+    "narrow_q8",
+    "large_q8",
+    "split_q8",
+    "adaptive_q4_k",
+    "adaptive_q5_k",
+    "adaptive_q6_k",
+    "fused_q4_k",
+    "fused_q5_k",
+    "fused_q6_k",
+    "paired_q4_k",
+    "paired_q5_k",
 ];
 
 /// Threads in a threadgroup of the tile kernels (`GEMM_THREADS` in the shaders).
@@ -127,7 +168,10 @@ pub(super) const SHADER_SOURCE: &str = concat!(
     include_str!("../../../../shaders/metal/paged_attention.metal"),
     include_str!("../../../../shaders/metal/misc.metal"),
     include_str!("../../../../shaders/metal/moe.metal"),
+    include_str!("../../../../shaders/metal/grouped_moe.metal"),
     include_str!("../../../../shaders/metal/qwen4.metal"),
+    include_str!("../../../../shaders/metal/prefill.metal"),
+    include_str!("../../../../shaders/metal/tuned_prefill.metal"),
     include_str!("../../../../shaders/metal/sparse.metal"),
 );
 
@@ -440,6 +484,49 @@ fn tracked(raw: &ProtocolObject<dyn MTLBuffer>, len: usize) -> Result<()> {
     Ok(())
 }
 
+/// Holds the request until the backend is dropped, before releasing the
+/// mapped buffers. Metal still tracks all resource dependencies normally.
+pub(super) struct WeightResidency(Retained<ProtocolObject<dyn MTLResidencySet>>);
+
+// SAFETY: only construction and exclusive destruction call into the set.
+// The buffers it references remain owned by the backend throughout.
+unsafe impl Send for WeightResidency {}
+// SAFETY: there are no methods on a shared reference to the set.
+unsafe impl Sync for WeightResidency {}
+
+impl Drop for WeightResidency {
+    fn drop(&mut self) {
+        self.0.endResidency();
+        self.0.removeAllAllocations();
+        self.0.commit();
+    }
+}
+
+impl Gpu {
+    pub(super) fn request_weights<'a>(
+        &self,
+        buffers: impl Iterator<Item = &'a Buf>,
+    ) -> Option<WeightResidency> {
+        if !objc2::available!(macos = 15.0) {
+            return None;
+        }
+        let descriptor = MTLResidencySetDescriptor::new();
+        let set = match self.device.newResidencySetWithDescriptor_error(&descriptor) {
+            Ok(set) => set,
+            Err(e) => {
+                tracing::warn!(error = %describe(&e), "Metal declined weight residency");
+                return None;
+            }
+        };
+        for buf in buffers {
+            set.addAllocation(ProtocolObject::from_ref(&*buf.raw));
+        }
+        set.commit();
+        set.requestResidency();
+        Some(WeightResidency(set))
+    }
+}
+
 /// A buffer the host and the GPU both address.
 pub(super) struct Buf {
     raw: Retained<ProtocolObject<dyn MTLBuffer>>,
@@ -536,6 +623,11 @@ impl Kernel {
             Swiglu => Some(0b1),
             // probs too: the softmax is done in place (moe.metal).
             MoeRoute => Some(0b111),
+            MoeGroup => Some(0b10),
+            SplitQ8 => Some(0b1100),
+            GroupedQ4K | GroupedQ5K | GroupedQ6K | DenseSimdQ8 | WideQ8 | NarrowQ8 | LargeQ8
+            | AdaptiveQ4K | AdaptiveQ5K | AdaptiveQ6K | FusedQ4K | FusedQ5K | FusedQ6K
+            | PairedQ4K | PairedQ5K => Some(0b100),
             // The gates (moe.metal).
             MoeSharedGate => Some(0b100),
             _ => None,
@@ -614,9 +706,12 @@ pub(super) struct Pass<'a> {
 fn submit(
     commands: &ProtocolObject<dyn MTLCommandBuffer>,
     encoder: &ProtocolObject<dyn MTLComputeCommandEncoder>,
+    timing: bool,
 ) -> Result<f64> {
+    let start = timing.then(std::time::Instant::now);
     encoder.endEncoding();
     commands.commit();
+    let committed = timing.then(std::time::Instant::now);
     commands.waitUntilCompleted();
     if commands.status() == MTLCommandBufferStatus::Error {
         let reason = commands
@@ -625,7 +720,16 @@ fn submit(
             .unwrap_or_else(|| "no description".into());
         return Err(fault(format!("the GPU reported an error: {reason}")));
     }
-    Ok(commands.GPUEndTime() - commands.GPUStartTime())
+    let gpu = commands.GPUEndTime() - commands.GPUStartTime();
+    if let (Some(begin), Some(sent)) = (start, committed) {
+        eprintln!(
+            "submit commit_us={} wait_us={} gpu_us={:.3}",
+            (sent - begin).as_micros(),
+            sent.elapsed().as_micros(),
+            gpu * 1e6
+        );
+    }
+    Ok(gpu)
 }
 
 impl Pass<'_> {
@@ -749,7 +853,7 @@ impl Pass<'_> {
         };
         let old_commands = self.commands.replace(commands);
         let old_encoder = self.encoder.replace(encoder);
-        match submit(&old_commands, &old_encoder) {
+        match submit(&old_commands, &old_encoder, false) {
             Ok(seconds) => {
                 let mut table = self.gpu.profile.lock().unwrap_or_else(|e| e.into_inner());
                 let row = &mut table[kernel as usize];
@@ -893,6 +997,10 @@ impl Pass<'_> {
     /// Submits the calls and waits for them. Returns the seconds the GPU spent (in the profile
     /// mode, on the last, empty, command buffer only: the calls' times are in the profile).
     pub(super) fn finish(self) -> Result<f64> {
+        self.finish_timed(false)
+    }
+
+    pub(super) fn finish_timed(self, timing: bool) -> Result<f64> {
         if self.broken.get() {
             // The encoder is ended already and the command buffer is never committed.
             return Err(self
@@ -900,7 +1008,7 @@ impl Pass<'_> {
                 .into_inner()
                 .unwrap_or_else(|| fault("an encoder switch failed".into())));
         }
-        let seconds = submit(&self.commands.borrow(), &self.encoder.borrow());
+        let seconds = submit(&self.commands.borrow(), &self.encoder.borrow(), timing);
         match self.fault.into_inner() {
             Some(e) => Err(e),
             None => seconds,
@@ -912,6 +1020,22 @@ impl Pass<'_> {
 mod tests {
     use super::*;
     use crate::f16::{f16_to_f32, f32_to_f16};
+
+    #[test]
+    fn weight_residency_can_be_released_and_requested_again() {
+        let gpu = Gpu::new().unwrap();
+        let a = gpu.alloc(16384).unwrap();
+        let b = gpu.alloc(32768).unwrap();
+        for _ in 0..2 {
+            let request = gpu.request_weights([&a, &b].into_iter());
+            if !objc2::available!(macos = 15.0) {
+                assert!(request.is_none());
+            }
+            if let Some(request) = request {
+                assert_eq!(request.0.allocationCount(), 2);
+            }
+        }
+    }
 
     #[test]
     fn a_kernel_that_does_not_compile_is_an_error_naming_the_compiler_log() {
@@ -1032,6 +1156,12 @@ mod tests {
             signature("#define GEMV_KERNEL(")
         } else if SHADER_SOURCE.contains(&format!("GEMM_KERNEL({name},")) {
             signature("#define GEMM_KERNEL(")
+        } else if SHADER_SOURCE.contains(&format!("GROUPED_KERNEL({name},")) {
+            signature("#define GROUPED_KERNEL(")
+        } else if SHADER_SOURCE.contains(&format!("ADAPTIVE_KERNEL({name},")) {
+            signature("#define ADAPTIVE_KERNEL(")
+        } else if SHADER_SOURCE.contains(&format!("FUSED_KERNEL({name},")) {
+            signature("#define FUSED_KERNEL(")
         } else {
             signature(&format!("kernel void {name}("))
         };
@@ -1079,6 +1209,23 @@ mod tests {
             Kernel::Swiglu,
             Kernel::MoeRoute,
             Kernel::MoeSharedGate,
+            Kernel::MoeGroup,
+            Kernel::GroupedQ4K,
+            Kernel::GroupedQ5K,
+            Kernel::GroupedQ6K,
+            Kernel::DenseSimdQ8,
+            Kernel::WideQ8,
+            Kernel::NarrowQ8,
+            Kernel::LargeQ8,
+            Kernel::SplitQ8,
+            Kernel::AdaptiveQ4K,
+            Kernel::AdaptiveQ5K,
+            Kernel::AdaptiveQ6K,
+            Kernel::FusedQ4K,
+            Kernel::FusedQ5K,
+            Kernel::FusedQ6K,
+            Kernel::PairedQ4K,
+            Kernel::PairedQ5K,
         ];
         for kernel in all {
             let name = KERNEL_NAMES[kernel as usize];

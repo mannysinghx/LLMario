@@ -40,7 +40,7 @@ struct AttnParams {
     uint combine_width;    // paged_attention_combine: threads of one SIMD group
     uint sparse;           // 1: each token attends to the positions `lens` and `cells` name
     uint cap;              // entries of a token's row of `cells`
-    uint _pad;
+    uint token_major;
 };
 
 // A token's positions, as sparse.metal lists them: with the top bit of its length set, every
@@ -128,9 +128,12 @@ kernel void paged_attention_v2(
     uint3 group [[threadgroup_position_in_grid]],
     ushort lane [[thread_index_in_simdgroup]])
 {
-    uint seg = group.x;
+    // Stage 8B.8. Adjacent groups can reuse a segment's K/V pages
+    // across queries. Each query still uses its own table and limits.
+    uint seg = p.token_major ? group.z : group.x;
+    uint local_token = p.token_major ? group.x : group.z;
     uint head = group.y;
-    uint token = p.first_token + group.z;
+    uint token = p.first_token + local_token;
     Context ctx = token_context(p, token, positions, cells, lens);
     uint context = ctx.len;
     uint first = seg * SEGMENT;
@@ -170,7 +173,7 @@ kernel void paged_attention_v2(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     device float *dst = partial
-        + ((ulong(group.z) * p.heads + head) * p.segs + seg) * (p.head_dim + 2u);
+        + ((ulong(local_token) * p.heads + head) * p.segs + seg) * (p.head_dim + 2u);
     if (lane == 0) {
         dst[0] = m;
         dst[1] = s;
