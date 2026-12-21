@@ -1,0 +1,14 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -5479,0 +5480,11 @@
++            // Private desktop worker. Reject before posting any task or changing KV.
++            if (std::getenv("LLMARIO_INLINE_BUDGET")) {
++                const int limit = task.params.n_predict;
++                const int reserve = limit > 0 ? std::min(128, limit) : 128;
++                const int64_t count = task.tokens.size();
++                if (count + reserve > meta->slot_n_ctx) {
++                    throw std::invalid_argument("LLMARIO_BUDGET " + std::to_string(count) + " " +
++                            std::to_string(meta->slot_n_ctx) + " " + std::to_string(reserve));
++                }
++            }
++

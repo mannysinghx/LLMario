@@ -1,0 +1,74 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -2196,14 +2196,16 @@
+         if (!incomplete) {
+             size_t pos = std::min(slot.n_sent_text, slot.generated.text.size());
+
+-            const std::string str_test = slot.generated.text.substr(pos);
++            // Avoid a redundant string copy when there are no stop strings.
++            const bool has_stops = !slot.task->params.antiprompt.empty();
++            const std::string str_test = has_stops ? slot.generated.text.substr(pos) : std::string();
+             bool send_text = true;
+
+-            size_t stop_pos = slot.find_stopping_strings(str_test, token_str.size(), true);
++            size_t stop_pos = has_stops ? slot.find_stopping_strings(str_test, token_str.size(), true) : std::string::npos;
+             if (stop_pos != std::string::npos) {
+                 slot.generated.truncate(pos + stop_pos);
+                 pos = std::min(slot.n_sent_text, slot.generated.text.size());
+-            } else if (slot.has_next_token && !llama_vocab_is_eog(vocab, result.tok) ) {
++            } else if (has_stops && slot.has_next_token && !llama_vocab_is_eog(vocab, result.tok) ) {
+                 stop_pos = slot.find_stopping_strings(str_test, token_str.size(), false);
+                 send_text = stop_pos == std::string::npos;
+             }
+@@ -4502,6 +4504,14 @@
+
+                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+
++                    // Keep a short rewind window without reducing the prefill width.
++                    // The server's normal prefix, sequence and memory checks still apply.
++                    static const bool short_tail = std::getenv("LLMARIO_SHORT_TAIL") != nullptr;
++                    const bool local_tail = short_tail && do_checkpoint && !has_mtmd &&
++                        params_base.n_parallel == 1 && !ctx_dft && !input_tokens.has_mtmd &&
++                        params_base.n_ctx_checkpoints == 2 && slot.task->n_tokens() >= 256;
++                    const int tail_width = local_tail ? std::min(64, n_ubatch) : n_ubatch;
++
+                     // add prompt tokens for processing in the current batch
+                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
+                         // get next token to process
+@@ -4555,7 +4565,7 @@
+                         //  - 4
+                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
+                         if (do_checkpoint) {
+-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
++                            const int checkpoint_offsets[] = {4 + tail_width, 4};
+
+                             bool should_break = false;
+                             for (int offset : checkpoint_offsets) {
+@@ -4635,9 +4645,9 @@
+                             !input_tokens.has_mtmd && std::getenv("LLMARIO_ADAPT_CHECKPOINTS")) {
+                         const int64_t remaining = slot.task->n_tokens() - n_tokens_start;
+                         const int64_t fresh = slot.task->n_tokens() - slot.stats.n_prompt_cached;
+-                        const bool document = fresh >= 1024 && params_base.n_ctx_checkpoints >= 2;
++                        const bool document = fresh >= (local_tail ? 256 : 1024) && params_base.n_ctx_checkpoints >= 2;
+                         do_checkpoint = remaining == 4 ||
+-                            (document && remaining == std::min(n_batch, 4 + n_ubatch));
++                            (document && remaining == std::min(n_batch, 4 + tail_width));
+                     }
+                     if (do_checkpoint) {
+                         create_checkpoint(slot, n_tokens_cur, pos_min, pos_max);
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -586,10 +586,12 @@
+             const int n_nodes_chunk = sample ? 1 : chunk && !strcmp(chunk,"128") ? 128 :
+                                       chunk && !strcmp(chunk,"512") ? 512 : 256;
+
++            // Let the first operations reach the GPU while encoding the rest.
++            const bool early = !sample && getenv("LLMARIO_EARLY_METAL") && gf->n_nodes > 256;
+             for (int i0 = 0; i0 < gf->n_nodes; ) {
+                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
+                 int i1 = i0;
+-                while (i1 < MIN(i0 + n_nodes_chunk, gf->n_nodes)) {
++                while (i1 < MIN(i0 + (early && i0 == 0 ? 32 : n_nodes_chunk), gf->n_nodes)) {
+                     i1 += ggml_metal_fusion_max(gf, i1);
+                 }
+                 i1 = MIN(i1, gf->n_nodes);

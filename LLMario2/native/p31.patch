@@ -1,0 +1,176 @@
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -46,6 +46,8 @@
+     struct ggml_metal_fusion_info * finfo;
+
+     // capture state
++    bool trace_enabled;
++    int trace_remaining;
+     int capture_compute;
+     bool capture_started;
+
+@@ -162,6 +164,8 @@
+         GGML_LOG_INFO("%s: use concurrency    = %s\n", __func__, res->use_concurrency    ? "true" : "false");
+         GGML_LOG_INFO("%s: use graph optimize = %s\n", __func__, res->use_graph_optimize ? "true" : "false");
+
++        res->trace_enabled = getenv("LLMARIO_TRACE_GROUPS") != NULL;
++        res->trace_remaining = res->trace_enabled ? 3 : 0;
+         res->capture_compute = 0;
+         res->capture_started = false;
+         res->capture_scope = nil;
+@@ -284,6 +288,10 @@
+     if (ctx->cmd_bufs_ext.count > 0) {
+         for (size_t i = 0; i < ctx->cmd_bufs_ext.count; ++i) {
+             id<MTLCommandBuffer> cmd_buf = ctx->cmd_bufs_ext[i];
++            if (ctx->trace_enabled && cmd_buf.label && [cmd_buf.label hasPrefix:@"P31 "]) {
++                fprintf(stderr, "%s %.3f\n", cmd_buf.label.UTF8String,
++                        1e6 * (cmd_buf.GPUEndTime - cmd_buf.GPUStartTime));
++            }
+             if (getenv("LLMARIO_PROFILE")) {
+                 fprintf(stderr,"P19_GPU %.3f\n", 1e6 * (cmd_buf.GPUEndTime - cmd_buf.GPUStartTime));
+             }
+@@ -572,7 +580,10 @@
+         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
+             // Test dispatch granularity without changing fusion boundaries.
+             const char * chunk = getenv("LLMARIO_METAL_CHUNK");
+-            const int n_nodes_chunk = chunk && !strcmp(chunk,"128") ? 128 :
++            // Profiling only. Isolate one fusable group per command buffer.
++            const int sample = ctx->trace_remaining;
++            if (sample > 0) --ctx->trace_remaining;
++            const int n_nodes_chunk = sample ? 1 : chunk && !strcmp(chunk,"128") ? 128 :
+                                       chunk && !strcmp(chunk,"512") ? 512 : 256;
+
+             for (int i0 = 0; i0 < gf->n_nodes; ) {
+@@ -601,6 +612,11 @@
+
+                 ggml_metal_op_free(ctx_op);
+
++                if (sample) {
++                    const struct ggml_tensor * node = gf->nodes[i0];
++                    cmd_buf.label = [NSString stringWithFormat:@"P31 %d %s %s %d", 4-sample,
++                            ggml_op_name(node->op), node->src[0] ? ggml_type_name(node->src[0]->type) : "-", i1-i0];
++                }
+                 [cmd_buf commit];
+
+                 // checked and released by ggml_metal_synchronize
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -9,6 +9,8 @@
+ #include <cassert>
+ #include <memory>
+ #include <string>
++#include <string_view>
++#include <deque>
+ #include <unordered_map>
+
+ struct ggml_metal_device_deleter {
+@@ -28,7 +30,10 @@
+ }
+
+ struct ggml_metal_pipelines {
+-    std::unordered_map<std::string, ggml_metal_pipeline_t> data;
++    // The library lock protects both containers. Appending to a deque keeps
++    // references stable, including small strings stored inside the object.
++    std::deque<std::string> names;
++    std::unordered_map<std::string_view, ggml_metal_pipeline_t> data;
+ };
+
+ ggml_metal_pipelines_t ggml_metal_pipelines_init(void) {
+@@ -50,7 +55,13 @@
+ }
+
+ void ggml_metal_pipelines_add(ggml_metal_pipelines_t ppls, const char * name, ggml_metal_pipeline_t pipeline) {
+-    ppls->data[name] = pipeline;
++    const auto found = ppls->data.find(name);
++    if (found != ppls->data.end()) {
++        found->second = pipeline;
++        return;
++    }
++    ppls->names.emplace_back(name);
++    ppls->data.emplace(ppls->names.back(), pipeline);
+ }
+
+ ggml_metal_pipeline_t ggml_metal_pipelines_get(ggml_metal_pipelines_t ppls, const char * name) {
+@@ -1293,10 +1304,27 @@
+     const int16_t r2 = (int16_t) (ne12 / ne02);
+     const int16_t r3 = (int16_t) (ne13 / ne03);
+
+-    snprintf(base, 256, "kernel_mul_mv_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
+-    snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d", base, nsg, ne12, r2, r3, split);
+-
+-    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    // Common single-sequence quantized GEMV. Cache only the formatted key,
++    // never GPU objects. Keep the device library lookup and lock on every call.
++    struct mv_key { int nsg; char base[256]; char name[256]; };
++    static thread_local mv_key keys[GGML_TYPE_COUNT]{};
++    const char * lookup = name;
++    const char * function = base;
++    if (tsrc1 == GGML_TYPE_F32 && !*suffix && !split && ne12 == 1 && r2 == 1 && r3 == 1) {
++        mv_key & key = keys[tsrc0];
++        if (!key.name[0] || key.nsg != nsg) {
++            key.nsg = nsg;
++            snprintf(key.base, sizeof key.base, "kernel_mul_mv_%s_%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1));
++            snprintf(key.name, sizeof key.name, "%s_nsg=%d_ne12=1_r2=1_r3=1_split=0", key.base, nsg);
++        }
++        lookup = key.name;
++        function = key.base;
++    } else {
++        snprintf(base, 256, "kernel_mul_mv_%s_%s%s", ggml_type_name(tsrc0), ggml_type_name(tsrc1), suffix);
++        snprintf(name, 256, "%s_nsg=%d_ne12=%d_r2=%d_r3=%d_split=%d", base, nsg, ne12, r2, r3, split);
++    }
++
++    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, lookup);
+     if (!res.pipeline) {
+         ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+@@ -1306,7 +1334,7 @@
+         ggml_metal_cv_set_int16(cv, r3,             FC_MUL_MV + 4);
+         ggml_metal_cv_set_bool (cv, split,          FC_MUL_MV + 5);
+
+-        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
++        res = ggml_metal_library_compile_pipeline(lib, function, lookup, cv);
+
+         ggml_metal_cv_free(cv);
+     }
+--- a/ggml/src/ggml-metal/ggml-metal-tuning.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-tuning.cpp
+@@ -1159,17 +1159,34 @@
+     k.ne11_b = (int8_t) ne11_b;
+     k.ne01_b = (int8_t) ne01_b;
+
++    // Layers often have identical geometry. Remember one decision per thread,
++    // never a pipeline handle or any request data. Overrides bypass this path.
++    struct last_pick {
++        fa_vec_key_t key;
++        fa_vec_cfg_t value;
++        bool valid;
++    };
++    static thread_local last_pick previous{};
++    const bool cacheable = dk == k.dk && dv == k.dv && gpu_family == k.family && dtype == k.dtype;
++    if (cacheable && previous.valid && !memcmp(&k, &previous.key, sizeof k)) {
++        return previous.value;
++    }
++    const auto remember = [key=k,cacheable](fa_vec_cfg_t value) {
++        if (cacheable) previous = {key, value, true};
++        return value;
++    };
++
+     // exact bucket, then the ne01 domain default (ne11 collapsed)
+     if (auto * c = find_cfg(fa_vec_tuned_table, std::size(fa_vec_tuned_table), k)) {
+-        return *c;
++        return remember(*c);
+     }
+     k.ne11_b = FA_VEC_NE11_DEFAULT;
+     k.ne01_b = (ne01_b == 0) ? FA_VEC_DOMAIN_DECODE : FA_VEC_DOMAIN_BATCH;
+     if (auto * c = find_cfg(fa_vec_tuned_table, std::size(fa_vec_tuned_table), k)) {
+-        return *c;
+-    }
+-
+-    return baseline;
++        return remember(*c);
++    }
++
++    return remember(baseline);
+ }
+
+ }  // namespace ggml_metal_tuning

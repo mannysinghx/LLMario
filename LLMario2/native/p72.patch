@@ -1,0 +1,161 @@
+--- a/ggml/src/ggml-metal/ggml-metal-fusion.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-fusion.cpp
+@@ -7,6 +7,7 @@
+ #include "ggml-impl.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstddef>
+ #include <cstring>
+ #include <set>
+@@ -1212,6 +1213,21 @@
+ 
+ // ---- queries -------------------------------------------------------------
+ 
++// The pattern table is immutable. Preserve its order and object addresses
++// for ties and fusion statistics. Never cache tensor or allocation identities.
++static const std::vector<const ggml_metal_fusion *> & fusion_candidates(ggml_op first) {
++    static const auto index = [] {
++        std::array<std::vector<const ggml_metal_fusion *>, GGML_OP_COUNT> buckets;
++        for (const auto & pattern : ggml_metal_fusions) {
++            if (pattern.ops.size() >= 2) {
++                buckets[pattern.ops.front()].push_back(&pattern);
++            }
++        }
++        return buckets;
++    }();
++    return index[first];
++}
++
+ // find the longest pattern matching the node sequence starting at idx
+ // (idx is a position in node_idxs, which maps to graph node indices)
+ const ggml_metal_fusion * ggml_metal_fusion_next(
+@@ -1224,7 +1240,16 @@
+     const ggml_metal_fusion * res = nullptr;
+     int best = 1;
+ 
+-    for (const ggml_metal_fusion & fusion : ggml_metal_fusions) {
++    if (idx + 1 >= n_idxs) {
++        *n_out = 1;
++        return nullptr;
++    }
++    const auto & candidates = fusion_candidates(gf->nodes[node_idxs[idx]]->op);
++    for (const auto * pattern : candidates) {
++        const auto & fusion = *pattern;
++        if (fusion.ops[1] != gf->nodes[node_idxs[idx + 1]]->op) {
++            continue;
++        }
+         const int n_ops = (int) fusion.ops.size();
+ 
+         // only look for a longer match than the current best
+@@ -1311,7 +1336,7 @@
+ // span from idx to the last matched node (intermediate views are packed along).
+ int ggml_metal_fusion_max(const ggml_cgraph * gf, int idx) {
+     // a view node cannot start a pattern - pack it alone
+-    if (ggml_op_is_empty(gf->nodes[idx]->op)) {
++    if (ggml_op_is_empty(gf->nodes[idx]->op) || fusion_candidates(gf->nodes[idx]->op).empty()) {
+         return 1;
+     }
+ 
+--- a/ggml/src/ggml-metal/ggml-metal-ops.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-ops.cpp
+@@ -55,7 +55,7 @@
+         this->debug_graph     = debug_graph;
+         this->gf              = gf;
+ 
+-        idxs.reserve(gf->n_nodes);
++        idxs.reserve(idx_end - idx_start);
+ 
+         // filter empty nodes
+         // TODO: this can be removed when the allocator starts filtering them earlier
+@@ -82,13 +82,27 @@
+         return ggml_graph_node(gf, idxs[i]);
+     }
+ 
++    // A single encoder checks the same group for hazards and dispatch.
++    // The graph, allocation and filtered indices are fixed for its lifetime.
++    mutable int last_full_idx = -1;
++    mutable int last_full_count = 1;
++    mutable const ggml_metal_fusion * last_full = nullptr;
++
+     // consult the fusion table for the longest pattern starting at i0
+     // returns the matching pattern (nullptr if no fusion) and sets *n_out to the number of nodes
+     const ggml_metal_fusion * can_fuse(int i0, enum ggml_metal_fusion_mode mode, int * n_out) const {
+         assert(use_fusion());
+         assert(i0 >= 0 && i0 < n_nodes());
+ 
+-        return ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), i0, mode, n_out);
++        if (mode != GGML_METAL_FUSION_FULL) {
++            return ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), i0, mode, n_out);
++        }
++        if (last_full_idx != i0) {
++            last_full = ggml_metal_fusion_next(gf, idxs.data(), (int) idxs.size(), i0, mode, &last_full_count);
++            last_full_idx = i0;
++        }
++        *n_out = last_full_count;
++        return last_full;
+     }
+ 
+     // whether to attempt fusion; the toggle lives in the shared fusion debugging context owned
+@@ -238,7 +252,8 @@
+             const ggml_metal_fusion * fusion = ctx->can_fuse(idx, GGML_METAL_FUSION_FULL, &n_fuse);
+             if (fusion) {
+                 // every node of the group contributes sources and destinations, check all of them
+-                for (int j = 0; j < n_fuse; ++j) {
++                // The first node already passed against these same ranges.
++                for (int j = 1; j < n_fuse; ++j) {
+                     if (!ggml_mem_ranges_check(ctx->mem_ranges, ctx->node(idx + j))) {
+                         is_concurrent = false;
+                         break;
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -521,24 +521,6 @@
+     @autoreleasepool {
+         ctx->gf = gf;
+ 
+-        // the main thread encodes [0, cb_start[0]) and the extra command buffer i encodes [cb_start[i], cb_start[i + 1])
+-        // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
+-        // into and the encoders fuse the same nodes as with a single command buffer
+-        {
+-            const int n_rest   = gf->n_nodes - MIN(n_main, gf->n_nodes);
+-            const int n_per_cb = n_cb > 0 ? (n_rest + n_cb - 1) / n_cb : 0;
+-
+-            int i = 0;
+-            for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
+-                const int target = MIN(n_main + cb_idx*n_per_cb, gf->n_nodes);
+-                while (i < target) {
+-                    i += ggml_metal_fusion_max(gf, i);
+-                }
+-                ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
+-            }
+-            ctx->cb_start[n_cb] = gf->n_nodes;
+-        }
+-
+         if (ctx->capture_compute >= 0) {
+             ctx->capture_compute--;
+         }
+@@ -638,6 +620,24 @@
+             }
+ 
+             return GGML_STATUS_SUCCESS;
++        }
++
++        // the main thread encodes [0, cb_start[0]) and the extra command buffer i encodes [cb_start[i], cb_start[i + 1])
++        // a fusion cannot span two command buffers, so each boundary moves to the end of the fusable group it falls
++        // into and the encoders fuse the same nodes as with a single command buffer
++        {
++            const int n_rest   = gf->n_nodes - MIN(n_main, gf->n_nodes);
++            const int n_per_cb = n_cb > 0 ? (n_rest + n_cb - 1) / n_cb : 0;
++
++            int i = 0;
++            for (int cb_idx = 0; cb_idx < n_cb; ++cb_idx) {
++                const int target = MIN(n_main + cb_idx*n_per_cb, gf->n_nodes);
++                while (i < target) {
++                    i += ggml_metal_fusion_max(gf, i);
++                }
++                ctx->cb_start[cb_idx] = MIN(i, gf->n_nodes);
++            }
++            ctx->cb_start[n_cb] = gf->n_nodes;
+         }
+ 
+         // the main thread commits the first few commands immediately

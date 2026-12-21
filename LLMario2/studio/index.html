@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>LLMario2 Beta 1</title>
+    <link rel="stylesheet" href="styles.css" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self'; base-uri 'none'; form-action 'none'">
+    <script defer src="icons.js"></script>
+    <script defer src="markdown.js"></script>
+    <script defer src="catalog.js"></script>
+    <script defer src="web.js"></script>
+    <script defer src="images.js"></script>
+    <script defer src="controls.js"></script>
+    <script defer src="model-links.js"></script>
+    <script defer src="studio.js"></script>
+  </head>
+  <body>
+    <div class="app">
+      <aside class="sidebar">
+        <div class="brand"><img src="mark.svg" alt="" width="32" height="32"><strong>LLMario2 <small class="brand-sub">Beta 1</small></strong></div>
+        <button id="new-chat" class="btn primary" data-icon="plus">New chat</button>
+        <nav aria-label="Models">
+          <button class="nav-btn" data-tab="library" data-icon="compass">Discover</button>
+          <button class="nav-btn" data-tab="installed" data-icon="box">My models <span id="owned"></span></button>
+        </nav>
+        <div class="section-label">Recent chats</div>
+        <nav id="chat-list" class="chat-list" aria-label="Chats"></nav>
+        <div class="sidebar-foot">
+          <button class="nav-btn" data-tab="engines" data-icon="cpu">Engine</button>
+          <button id="open-settings" class="nav-btn" type="button">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h8m4 0h0M4 14h2m4 0h6M12 6a2 2 0 1 0 4 0 2 2 0 0 0-4 0Zm-6 8a2 2 0 1 0 4 0 2 2 0 0 0-4 0Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+            Settings
+          </button>
+          <div class="device" data-icon="laptop"><div><strong>This computer</strong><div id="hw-line"></div></div></div>
+        </div>
+      </aside>
+
+      <main id="models-panel">
+        <section id="tab-library" class="tab-panel">
+          <header class="landscape">
+            <h1>Discover models</h1>
+            <p>Find an AI model to run privately on your computer.</p>
+          </header>
+          <div class="tools">
+            <label class="search" data-icon="search">
+              <input id="lib-search" type="search" aria-label="Search models" placeholder="Search by model, creator, or task…" autocomplete="off">
+              <kbd>/</kbd>
+            </label>
+            <button id="abliterated" class="btn" title="Find community models modified to reduce refusals">Abliterated</button>
+            <button id="hub" class="btn" data-icon="search" title="Search public GGUF repositories online">Hugging Face</button>
+          </div>
+          <div id="lib-tasks" class="chips" role="group" aria-label="Filter by task"></div>
+          <div class="results">
+            <label><input type="checkbox" id="fits"> Fits in memory</label><strong id="lib-count" aria-live="polite">Finding models…</strong>
+            <label>Sort by <select id="order"><option value="best">Best match</option><option value="size">Smallest first</option><option value="name">Name</option><option value="date">Newest first</option></select></label>
+          </div>
+          <div id="catalog-list"></div>
+        </section>
+        <section id="tab-installed" class="tab-panel" hidden>
+          <h1>My models</h1>
+          <p class="muted">Open a GGUF model or scan a folder. Your files stay where they are.</p>
+          <div class="tools"><button class="btn" id="open-file">Open file…</button><button class="btn" id="scan">Add folder…</button><button class="btn" id="common">Find on computer</button><button class="btn" id="direct">Direct download</button></div>
+          <input type="search" id="local-search" placeholder="Filter local models" aria-label="Filter local models">
+          <div id="installed-list" class="rows"></div>
+          <button class="btn browse" data-tab="library" data-icon="compass">Discover models</button>
+        </section>
+        <section id="tab-engines" class="tab-panel" hidden>
+          <h1>Engine</h1>
+          <p class="muted">Your model runs locally. Automatic mode adapts to your hardware and available memory.</p>
+          <div id="engine-info" class="rows"></div>
+          <div class="tools"><button class="btn" id="doctor">Check setup</button><button class="btn" id="assess">Test answers</button><button class="btn" id="check">Check cache</button><button class="btn" id="cancel-test" hidden>Stop</button></div>
+          <p id="diagnostic" role="status"></p>
+        </section>
+      </main>
+
+      <main class="main" hidden>
+        <header class="topbar">
+          <div class="model-picker">
+            <label for="model-select" class="sr-only">Model</label>
+            <select id="model-select"></select>
+          </div>
+          <span id="model-status" class="pill">Starting…</span>
+          
+          <button id="unload" class="btn ghost small" type="button" hidden>Unload</button>
+          <div class="spacer"></div>
+          <span id="profile-chip" class="chip">LLMario 2</span>
+          <button id="toggle-monitor" class="btn ghost small monitor-toggle" type="button" aria-pressed="false" aria-controls="monitor-panel">
+            <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M2.5 11h3l2-5 3.5 9 2-4h4.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            Monitor
+          </button>
+        </header>
+
+        <section id="transcript" class="transcript" aria-live="polite"></section>
+
+        <footer class="composer-wrap">
+          <div class="web-bar">
+            <div class="modes" role="group" aria-label="Internet access">
+              <button type="button" data-mode="local" aria-pressed="true">Local</button>
+              <button type="button" data-mode="web" aria-pressed="false"><svg viewBox="0 0 20 20" aria-hidden="true"><circle cx="10" cy="10" r="8"/><ellipse cx="10" cy="10" rx="3.5" ry="8"/><path d="M2 10h16"/></svg>Web Search</button>
+              <button type="button" data-mode="auto" aria-pressed="false">Auto</button>
+            </div>
+            <button id="advanced" type="button" class="btn ghost small" disabled>Advanced controls</button>
+            <button id="web-settings" type="button" class="btn ghost small" data-icon="sliders">Web settings</button>
+          </div>
+          <input hidden multiple type="file" accept="image/jpeg,image/png,image/webp" id="photo-file">
+          <div id="images-bar" hidden></div>
+          <form id="composer" class="composer">
+            <button class="btn ghost small" id="attach" type="button" data-icon="plus">Attach</button><textarea id="input" rows="1" placeholder="Message a local model…" autocomplete="off"></textarea>
+            <button id="send" class="send" type="submit" aria-label="Send">
+              <svg class="i-send" viewBox="0 0 20 20" aria-hidden="true"><path d="M10 16V4m0 0-5 5m5-5 5 5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+              <svg class="i-stop" viewBox="0 0 20 20" aria-hidden="true"><rect x="5" y="5" width="10" height="10" rx="2" fill="currentColor"/></svg>
+            </button>
+          </form>
+          <div class="composer-hint">Offline chat · Enter to send, Shift+Enter for a new line</div>
+        </footer>
+      </main>
+
+      <aside id="monitor-panel" class="monitor" aria-label="Runtime monitor" hidden>
+        <header class="monitor-head">
+          <strong>Monitor</strong>
+          <span id="mon-state" class="pill">Starting…</span>
+          <div class="spacer"></div>
+          <button id="mon-close" class="icon-btn" type="button" aria-label="Turn the monitor off">✕</button>
+        </header>
+        <div id="mon-body" class="monitor-body"></div>
+      </aside>
+    </div>
+
+    <dialog id="download" aria-labelledby="download-title">
+      <header class="sheet-head"><h2 id="download-title"></h2><button class="icon-btn" id="dismiss" aria-label="Close">✕</button></header>
+      <div id="download-body"></div>
+    </dialog>
+    <div id="transfer" hidden><div id="transfer-label"></div><progress></progress><button class="btn small" id="stop-download">Cancel</button></div>
+    <div class="toasts" id="toasts" role="status"></div>
+  </body>
+</html>

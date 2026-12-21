@@ -1,0 +1,10 @@
+/tmp/
+/home/
+/dist/
+/bin/
+/linux/
+/engine/
+/engine-build/
+__pycache__/
+*.gguf
+.DS_Store

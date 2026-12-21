@@ -1,0 +1,142 @@
+--- a/ggml/src/ggml-metal/kernels/gated_delta_net.metal
++++ b/ggml/src/ggml-metal/kernels/gated_delta_net.metal
+@@ -4,6 +4,8 @@
+ constant short FC_gated_delta_net_ne30 [[function_constant(FC_GATED_DELTA_NET + 1)]];
+ constant short FC_gated_delta_net_K    [[function_constant(FC_GATED_DELTA_NET + 2)]];
+ constant bool  FC_gated_delta_net_rep  [[function_constant(FC_GATED_DELTA_NET + 3)]];
++
++constant bool FC_gdn_single [[function_constant(FC_GATED_DELTA_NET + 4)]];
+
+ #if 1
+ template<short NSG>
+@@ -133,7 +135,9 @@
+         }
+     }
+
+-    for (short t = 0; t < args.ne22; t++) {
++    // One-token decode needs no iteration over a dynamic prompt length.
++    const int steps = FC_gdn_single ? 1 : args.ne22;
++    for (int t = 0; t < steps; t++) {
+         float s_k = 0.0f;
+
+         if (G == 1) {
+@@ -182,7 +186,7 @@
+         g_ptr += args.ne21*G;
+
+         if (K > 1) {
+-            const int target_slot = (int)args.ne22 - 1 - (int)t;
++            const int target_slot = steps - 1 - t;
+             if (target_slot >= 0 && target_slot < (int)K) {
+                 device float * dst_state = (device float *)state_out + (uint)target_slot * slot_stride + state_out_base;
+                 FOR_UNROLL (short j = 0; j < NSG; j++) {
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -770,9 +770,6 @@
+ }
+
+ ggml_metal_pipeline_with_params ggml_metal_library_get_pipeline_gated_delta_net(ggml_metal_library_t lib, const ggml_tensor * op) {
+-    char base[256];
+-    char name[256];
+-
+     // v is src[2], dimensions: S_v = ne[0], H = ne[1]
+     const int ne20 = op->src[2]->ne[0]; // S_v
+     const int ne21 = op->src[2]->ne[1]; // H
+@@ -788,10 +785,31 @@
+     GGML_ASSERT(op->ne[0] == ne20 * ne21);
+     GGML_ASSERT(ne20 % 32 == 0);
+
+-    snprintf(base, 256, "kernel_gated_delta_net_%s_%d", ggml_type_name(op->src[0]->type), nsg);
+-    snprintf(name, 256, "%s_ne20=%d_ne30=%d_K=%d_rep=%d", base, ne20, ne30, K, replay ? 1 : 0);
+-
+-    ggml_metal_pipeline_with_params res = ggml_metal_library_get_pipeline(lib, name);
++    // Cache only formatted names, never Metal objects or tensor addresses.
++    // Keep separate slots so prefill and generation do not evict each other.
++    static const bool specialize = std::getenv("LLMARIO_GDN_GENERIC") == nullptr;
++    const bool single = specialize && !replay && op->src[2]->ne[2] == 1 && op->src[2]->ne[3] == 1;
++    struct gdn_key {
++        int width, gate, snapshots, type;
++        bool replay;
++        char base[128], name[256];
++    };
++    static thread_local gdn_key keys[2]{};
++    auto & key = keys[single];
++    const auto type = op->src[0]->type;
++    if (!key.name[0] || key.width != ne20 || key.gate != ne30 ||
++            key.snapshots != K || key.type != (int) type || key.replay != replay) {
++        key.width = ne20;
++        key.gate = ne30;
++        key.snapshots = K;
++        key.type = (int) type;
++        key.replay = replay;
++        snprintf(key.base, sizeof key.base, "kernel_gated_delta_net_%s_%d", ggml_type_name(type), nsg);
++        snprintf(key.name, sizeof key.name, "%s_ne20=%d_ne30=%d_K=%d_rep=%d_single=%d",
++                key.base, ne20, ne30, K, (int) replay, (int) single);
++    }
++
++    auto res = ggml_metal_library_get_pipeline(lib, key.name);
+     if (!res.pipeline) {
+         ggml_metal_cv_t cv = ggml_metal_cv_init();
+
+@@ -800,7 +818,8 @@
+         ggml_metal_cv_set_int16(cv, K,      FC_GATED_DELTA_NET + 2);
+         ggml_metal_cv_set_bool (cv, replay, FC_GATED_DELTA_NET + 3);
+
+-        res = ggml_metal_library_compile_pipeline(lib, base, name, cv);
++        ggml_metal_cv_set_bool (cv, single, FC_GATED_DELTA_NET + 4);
++        res = ggml_metal_library_compile_pipeline(lib, key.base, key.name, cv);
+
+         ggml_metal_cv_free(cv);
+     }
+--- a/ggml/src/ggml-metal/ggml-metal-context.m
++++ b/ggml/src/ggml-metal/ggml-metal-context.m
+@@ -46,6 +46,9 @@
+     struct ggml_metal_fusion_info * finfo;
+
+     // capture state
++    bool profile_buffers;
++    bool early_submission;
++    int chunk_nodes;
+     bool trace_enabled;
+     int trace_remaining;
+     int capture_compute;
+@@ -164,6 +167,13 @@
+         GGML_LOG_INFO("%s: use concurrency    = %s\n", __func__, res->use_concurrency    ? "true" : "false");
+         GGML_LOG_INFO("%s: use graph optimize = %s\n", __func__, res->use_graph_optimize ? "true" : "false");
+
++        // These are worker startup settings. Do not scan the process
++        // environment for every buffer in every generated token.
++        res->profile_buffers = getenv("LLMARIO_PROFILE") != NULL;
++        res->early_submission = getenv("LLMARIO_EARLY_METAL") != NULL;
++        const char * chunk = getenv("LLMARIO_METAL_CHUNK");
++        res->chunk_nodes = chunk && !strcmp(chunk, "128") ? 128 :
++                           chunk && !strcmp(chunk, "512") ? 512 : 256;
+         res->trace_enabled = getenv("LLMARIO_TRACE_GROUPS") != NULL;
+         res->trace_remaining = res->trace_enabled ? 3 : 0;
+         res->capture_compute = 0;
+@@ -292,7 +302,7 @@
+                 fprintf(stderr, "%s %.3f\n", cmd_buf.label.UTF8String,
+                         1e6 * (cmd_buf.GPUEndTime - cmd_buf.GPUStartTime));
+             }
+-            if (getenv("LLMARIO_PROFILE")) {
++            if (ctx->profile_buffers) {
+                 fprintf(stderr,"P19_GPU %.3f\n", 1e6 * (cmd_buf.GPUEndTime - cmd_buf.GPUStartTime));
+             }
+
+@@ -579,15 +589,13 @@
+         // last 90% of the nodes are encoded. the abort callback and the capture keep the path below
+         if (n_cb == 1 && ctx->abort_callback == NULL && !use_capture) {
+             // Test dispatch granularity without changing fusion boundaries.
+-            const char * chunk = getenv("LLMARIO_METAL_CHUNK");
+             // Profiling only. Isolate one fusable group per command buffer.
+             const int sample = ctx->trace_remaining;
+             if (sample > 0) --ctx->trace_remaining;
+-            const int n_nodes_chunk = sample ? 1 : chunk && !strcmp(chunk,"128") ? 128 :
+-                                      chunk && !strcmp(chunk,"512") ? 512 : 256;
++            const int n_nodes_chunk = sample ? 1 : ctx->chunk_nodes;
+
+             // Let the first operations reach the GPU while encoding the rest.
+-            const bool early = !sample && getenv("LLMARIO_EARLY_METAL") && gf->n_nodes > 256;
++            const bool early = !sample && ctx->early_submission && gf->n_nodes > 256;
+             for (int i0 = 0; i0 < gf->n_nodes; ) {
+                 // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
+                 int i1 = i0;

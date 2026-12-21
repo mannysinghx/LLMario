@@ -1,0 +1,82 @@
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -1627,7 +1627,7 @@
+     kernel_mul_mv_q3_K_f32_impl<N_R0_Q3_K, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+ }
+ 
+-template<int nr0, typename args_t, int blocks = 0, bool packed_load = false, bool vector_input = false>
++template<int nr0, typename args_t, int blocks = 0, bool packed_load = false, bool vector_input = false, bool pair_load = false>
+ void kernel_mul_mv_q4_K_f32_impl(
+         args_t args,
+         device const char * src0,
+@@ -1676,6 +1676,17 @@
+     thread const uint8_t * sc8 = (thread const uint8_t *)sc16;
+ 
+     for (int ib = ix; ib < nb; ib += 4) {
++        // Load both independent weight rows before reducing the input.
++        // Each row uses the physical byte stride, including padded views.
++        ushort4 pair_lo[2], pair_hi[2];
++        if (pair_load) {
++            device const ushort * q = (device const ushort *)x[ib].qs + 16 * iq + 4 * ir;
++            pair_lo[0] = *(device const packed_ushort4 *)q;
++            pair_hi[0] = *(device const packed_ushort4 *)(q + 32);
++            q += args.nb01/2;
++            pair_lo[1] = *(device const packed_ushort4 *)q;
++            pair_hi[1] = *(device const packed_ushort4 *)(q + 32);
++        }
+         float4 sumy = {0.f, 0.f, 0.f, 0.f};
+ 
+         if (vector_input) {
+@@ -1721,7 +1732,10 @@
+             // Packed vectors retain uint16_t alignment for subviews.
+             // Keep each lane's original four terms and accumulation order.
+             ushort4 lo, hi;
+-            if (packed_load) {
++            if (pair_load) {
++                lo = pair_lo[row];
++                hi = pair_hi[row];
++            } else if (packed_load) {
+                 lo = *(device const packed_ushort4 *)q1;
+                 hi = *(device const packed_ushort4 *)q2;
+             } else {
+@@ -1777,6 +1791,19 @@
+         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+ 
+     kernel_mul_mv_q4_K_f32_impl<N_R0_Q4_K, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
++}
++
++[[host_name("kernel_mul_mv_q4_K_f32_pair")]]
++kernel void kernel_mul_mv_q4_K_f32_pair(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++
++    kernel_mul_mv_q4_K_f32_impl<2, constant ggml_metal_kargs_mul_mv &, 0, false, false, true>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+ }
+ 
+ [[host_name("kernel_mul_mv_q4_K_f32_vec")]]
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1369,6 +1369,18 @@
+         suffix = rows == 1 ? "_r1" : "_r4";
+     }
+ 
++    static const bool pair_load = std::getenv("LLMARIO_PAIR_LOAD") != nullptr;
++    if (pair_load && !*suffix && !split && tsrc0 == GGML_TYPE_Q4_K &&
++            tsrc1 == GGML_TYPE_F32 && ne11 == 1 && ne12 == 1 && ne13 == 1 &&
++            nr0 == 2 && ne00 % 256 == 0 && ne01 % (2*nsg) == 0) {
++        suffix = "_pair";
++        static const bool logged = [] {
++            fprintf(stderr, "LLMario paired Q4_K dispatch selected\n");
++            return true;
++        }();
++        (void) logged;
++    }
++
+     static const bool vector_input = std::getenv("LLMARIO_VECTOR_K") != nullptr;
+     if (vector_input && !*suffix && !split && tsrc0 == GGML_TYPE_Q4_K &&
+             tsrc1 == GGML_TYPE_F32 && ne11 == 1 && ne12 == 1 && ne13 == 1 &&

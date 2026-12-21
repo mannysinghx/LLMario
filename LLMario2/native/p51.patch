@@ -1,0 +1,71 @@
+--- a/ggml/src/ggml-metal/kernels/mul_mv.metal
++++ b/ggml/src/ggml-metal/kernels/mul_mv.metal
+@@ -1627,7 +1627,7 @@
+     kernel_mul_mv_q3_K_f32_impl<N_R0_Q3_K, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+ }
+
+-template<int nr0, typename args_t>
++template<int nr0, typename args_t, int blocks = 0>
+ void kernel_mul_mv_q4_K_f32_impl(
+         args_t args,
+         device const char * src0,
+@@ -1648,7 +1648,7 @@
+     const short iq = it/4;     // 0 or 1
+     const short ir = it%4;     // 0...3
+
+-    const int nb = args.ne00/QK_K;
++    const int nb = blocks ? blocks : args.ne00/QK_K;
+
+     const int r0 = tgpig.x;
+     const int r1 = tgpig.y;
+@@ -1746,6 +1746,32 @@
+         ushort sgitg[[simdgroup_index_in_threadgroup]]) {
+
+     kernel_mul_mv_q4_K_f32_impl<N_R0_Q4_K, constant ggml_metal_kargs_mul_mv &>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
++}
++
++[[host_name("kernel_mul_mv_q4_K_f32_b16")]]
++kernel void kernel_mul_mv_q4_K_f32_b16(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++
++    kernel_mul_mv_q4_K_f32_impl<N_R0_Q4_K, constant ggml_metal_kargs_mul_mv &, 16>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
++}
++
++[[host_name("kernel_mul_mv_q4_K_f32_b48")]]
++kernel void kernel_mul_mv_q4_K_f32_b48(
++        constant ggml_metal_kargs_mul_mv & args,
++        device const char * src0,
++        device const char * src1,
++        device       char * dst,
++        uint3  tgpig[[threadgroup_position_in_grid]],
++        ushort tiisg[[thread_index_in_simdgroup]],
++        ushort sgitg[[simdgroup_index_in_threadgroup]]) {
++
++    kernel_mul_mv_q4_K_f32_impl<N_R0_Q4_K, constant ggml_metal_kargs_mul_mv &, 48>(args, src0, src1, dst, nullptr, tgpig, tiisg, sgitg);
+ }
+
+ template<int nr0, typename args_t>
+--- a/ggml/src/ggml-metal/ggml-metal-device.cpp
++++ b/ggml/src/ggml-metal/ggml-metal-device.cpp
+@@ -1319,6 +1319,15 @@
+         nsg = grouping;
+     }
+
++    // Constant loop bounds for dense single-vector Q4_K. A suffix keeps
++    // these pipelines separate from the generic and indexed kernels.
++    static const bool fixed = std::getenv("LLMARIO_FIXED_K") != nullptr;
++    if (fixed && tsrc0 == GGML_TYPE_Q4_K && tsrc1 == GGML_TYPE_F32 &&
++            !*suffix && !split && ne11 == 1 && ne12 == 1 && ne13 == 1) {
++        if (ne00 == 4096)  suffix = "_b16";
++        if (ne00 == 12288) suffix = "_b48";
++    }
++
+     // Common single-sequence quantized GEMV. Cache only the formatted key,
+     // never GPU objects. Keep the device library lookup and lock on every call.
+     struct mv_key { int nsg; char base[256]; char name[256]; };
