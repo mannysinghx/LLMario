@@ -292,23 +292,14 @@ class StartupFailure(RuntimeError):
 
 @contextmanager
 def session(args,state,probe=None):
-    engine = getattr(args, "backend", "llamacpp")
-    if engine == "vortex":
-        import vortex_worker
-        if probe:
-            raise ValueError("Cache qualification is available on llama.cpp only.")
-        with vortex_worker.session(args, state, Endpoint, local) as selected:
-            yield selected
-        return
-    if engine != "llamacpp":
-        raise ValueError("Choose llama.cpp or Vortex.")
+    engine = getattr(args, "backend", "native")
     # Retry only before a session is handed to the caller. A failed generation
     # must never cause a second copy of a user's prompt to be submitted.
     with ExitStack() as stack:
         try:
             selected=stack.enter_context(_session(args,state,probe))
         except StartupFailure as failure:
-            if args.device!="auto" or probe or args.verify:
+            if engine!="native" or args.device!="auto" or probe or args.verify:
                 raise
             spare=portable.cpu_worker()
             if spare is None:
@@ -318,15 +309,17 @@ def session(args,state,probe=None):
                 retry.model=failure.path
             selected=stack.enter_context(_session(retry,state,None,spare))
             selected[2]["fallback"]=True
+        worker=selected[0].worker
+        selected[2]["engine"]=pc.ENGINES[engine] if pc.bundled(worker) else "External worker"
         yield selected
 
 @contextmanager
 def _session(args,state,probe=None,spare=None):
     try:
-        worker=spare or portable.locate_worker(pc.WORKER)
+        worker=spare or pc.engine_worker(getattr(args,"backend","native"))
     except OSError as error:
         raise StartupFailure(str(error)) from error
-    external=worker!=pc.WORKER or not pc.GATEWAY.exists()
+    external=not pc.bundled(worker) or not pc.GATEWAY.exists()
     try:
         opts=portable.capabilities(worker) if external else ""
     except (OSError,ValueError,subprocess.TimeoutExpired) as error:
@@ -525,8 +518,6 @@ def _session(args,state,probe=None,spare=None):
                     except subprocess.TimeoutExpired:child.kill();child.wait()
 
 def run(args,state):
-    if args.backend == "vortex" and (args.check_kv or args.tune_generation or args.validate_device):
-        raise ValueError("These worker-specific checks require llama.cpp.")
     if getattr(args,"digits_width",None) is not None and getattr(args,"answer_format",None) not in ("digits","extract-digits"):
         raise ValueError("Use --digits-width with --answer-format digits or extract-digits.")
     if getattr(args,"answer_format",None) and not (args.ask or args.batch):
@@ -559,13 +550,9 @@ def run(args,state):
         import readiness
         print(json.dumps(readiness.exercise(args,state),indent=2))
         return
-    if args.doctor and args.backend=="vortex":
-        import vortex_worker
-        print(json.dumps(vortex_worker.inspect(args),indent=2))
-        return
     if args.doctor:
         import readiness
-        print(json.dumps(readiness.inspect(state,args.model,args.context,args.power,args.device,args.low_memory,args.foreground),indent=2))
+        print(json.dumps(readiness.inspect(state,args.model,args.context,args.power,args.device,args.low_memory,args.foreground,args.backend),indent=2))
         return
     if args.check_kv:
         print(json.dumps(kv.qualify(args,state)))
@@ -585,7 +572,7 @@ def run(args,state):
 def arguments():
     p=argparse.ArgumentParser(description=__doc__)
     p.add_argument("--cpu-threads",type=int,choices=range(1,257),metavar="N",help="Set CPU prompt and generation threads together.")
-    p.add_argument("--backend", choices=("llamacpp", "vortex"), default="llamacpp")
+    p.add_argument("--backend", choices=tuple(pc.ENGINES), default="native")
     p.add_argument("model",type=Path,nargs="?")
     p.add_argument("--plain-chatml",action="store_true",help="render only supplied roles on non-thinking ChatML models, omitting implicit template instructions")
     p.add_argument("--avoid-repetition",action="store_true",help="penalize repeated sequences in unconstrained writing on a bundled worker")

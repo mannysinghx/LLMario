@@ -15,7 +15,7 @@ def session_label(model,plan,mode):
     qwen_batch = f" · Qwen4 batch {plan['prompt_batch']}" if plan.get("qwen4_metal") else ""
     path=Path(model["path"])
     title=library.variant_title(path,path.name[:34])
-    return f'{title}  ·  {plan.get("engine","llama.cpp")}  ·  {plan["route"]}{" fallback" if plan["fallback"] else ""}  ·  {plan["context"]:,} tokens  ·  {plan.get("profile",mode)}  ·  KV {plan.get("kv","default")}{desktop.tuning.status(plan)}{qwen_batch}'
+    return f'{title}  ·  {plan.get("engine","LLMario2 Native")}  ·  {plan["route"]}{" fallback" if plan["fallback"] else ""}  ·  {plan["context"]:,} tokens  ·  {plan.get("profile",mode)}  ·  KV {plan.get("kv","default")}{desktop.tuning.status(plan)}{qwen_batch}'
 
 def wait_for_memory(minimum,stop,seconds=6):
     # macOS may report the old worker's resident pages briefly after exit.
@@ -73,10 +73,12 @@ class Chat(ChatLayout):
         self.picker=picker.Picker(self.root,int(self.context.get()),self.power.get(),self.load,state_path()/"models",download)
         if not download:self.picker.saved.invoke()
 
+    def selected_engine(self):
+        return ("native","llamacpp")[self.backend.current()]
     def inspect(self):
         self.controls(True)
         self.status.set("Checking the local worker and storage…")
-        self.jobs.put(("doctor",None))
+        self.jobs.put(("doctor",self.selected_engine()))
 
     def controls(self,busy,answer=False):
         self.thinking.configure(state="readonly" if self.ready and not busy else "disabled")
@@ -133,7 +135,7 @@ class Chat(ChatLayout):
         self.ready=False
         self.controls(True)
         self.status.set("Loading model…")
-        self.jobs.put(("open",(path,int(self.context.get()),self.power.get(),entry,self.device.get(),self.backend.get())))
+        self.jobs.put(("open",(path,int(self.context.get()),self.power.get(),entry,self.device.get(),self.selected_engine())))
     def assess(self):
         if not messagebox.askokcancel("Test this model", "Run six built-in prompts on this device? This can take several minutes. Your conversation stays separate."):
             return
@@ -204,7 +206,7 @@ class Chat(ChatLayout):
                         continue
                     if op=="doctor":
                         import readiness
-                        info=readiness.inspect(state_path())
+                        info=readiness.inspect(state_path(),engine=value or "native")
                         self.events.put(("setup", info))
                         continue
                     if op=="media":
@@ -257,10 +259,6 @@ class Chat(ChatLayout):
                         emit("done","")
                         continue
                     if op=="unload":stack.close();continue
-                    if op=="check" and args.backend=="vortex":
-                        self.events.put(("notice","Cache qualification requires llama.cpp."))
-                        self.events.put(("ready",session_label(model,plan,mode)))
-                        continue
                     if op in ("open","check"):
                         stack.close()
                         if op=="open":

@@ -17,7 +17,7 @@ const bytes = n => n >= 1e9 ? (n/1e9).toFixed(1)+" GB" : Math.round(n/1e6)+" MB"
 const ram = n => (n/2**30).toFixed(1)+" GiB";
 const dialog = $("#download");
 const requests = new Map(), local = new Map(), chats = new Map();
-const options = {backend:"llamacpp", context:8192, power:"auto", device:"auto", thinking:"auto"};
+const options = {backend:"native", context:8192, power:"auto", device:"auto", thinking:"auto"};
 const labels = {chat:"Chat",reasoning:"Reasoning",coding:"Coding",agents:"Agents",multilingual:"Multilingual","long-context":"Long context",small:"Small & fast"};
 let seq=0, catalog=[], folder, available, monitorOpen=false, activeTask, transfer, chat, loaded, busy, pending;
 let openSettingsAfterCheck=false, setup, session="", stats="", controls={}, attachment, latestRequest=0;
@@ -347,7 +347,7 @@ function setBusy(op) {
   $("#send").setAttribute("aria-label",op==="ask"?"Stop":"Send");
   $("#doctor").disabled=!!busy;
   $("#assess").disabled=!!busy||!loaded;
-  $("#check").disabled=!!busy||!loaded||options.backend==="vortex";
+  $("#check").disabled=!!busy||!loaded;
   updateComposer();
   monitor();
 }
@@ -533,8 +533,8 @@ function handleEngine(event,value){
 }
 function monitor(){
   const rows=[
-    ["Inference engine",options.backend==="vortex"?"Vortex":"llama.cpp"],
-    ["llama.cpp runtime",setup?(setup.bundled?"LLMario 2 · bundled":"External worker")+" · "+setup.worker:"LLMario 2"],
+    ["Inference engine",options.backend==="native"?"LLMario2 Native":"llama.cpp"],
+    ["Runtime",setup?(setup.bundled?"LLMario 2 · bundled":"External worker")+" · "+setup.worker:"LLMario 2"],
     ["Hardware",setup?setup.hardware.devices.map(d=>d.name).join(", ")||setup.cpu:"Run Check setup for device details."],
     ["Loaded model",loaded||"No model loaded"],
     ["Session",session||"Load a model to see device and context."],
@@ -565,33 +565,26 @@ function runTest(op) {
     btn("Start",run,"btn primary"));
 }
 function settings(){
-  const body=modal("Settings",el("p","muted","Changing engines or devices reloads the current model. Kimi Linear runs on CPU with Vortex. For llama.cpp, choose CPU (memory mapped). Vortex uses automatic performance and supports selected GGUF architectures."));
+  const body=modal("Settings",el("p","muted","Changing engines or devices reloads the current model. For Kimi Linear on a memory-limited Mac, choose CPU (memory mapped)."));
   const devices=["auto","cpu","cpu-mmap",...(setup?.hardware.devices||[]).map(d=>d.id)];
   const inputs={};
   for(const [name,title,choices] of [
-    ["backend","Inference engine",["llamacpp","vortex"]],
+    ["backend","Inference engine",["native","llamacpp"]],
     ["device","Device",[...new Set([...devices,options.device])]],
     ["power","Performance",["auto","eco","fixed","learn"]],
     ["context","Context length (tokens)",[2048,4096,8192,12288,16384,24576,32768,65536]],
     ["thinking","Thinking",controls.toggle||controls.effort?["auto","on","default"]:["auto","default"]]
   ]) {
     const input=inputs[name]=el("select");
-    choices.forEach(v=>input.add(new Option(({auto:"Automatic","cpu-mmap":"CPU (memory mapped)",llamacpp:"llama.cpp",vortex:"Vortex (experimental)"})[v]||v,v)));
+    choices.forEach(v=>input.add(new Option(({auto:"Automatic","cpu-mmap":"CPU (memory mapped)",native:"LLMario2 Native",llamacpp:"llama.cpp"})[v]||v,v)));
     input.value=choices.includes(options[name])?options[name]:"auto";
     body.append(field(title,input));
   }
-  inputs.backend.onchange=()=>{
-    const vortex=inputs.backend.value==="vortex";
-
-    for(const opt of inputs.device.options)opt.disabled=vortex&&!["auto","cpu"].includes(opt.value);
-    if(inputs.device.selectedOptions[0]?.disabled) inputs.device.value="auto";
-    inputs.power.disabled=vortex||inputs.device.value==="cpu-mmap";
+  inputs.device.onchange=()=>{
+    inputs.power.disabled=inputs.device.value==="cpu-mmap";
     if(inputs.power.disabled) inputs.power.value="auto";
-    for(const opt of inputs.thinking.options)opt.disabled=vortex&&opt.value==="on";
-    if(vortex && inputs.thinking.value==="on") inputs.thinking.value="auto";
   };
-  inputs.device.onchange=inputs.backend.onchange;
-  inputs.backend.onchange();
+  inputs.device.onchange();
   const readImages=imageSettings(body);
   body.append(btn("Save settings",async()=>{
     if(busy)return notice("Finish the current task first.");
@@ -600,6 +593,7 @@ function settings(){
     for(const [key,input] of Object.entries(inputs))next[key]=key==="context"?Number(input.value):input.value;
     const reload=(next.backend!==options.backend || next.device!==options.device) && loaded;
     await native("settings",next);
+    if(next.backend!==options.backend)setup=null;
     Object.assign(options,next);
     dialog.close();
     if(reload){

@@ -13,11 +13,11 @@ import personal as pc
 import portable, fast_header
 import power_source
 
-def inspect(state, model_path=None, context=8192, power="auto",device="auto",low_memory=False,foreground=False):
-    worker=portable.locate_worker(pc.WORKER)
+def inspect(state, model_path=None, context=8192, power="auto",device="auto",low_memory=False,foreground=False,engine="native"):
+    worker=pc.engine_worker(engine)
     if not worker.is_file() or not os.access(worker,os.X_OK):
         raise PermissionError("Worker is not executable. Extract the archive with executable permissions or set LLMARIO_LOCAL_WORKER to a trusted executable.")
-    bundled=worker==pc.WORKER and pc.GATEWAY.is_file()
+    bundled=pc.bundled(worker) and pc.GATEWAY.is_file()
     try:
         options=portable.capabilities(worker)
     except subprocess.TimeoutExpired as error:
@@ -36,7 +36,7 @@ def inspect(state, model_path=None, context=8192, power="auto",device="auto",low
                     worker=backend.detect(bundled).target,source=source,
                     writable=True,worker_help=True,python=platform.python_version(),cpu_budget=direct.threads())
         result.update(available_MiB=pc.available()//pc.M, free_disk_MiB=shutil.disk_usage(tmp).free//pc.M,
-                      bundled=bundled, reserve_percent=20)
+                      engine=pc.ENGINES[engine] if pc.bundled(worker) else "External worker", bundled=bundled, reserve_percent=20)
         if model_path:
             model=portable.metadata(model_path)
             if context<512:
@@ -71,6 +71,7 @@ def inspect(state, model_path=None, context=8192, power="auto",device="auto",low
                 if bundled:
                     import decode_policy
                     decode_policy.configure(cmd,plan,model,worker,state)
+            result["engine"]=plan["engine"]
             result["kernel_policy"]=backend.kernel_policy(result["worker"],plan["route"])
             if "buffer_budget_bytes" in plan:
                 result["optional_buffer_budget_MiB"]=plan["buffer_budget_bytes"]//pc.M
@@ -102,7 +103,8 @@ def exercise(args, state):
     with tempfile.TemporaryDirectory(dir=state) as folder:
         start=time.perf_counter()
         with desktop.session(args,Path(folder)) as (endpoint,model,plan,mode,_):
-            result["kernel_policy"]=backend.kernel_policy(backend.detect(endpoint.worker==pc.WORKER and pc.GATEWAY.is_file()).target,plan["route"])
+            result["engine"]=plan["engine"]
+            result["kernel_policy"]=backend.kernel_policy(backend.detect(pc.bundled(endpoint.worker) and pc.GATEWAY.is_file()).target,plan["route"])
             for flag in ("explicit_fit", "demand_weights", "short_tail", "early_metal"):
                 result[flag] = bool(plan.get(flag))
             result["mv_layout"]=plan.get("mv_layout","standard")
@@ -147,7 +149,7 @@ def validate_device(args,state):
         raise ValueError("Provide a local GGUF path for --validate-device.")
     if args.context < 512:
         raise ValueError("Choose at least 512 context tokens.")
-    worker=portable.locate_worker(pc.WORKER)
+    worker=pc.engine_worker(args.backend)
     inventory=devices.inspect(worker,portable.capabilities(worker))
     report=dict(version="current",system=platform.system(),cpu=platform.machine(),
                 python=platform.python_version(),probe=inventory.status,

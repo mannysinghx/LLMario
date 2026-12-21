@@ -11,28 +11,26 @@ Use a trusted local GGUF chat model with an embedded template. No model weights 
 
 ### Choose the inference engine
 
-In **Settings → Inference engine**, select **llama.cpp** (default) or **Vortex**
-(experimental). Studio remembers the selection. The session label shows the
-active engine and device. Switching reloads the weights and retains the chat.
-Vortex runs on loopback with a private token for each session. Its supported
-GGUF architectures are llama, qwen2, qwen3, qwen3moe, qwen4exp and kimi-linear. Individual
-tensor formats and devices can have additional restrictions. Cache qualification,
-custom performance profiles and constrained output require llama.cpp.
+In **Settings → Inference engine**, select **LLMario2 Native** (default, the
+optimized llama.cpp fork) or **llama.cpp** (upstream). Studio remembers the choice
+and reloads the current model when you switch. Both run locally. Existing
+installations start on Native when upgrading from the previous picker.
 
-For **Kimi Linear 48B-A3B Instruct** select Vortex with Automatic or CPU. Vortex uses CPU with memory-mapped GGUF weights and an eight-token prefill chunk. Metal and Vulkan are unavailable for this architecture. With llama.cpp, try **Device → CPU (memory mapped)** with 2,048 context tokens on the bundled Mac
-worker. For single-file Kimi Linear GGUFs this mode estimates the working set
-of mapped experts, keeps the regular memory reserve and disables repacking.
-Long prompts can touch more pages, increase disk traffic and slow responses.
+For **Kimi Linear 48B-A3B Instruct** on a memory-limited Mac, try **Device → CPU
+(memory mapped)** with 2,048 context tokens. Long prompts can touch more pages,
+increase disk traffic and slow responses.
 
 ```sh
-./llmario --backend vortex --doctor /path/to/qwen.gguf
-./llmario --backend vortex /path/to/qwen.gguf --ask "What is 17 plus 25?"
-./llmario --backend llamacpp --device cpu --low-memory --context 2048 /path/to/kimi.gguf --ask "What is 17 plus 25?"
+./llmario --backend native /path/to/qwen.gguf --ask "What is 17 plus 25?"
+./llmario --backend llamacpp /path/to/qwen.gguf --ask "What is 17 plus 25?"
 ```
 
-The Mac source build compiles Vortex with Cargo from the sibling
-`vortex-engine` workspace. Portable installs can set `LLMARIO_VORTEX` to the
-absolute path of a trusted Vortex executable supporting `--require-api-key`.
+The Mac package includes both workers. For a source build, set
+`LLMARIO_STOCK_SERVER` to the absolute path of the upstream llama-server
+executable (tested with build 13132, commit 756aea708) before running
+`bash build-app.sh`. Other platforms require a matching upstream
+`llama-server` (Windows `llama-server.exe`) beside the platform runtime.
+The existing `LLMARIO_LOCAL_WORKER` override applies to the Native slot only.
 
 ### Community model downloads
 

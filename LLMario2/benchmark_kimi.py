@@ -39,8 +39,7 @@ def run(model, backend, repeats):
         "--cpu-threads",
         "12",
     ]
-    if backend == "llamacpp":
-        flags.append("--low-memory")
+    flags.append("--low-memory")
     args = desktop.arguments().parse_args(flags)
     with tempfile.TemporaryDirectory() as tmp:
         start = time.perf_counter()
@@ -64,26 +63,25 @@ def run(model, backend, repeats):
                 ),
                 flush=True,
             )
-            if backend == "llamacpp":
-                req = Request(
-                    endpoint[0] + "/apply-template",
-                    json.dumps(
-                        dict(messages=[dict(role="user", content=PROMPT)])
-                    ).encode(),
-                    {
-                        "Content-Type": "application/json",
-                        "Authorization": "Bearer " + endpoint[1],
-                    },
+            req = Request(
+                endpoint[0] + "/apply-template",
+                json.dumps(
+                    dict(messages=[dict(role="user", content=PROMPT)])
+                ).encode(),
+                {
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer " + endpoint[1],
+                },
+            )
+            with desktop.local.open(req, timeout=10) as r:
+                rendered = json.load(r)
+                expected = (
+                    "<|im_user|>user<|im_middle|>"
+                    + PROMPT
+                    + "<|im_end|><|im_assistant|>assistant<|im_middle|>"
                 )
-                with desktop.local.open(req, timeout=10) as r:
-                    rendered = json.load(r)
-                    expected = (
-                        "<|im_user|>user<|im_middle|>"
-                        + PROMPT
-                        + "<|im_end|><|im_assistant|>assistant<|im_middle|>"
-                    )
-                    assert rendered["prompt"] == expected, rendered
-                    print(json.dumps(rendered), flush=True)
+                assert rendered["prompt"] == expected, rendered
+                print(json.dumps(rendered), flush=True)
             endpoint.uncached = True
             endpoint.meter = Meter()
             rows = []
@@ -103,7 +101,6 @@ def run(model, backend, repeats):
                     **endpoint.meter.row,
                 )
                 # Both engines emit one visible character per SSE text delta.
-                # llama.cpp includes EOS in its usage count, Vortex excludes it.
                 assert row["answer"] == "1,2,3,4,5,6,7,8" and len(parts) == 15, row
                 row["decode_tps"] = 14 / (arrivals[-1] - arrivals[0])
                 print(json.dumps(row), flush=True)
@@ -132,12 +129,12 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("--repeats", type=int, default=5)
-    parser.add_argument("--backend", choices=["vortex", "llamacpp"])
+    parser.add_argument("--backend", choices=["native", "llamacpp"])
     parser.add_argument("--reverse", action="store_true")
     options = parser.parse_args()
     if options.repeats < 1:
         parser.error("--repeats must be positive")
-    engines = ["llamacpp", "vortex"]
+    engines = ["llamacpp", "native"]
     if options.reverse:
         engines.reverse()
     for engine in [options.backend] if options.backend else engines:

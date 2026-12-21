@@ -1,6 +1,7 @@
 """Run live tests with LLMARIO_TEST_QWEN and optionally LLMARIO_TEST_KIMI."""
 from pathlib import Path
 import os
+import sys
 import tempfile
 import time
 import unittest
@@ -32,9 +33,10 @@ class GeometryTests(unittest.TestCase):
 class LiveTests(unittest.TestCase):
     @unittest.skipUnless(QWEN, "set LLMARIO_TEST_QWEN")
     def test_private_worker(self):
-        args = desktop.arguments().parse_args([QWEN, "--backend", "vortex", "--context", "2048"])
+        args = desktop.arguments().parse_args([QWEN, "--backend", "native", "--context", "2048"])
         with tempfile.TemporaryDirectory() as tmp, desktop.session(args, Path(tmp)) as session:
             endpoint = session[0]
+            self.assertEqual(endpoint.worker,desktop.pc.WORKER)
             url, key = endpoint
             for headers in ({}, {"Authorization":"Bearer wrong"}):
                 with self.assertRaises(HTTPError) as err:
@@ -45,12 +47,29 @@ class LiveTests(unittest.TestCase):
         with self.assertRaises(ProcessLookupError):
             os.kill(endpoint.pid, 0)
 
-    @unittest.skipUnless(KIMI, "set LLMARIO_TEST_KIMI")
-    def test_kimi_requires_cpu(self):
-        args = desktop.arguments().parse_args([KIMI, "--backend", "vortex", "--device", "metal"])
-        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "Kimi Linear.*CPU"):
-            with desktop.session(args, Path(tmp)):
-                self.fail("Unexpected worker")
+    def test_selection(self):
+        self.assertEqual(desktop.arguments().parse_args([]).backend,"native")
+        self.assertEqual(set(desktop.pc.ENGINES),{"native","llamacpp"})
+        with patch.object(desktop.pc, "STOCK", Path("/missing/llama-server")):
+            with self.assertRaises(FileNotFoundError):
+                desktop.pc.engine_worker("llamacpp")
+
+    @unittest.skipUnless(sys.platform=="darwin", "macOS Studio")
+    def test_picker_upgrade_and_restart(self):
+        import studio_host
+        with tempfile.TemporaryDirectory() as tmp:
+            state=Path(tmp)
+            for old in ("llamacpp","vortex"):
+                studio_host.save_json(state/"studio.json", dict(backend=old,context=4096))
+                host=studio_host.Studio(state,lambda _:None)
+                self.assertEqual(host.settings["backend"],"native")
+                self.assertEqual(host.settings["context"],4096)
+                host.dispatch("settings",dict(backend="llamacpp",context=4096,
+                              power="auto",device="auto",thinking="auto"),None)
+                host.close()
+                reopened=studio_host.Studio(state,lambda _:None)
+                self.assertEqual(reopened.settings["backend"],"llamacpp")
+                reopened.close()
 
     def exercise_studio(self, model, engines, device="auto"):
         import studio_host
@@ -76,7 +95,7 @@ class LiveTests(unittest.TestCase):
                     self.assertTrue(row["context"], row["detail"])
                     host.dispatch("open", dict(options,path=row["path"]), None)
                     label = wait("ready")
-                    self.assertIn("Vortex" if engine=="vortex" else "llama.cpp", label)
+                    self.assertIn(desktop.pc.ENGINES[engine], label)
                     host.dispatch("ask", dict(id=i, prompt=PROMPT, thinking="auto", mode="local"), None)
                     wait("done")
                     answer = host.histories[i][-1]["content"].strip()
@@ -89,9 +108,8 @@ class LiveTests(unittest.TestCase):
 
     @unittest.skipUnless(QWEN, "set LLMARIO_TEST_QWEN for macOS Studio")
     def test_studio_switch(self):
-        self.exercise_studio(QWEN, ["llamacpp", "vortex", "llamacpp"])
+        self.exercise_studio(QWEN, ["native", "llamacpp", "native"])
 
     @unittest.skipUnless(KIMI and os.getenv("LLMARIO_LOAD_KIMI"), "opt in to loading Kimi")
     def test_kimi_studio(self):
-        self.exercise_studio(KIMI, ["llamacpp"], "cpu-mmap")
-        self.exercise_studio(KIMI, ["vortex"])
+        self.exercise_studio(KIMI, ["native","llamacpp"], "cpu-mmap")

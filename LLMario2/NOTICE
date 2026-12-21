@@ -4,6 +4,7 @@ Copyright 2026 The LLMario Authors
 This product is licensed under the Apache License, Version 2.0 (see LICENSE).
 
 This preview bundles a modified llama.cpp / ggml worker (MIT).
+The Mac package also includes the upstream llama.cpp server (MIT).
 See LICENSE-llama.cpp. Users may supply their own compatible worker.
 
 Model weights are downloaded by the user from their publishers and are governed by each

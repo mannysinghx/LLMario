@@ -7,6 +7,22 @@ LINUX=platform.system()=="Linux"
 BIN=ROOT/("linux" if LINUX else "bin")
 from platforms import binaries
 GATEWAY,WORKER=binaries(ROOT)
+STOCK=WORKER.with_name("llama-server.exe" if os.name=="nt" else "llama-server")
+ENGINES={"native":"LLMario2 Native","llamacpp":"llama.cpp"}
+
+def engine_worker(engine):
+    import portable
+    if engine=="native":
+        return portable.locate_worker(WORKER)
+    if engine!="llamacpp":
+        raise ValueError("Choose LLMario2 Native or llama.cpp.")
+    if not STOCK.is_file() or not os.access(STOCK,os.X_OK):
+        raise FileNotFoundError(f"Install upstream llama-server at {STOCK} or select LLMario2 Native.")
+    return STOCK
+
+def bundled(worker):
+    return worker in (WORKER, STOCK)
+
 M=1024**2
 
 def environment(home):

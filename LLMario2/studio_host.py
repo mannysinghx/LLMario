@@ -66,6 +66,9 @@ class Studio:
         self.folders = state / "model-folders.json"
         self.prefs = state / "studio.json"
         self.settings = read_json(self.prefs, {})
+        # The previous picker used "llamacpp" for the optimized Native build.
+        if self.settings.get("engineVersion")!=2 or self.settings.get("backend") not in pc.ENGINES:
+            self.settings.update(backend="native",engineVersion=2)
         self.current_model = None
         self.profiles = state / "model-controls.json"
         self.saved_profiles = read_json(self.profiles, {})
@@ -90,15 +93,8 @@ class Studio:
 
     def scan(self, roots, args):
         roots = [Path(p) for p in roots if Path(p).exists()]
-        mapped = args.get("device")=="cpu-mmap" or args.get("backend")=="vortex"
+        mapped = args.get("device")=="cpu-mmap"
         entries = library.scan(roots, args["context"], args["power"], recursive=True, mapped_cpu=mapped)[1] if roots else []
-        if args.get("backend") == "vortex":
-            import vortex_worker
-            for entry in entries:
-                if entry.model and entry.model["architecture"] not in vortex_worker.ARCHITECTURES:
-                    entry.context = 0
-                    entry.status = "Unsupported"
-                    entry.detail = "Vortex cannot load this architecture. Choose llama.cpp in Settings."
         self.entries.update({str(e.path): e for e in entries})
         return [dict(e.summary(), path=str(e.path), title=e.title,
                      size=(e.model or {}).get("size_bytes", 0)) for e in entries]
@@ -122,7 +118,7 @@ class Studio:
             for row in rows:
                 row["minimum"] = (pc.runtime_bytes(row["approxBytes"]) * 5 + 3) // 4
             return dict(models=rows, folder=str(self.destination), memory=memory, web=self.web_options,
-                        settings=self.settings, worker=str(pc.WORKER))
+                        settings=self.settings, worker=str(pc.STOCK if self.settings["backend"]=="llamacpp" else pc.WORKER))
         if op in ("modelControls","profileActive"):
             path=self.current_model
             if not path or data.get("path")!=path:
@@ -182,8 +178,8 @@ class Studio:
             ns.NSWorkspace.sharedWorkspace().activateFileViewerSelectingURLs_([ns.NSURL.fileURLWithPath_(str(path))])
             return
         if op == "settings":
-            engine=data.get("backend","llamacpp")
-            if engine not in ("llamacpp","vortex"):
+            engine=data.get("backend",self.settings["backend"])
+            if engine not in pc.ENGINES:
                 raise ValueError("Unknown inference backend.")
             self.settings["backend"]=engine
             self.settings.update({k:data[k] for k in ("power","context","device","thinking")})
@@ -297,7 +293,7 @@ class Studio:
             self.current_model=None
             entry = self.entries[data["path"]]
             self.jobs.put(("open", (entry.path, data["context"], data["power"], entry, data["device"],
-                                       data.get("backend",self.settings.get("backend","llamacpp")))))
+                                       data.get("backend",self.settings["backend"]))))
         elif op == "ask":
             self.active = data["id"]
             self.stop.clear()
@@ -321,7 +317,7 @@ class Studio:
         elif op in ("unload","doctor","assess","check"):
             self.stop.clear()
             if op=="unload":self.current_model=None
-            self.jobs.put((op, None))
+            self.jobs.put((op, self.settings["backend"] if op=="doctor" else None))
         elif op == "copy":
             board = ns.NSPasteboard.generalPasteboard()
             board.clearContents()

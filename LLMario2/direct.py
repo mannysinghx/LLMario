@@ -39,7 +39,7 @@ def threads():
 def prepare(home,model,port,requested=8192,limit=None,mode="auto",worker=None):
     if mode not in ("auto","conservative","draft"):raise ValueError(mode)
     worker=worker or pc.WORKER
-    if worker!=pc.WORKER and model.get("on_demand_bytes"):
+    if not pc.bundled(worker) and model.get("on_demand_bytes"):
         model=dict(model,on_demand_bytes=0)
     free=pc.available()
     plan=pc.plan(model,min(free,limit) if limit is not None else free,requested)
@@ -47,8 +47,8 @@ def prepare(home,model,port,requested=8192,limit=None,mode="auto",worker=None):
     key=secrets.token_hex(32)
     secret=home/"access"
     with os.fdopen(os.open(secret,os.O_CREAT|os.O_EXCL|os.O_WRONLY,0o600),"w") as f:f.write(key+"\n")
-    apple=worker==pc.WORKER and platform.system()=="Darwin" and platform.machine()=="arm64"
-    cpu=pc.LINUX and worker==pc.WORKER
+    apple=pc.bundled(worker) and platform.system()=="Darwin" and platform.machine()=="arm64"
+    cpu=pc.LINUX and pc.bundled(worker)
     headroom=plan["available_bytes"]-plan["estimated_bytes"]
     wide=apple and headroom>2048*pc.M and not plan["reduced"] and mode!="conservative"
     count=str(threads())
@@ -60,7 +60,7 @@ def prepare(home,model,port,requested=8192,limit=None,mode="auto",worker=None):
     if apple or cpu:cmd+=["--n-gpu-layers","999" if apple else "0"]
     if mode!="conservative":
         cmd+=["--no-warmup"]
-        if worker==pc.WORKER:
+        if pc.bundled(worker):
             # The active slot keeps the prompt. Never serialize a second
             # copy of a discarded conversation for a different session.
             cmd[cmd.index("--cache-ram")+1]="0"

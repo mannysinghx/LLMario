@@ -194,7 +194,7 @@ class ChatLayout:
         label(win,"Settings",20,bold=True).grid(row=0,column=0,sticky="w")
         label(win,"Engine, device, speed and context apply on the next load.",12,MUTED).grid(row=1,columnspan=2,pady=(6,14))
         for i,(name,title,choices,value) in enumerate([
-            ("backend","Inference engine",("llamacpp","vortex"),"llamacpp"),
+            ("backend","Inference engine",("LLMario2 Native","llama.cpp"),"LLMario2 Native"),
             ("device","Device",("auto","cpu"),"auto"),("power","Performance",("auto","eco","fixed","learn"),"auto"),
             ("context","Context length",(4096,8192,12288,16384,24576,32768,65536),"8192"),
             ("thinking","Thinking",("auto","default"),"auto")],2):

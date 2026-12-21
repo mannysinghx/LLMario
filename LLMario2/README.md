@@ -2,7 +2,7 @@
 
 [Download the prerelease](https://github.com/mannysinghx/LLMario/releases/tag/llmario2-beta-1) · [Quick start](QUICKSTART.md) · [Original LLMario](../README.md)
 
-LLMario2 is a separate desktop build with a local inference engine, model discovery, GGUF downloads, chat, optional web research and optional image tools. The original LLMario app and release line remain available.
+LLMario2 is a separate desktop build with a local inference engine, model discovery, GGUF downloads, chat, optional web research and optional image tools. The original LLMario app and release line remain available. The Mac source build offers LLMario2 Native (default) and upstream llama.cpp in Settings. See [engine setup](QUICKSTART.md#choose-the-inference-engine) for build requirements.
 
 ## Standalone downloads
 
