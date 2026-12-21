@@ -132,26 +132,20 @@ main { max-width: 1080px; margin: 0 auto; padding: 0 16px; }
 .btn.beta span { font-size: 12px; font-weight: 400; }
 .btn.beta:hover { background: #3533af; }
 .beta-notes { display: inline-block; margin-top: 14px; color: var(--accent-strong); font-size: 13px; font-weight: 600; }
-.beta-bench { background: var(--panel); padding: 20px; border-radius: 14px; font-size: 13px; }
-.beta-bench h3 { margin: 0; font-size: 19px; }
-.beta-bench p { margin: 6px 0 0; color: var(--muted); }
-.beta-bench ul { padding: 0; margin: 12px 0; }
-.beta-bench li { display: grid; align-items: center; grid-template-columns: 68px 1fr 44px; gap: 8px; font-variant-numeric: tabular-nums; }
-.beta-bench li + li { margin-top: 4px; }
-.beta-bench li > :last-child { text-align: right; }
-.beta-bench li:first-child, .beta-bench summary { color: var(--accent-strong); }
-.beta-bench meter { width: 100%; min-width: 0; height: 8px; border: none; background: var(--bg-soft); border-radius: 4px; appearance: none; --bar: var(--muted); }
-.beta-bench li:first-child meter { --bar: var(--accent); }
-.beta-bench meter::-webkit-meter-bar { background: var(--bg-soft); border: none; height: 8px; }
-.beta-bench meter::-webkit-meter-optimum-value { background: var(--bar); border-radius: 4px; }
-.beta-bench meter::-moz-meter-bar { background: var(--bar); border-radius: 4px; }
-.beta-bench details { padding: 0; margin: 0; border: none; }
+.beta-guide { background: var(--panel); padding: 20px; border-radius: 14px; font-size: 13px; }
+.beta-guide h3 { margin: 0; font-size: 19px; }
+.beta-guide p { margin: 6px 0 0; color: var(--muted); }
+.beta-guide p + p { margin-top: 12px; }
+.beta-guide summary { color: var(--accent-strong); }
+.beta-guide details { padding: 0; margin: 14px 0 0; border: none; }
+.beta-extras { display: flex; gap: 6px 14px; flex-wrap: wrap; font-size: 13px; margin-top: 16px; }
+.beta-extras a { text-decoration: underline; text-underline-offset: 3px; }
 @media (max-width: 820px) {
   .beta-cta { grid-template-columns: 1fr; max-width: 540px; gap: 16px; padding: 16px; }
 }
 @media (max-width: 465px) {
   .beta-downloads { grid-template-columns: 1fr; }
-  .beta-bench { padding: 16px; }
+  .beta-guide { padding: 16px; }
 }
 
 /* Tabs */

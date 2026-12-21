@@ -39,6 +39,8 @@ Copy-Item "$root/_internal/runtimes/windows-amd64/*140*.dll" $upstream
 Copy-Item LICENSE,LICENSE-llama.cpp,LICENSE-jsonhpp,NOTICE,WINDOWS.md "$root/"
 Copy-Item -Recurse docs "$root/"
 python -c "import importlib.metadata as m,pathlib,shutil;import os;dest=pathlib.Path('dist')/os.environ['LLMARIO_PACKAGE_NAME']/'docs';[(dest/(n+'-'+f.name)).write_bytes(f.locate().read_bytes()) for n in ('PySide6','PySide6_Essentials','PySide6_Addons','shiboken6','PyInstaller') for f in m.files(n) if 'dist-info' in str(f) and ('license' in str(f).lower() or 'copying' in str(f).lower()) and f.locate().is_file()]"
+Remove-Item "dist/$zip" -ErrorAction SilentlyContinue
+if (Test-Path "dist/verify/$name") { throw "Move the previous dist/verify/$name before verifying a new package" }
 Push-Location dist
 7z a -tzip -mx=5 $zip $name | Out-Null
 7z x $zip -overify | Out-Null
@@ -70,6 +72,6 @@ if (Test-Path windows-results.json) {
     Get-Content windows-results.json
 } else {throw "Missing Qwen report. Exit $($process.ExitCode)"}
 if ($process.ExitCode -ne 0) { throw "Qwen test failed with code $($process.ExitCode)" }
-if (Get-Process -Name runtime,'llama-server' -ErrorAction SilentlyContinue | Where-Object Path -like "$PWD/*") {throw 'Worker still running after exit'}
+if (Get-Process -Name runtime,'llama-server' -ErrorAction SilentlyContinue | Where-Object { $_.Path -and $_.Path.StartsWith("$PWD\") }) {throw 'Worker still running after exit'}
 Pop-Location
 Get-FileHash "dist/$zip"

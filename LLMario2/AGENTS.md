@@ -10,3 +10,7 @@ Keep the app title, download links, quick start, website and release notes in sy
 Verify the generated packages and SHA256SUMS before publishing. Only label a
 platform with a new version when its package has been built for that version.
 The original LLMario app has a separate release line.
+
+Build both standalone apps from the same commit, using the same version and tag.
+Run test_release_sync before packaging. Include the Windows x64 Native ZIP,
+Mac DMG, Mac ZIP and Python portable ZIP together in SHA256SUMS.

@@ -1,6 +1,6 @@
-# LLMario2 2.1.0 Beta 1
+# LLMario2 2.2.0 Beta 1
 
-This prerelease adds appearance controls, model library management and more options for running large local models on Apple silicon.
+Windows and Mac now share one Studio release. Both include LLMario2 Native and upstream llama.cpp. Windows runs on CPU. Apple silicon supports Metal and optional local image tools.
 
 ## What's new
 
@@ -12,8 +12,9 @@ This prerelease adds appearance controls, model library management and more opti
 ## Downloads
 
 - **Mac DMG** for Apple silicon. Drag the app into Applications. The standalone app keeps the Beta 1 settings directory for compatibility.
+- **Windows Native ZIP** for x64 CPUs with AVX2. Extract the entire ZIP into a new folder. Open **LLMario2 2.2.0 Beta 1.exe** next to the _internal folder. The executable is unsigned.
 - **Mac ZIP** for a writable folder with the bundled CLI. Keep the launcher beside the app. Preferences stay in the adjacent LLMario Data folder.
-- **Portable ZIP** for Python 3.11 or later. Includes Apple silicon and Linux ARM64 workers. The new Studio interface requires macOS.
-- **SHA256SUMS** covers all three packages.
+- **Portable ZIP** for Python 3.11 or later. Includes Apple silicon and Linux ARM64 workers. For Studio on Windows use the Native ZIP.
+- **SHA256SUMS** covers all four packages.
 
-The Mac app is ad hoc signed and has no Apple notarization. Model weights are separate downloads. The [Windows standalone build](https://github.com/mannysinghx/LLMario/releases/tag/llmario2-beta-1) remains at Beta 1.
+The Mac app is ad hoc signed and has no Apple notarization. Model weights are separate downloads.

@@ -264,8 +264,12 @@ class Studio:
             # Avoid blocking the UI on an external drive that is asleep.
             def storage():
                 try:
-                    mount = next((p for p in path.parents if p.is_mount()), Path("/"))
-                    return dict(volume=mount.name or (mount.drive if os.name=="nt" else "Mac"), free=shutil.disk_usage(path).free)
+                    if path == self.state / "models" and not path.exists():
+                        disk = self.state
+                    else:
+                        disk = path
+                    mount = next((p for p in (disk, *disk.parents) if p.is_mount()), Path(disk.anchor))
+                    return dict(volume=mount.name or (mount.drive if os.name=="nt" else "Mac"), free=shutil.disk_usage(disk).free)
                 except OSError:
                     return None
             self.background(request, storage)

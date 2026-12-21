@@ -24,7 +24,7 @@ jobs:
           python-version: '3.12'
           architecture: x64
       - name: Run engine selection tests
-        run: python -B -m unittest test_windows_native
+        run: python -B -m unittest test_windows_native test_release_sync
       - name: Check out the pinned upstream for a clean manual build
         if: github.event_name == 'workflow_dispatch'
         uses: actions/checkout@v4

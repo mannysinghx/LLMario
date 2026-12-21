@@ -468,6 +468,8 @@ def _session(args,state,probe=None,spare=None):
                             elapsed=time.monotonic()-started
                             time.sleep(.008 if .1<elapsed<1.5 and plan.get("profile")=="adaptive" else .02)
                     else:
+                        if native=="cpu-x64" and child.returncode in (0xC000001D, -1073741795):
+                            raise StartupFailure("Unsupported CPU instruction. This Windows build requires AVX2.", Path(model["path"]))
                         if probe:raise RuntimeError("Cache test worker failed to start. Keeping the default cache.")
                         if receipt and plan.get("kv")=="q8_0":receipt.unlink(missing_ok=True)
                         if paired:

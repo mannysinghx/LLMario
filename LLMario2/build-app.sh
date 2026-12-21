@@ -1,6 +1,7 @@
 #!/bin/bash
 set -eu
 cd "$(dirname "$0")"
+python3.13 -B -m unittest test_release_sync
 version_info=$(python3.13 -B release_version.py)
 { read -r APP_NAME; read -r SHORT_VERSION; read -r BUILD; read -r PACKAGE; } <<< "$version_info"
 mkdir -p home tmp dist bin

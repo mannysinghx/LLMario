@@ -1,14 +1,14 @@
-# LLMario2 Beta 1 native Windows x64
+# LLMario2 2.2.0 Beta 1 native Windows x64
 
-Extract the entire ZIP into a new folder. Open **LLMario2 Beta 1.exe** beside the _internal folder. No separate Python or model server installation is needed. Choose Discover to download a GGUF or open a trusted model under My models. The Native ZIP includes the LLMario2 x64 CPU worker built from patched llama.cpp sources. It requires an AVX2-capable processor. Engine diagnostics identify the backend as cpu-x64. A configured LLMARIO_LOCAL_WORKER explicitly selects another worker. Extract into a new folder to avoid mixing previous builds. Local vision and image generation require the Mac build. The app saves preferences under %LOCALAPPDATA%/LLMario2/Beta 1. The executable is unsigned.
+Extract the entire ZIP into a new folder. Open **LLMario2 2.2.0 Beta 1.exe** beside the _internal folder. No separate Python or model server installation is needed. Choose Discover to download a GGUF or open a trusted model under My models. The Native ZIP includes the LLMario2 x64 CPU worker built from patched llama.cpp sources. It requires an AVX2-capable processor. Choose LLMario2 Native or upstream llama.cpp in Settings. Both engines run on CPU. Engine diagnostics identify the backend as cpu-x64. A configured LLMARIO_LOCAL_WORKER explicitly selects another worker. Extract into a new folder to avoid mixing previous builds. Local vision and image generation require the Mac build. The app saves preferences under %LOCALAPPDATA%/LLMario2/Beta 1. The executable is unsigned.
 
 Qt and PySide6 are dynamically linked under LGPLv3. See [Qt licensing](https://www.qt.io/licensing/open-source-lgpl-obligations) and [Qt source archives](https://download.qt.io/archive/qt/6.9/6.9.3/). You can replace the shared libraries in _internal with compatible builds.
 
-The instructions below apply only to the older Python portable archive.
+The instructions below apply only to the Python portable archive.
 
 # Windows preview
 
-Native Windows inference has not been validated. Use a writable, private folder and 64-bit Python 3.11 or later with Tk. If you already use a compatible llama-server, set LLMARIO_LOCAL_WORKER to its absolute path before starting LLMario.cmd. This overrides the CPU helper.
+Use a writable, private folder and 64-bit Python 3.11 or later with Tk. If you already use a compatible llama-server, set LLMARIO_LOCAL_WORKER to its absolute path before starting LLMario.cmd. This overrides the CPU helper.
 
 ## Optional CPU setup
 
