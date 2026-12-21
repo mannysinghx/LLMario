@@ -1,0 +1,27 @@
+name: LLMario2 Windows hardware benchmark
+on:
+  push:
+    branches: [codex/llmario2-hardware-benchmark]
+    paths: ['LLMario2/benchmark_windows.py', '.github/workflows/llmario2-hardware.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  measure:
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -B benchmark_windows.py
+        working-directory: LLMario2
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: windows-benchmark
+          path: LLMario2/windows-benchmark.json
+          if-no-files-found: error
