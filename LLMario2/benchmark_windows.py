@@ -71,7 +71,14 @@ def launch(model, root, engine, device, index):
         load = time.perf_counter()-start
         if plan["route"] != device or plan["fallback"] or plan["context"] != CONTEXT:
             raise ValueError("Placement or context changed, rejected " + device)
-        if device != "cpu" and (plan.get("backend") != "vulkan" or not plan.get("gpu_layers")):
+        if platform.system()=="Linux":
+            log = next(root.rglob("startup.log")).read_text(errors="replace")
+            plan["gpu_layers"] = devices.offloaded_layers(log)
+            if device == "cpu" and plan["gpu_layers"]:
+                raise ValueError("CPU baseline offloaded layers")
+        elif device != "cpu" and plan.get("backend") != "vulkan":
+            raise ValueError("Expected Vulkan")
+        if device != "cpu" and not plan.get("gpu_layers"):
             raise ValueError("No verified GPU offload")
         endpoint.uncached = True
         check = desktop.reply(endpoint, [], "What is 2 + 3? Reply with the digit only.", emit=lambda _: None, limit=32)
@@ -93,7 +100,7 @@ def summarize(runs):
         summary[arm] = dict(samples=len(rows), launch_s=median(r["launch_s"] for r in launches),
                             **{k: median(r[k] for r in rows) for k in ("first_ms","total_ms","decode_tps")})
     for arm, result in summary.items():
-        if arm.startswith("Vulkan"):
+        if arm not in ("native","llamacpp"):
             for cpu in ("native","llamacpp"):
                 if cpu in summary:
                     result["decode_vs_"+cpu] = result["decode_tps"]/summary[cpu]["decode_tps"]
