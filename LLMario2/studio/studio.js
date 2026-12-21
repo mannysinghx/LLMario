@@ -618,10 +618,11 @@ function handleEngine(event,value){
   }
 }
 function monitor(){
+  const vulkan=windowsHost && loaded && session.includes("llama.cpp Vulkan");
   const rows=[
-    ["Inference engine",options.backend==="native"?"LLMario2 Native":"llama.cpp"],
-    ["Runtime",setup?(setup.bundled?"LLMario 2 · bundled":"External worker")+" · "+setup.worker:"LLMario 2"],
-    ["Hardware",setup?setup.hardware.devices.map(d=>d.name).join(", ")||setup.cpu:"Run Check setup for device details."],
+    ["Inference engine",vulkan?"llama.cpp Vulkan":options.backend==="native"?"LLMario2 Native":"llama.cpp"],
+    ["Runtime",vulkan?"Bundled · Vulkan":setup?(setup.bundled?"LLMario 2 · bundled":"External worker")+" · "+setup.worker:"LLMario 2"],
+    ["Hardware",setup?setup.hardware.devices.map(d=>d.name+" · "+d.free_mib+" MiB free").join(", ")||(windowsHost?setup.cpu+" · "+setup.hardware.status:setup.cpu):"Run Check setup for device details."],
     ["Loaded model",loaded||"No model loaded"],
     ["Session",session||"Load a model to see device and context."],
     ["Last reply",stats||"Send a message to see speed and time to first text."]
@@ -723,7 +724,7 @@ async function moveModels(token){
 }
 
 function settings(){
-  const body=modal("Settings",el("p","muted","Changing engines or devices reloads the current model. For Kimi Linear on a memory-limited Mac, choose CPU (memory mapped)."));
+  const body=modal("Settings",el("p","muted",windowsHost && setup?.bundled?"Automatic uses llama.cpp Vulkan on a compatible NVIDIA, AMD or Intel GPU. If GPU loading fails, the selected CPU engine takes over. Changing devices reloads your model.":"Changing engines or devices reloads the current model. For Kimi Linear on a memory-limited Mac, choose CPU (memory mapped)."));
   const downloads=el("div","download-preference");
   const path=el("div","path",folder);
   let selectedFolder;
@@ -750,14 +751,19 @@ function settings(){
   const devices=["auto","cpu","cpu-mmap",...(setup?.hardware.devices||[]).map(d=>d.id)];
   const inputs={};
   for(const [name,title,choices] of [
-    ["backend","Inference engine",["native","llamacpp"]],
+    ["backend",windowsHost && setup?.bundled?"CPU engine":"Inference engine",["native","llamacpp"]],
     ["device","Device",[...new Set([...devices,options.device])]],
     ["power","Performance",["auto","eco","fixed","learn"]],
     ["context","Context length (tokens)",[2048,4096,8192,12288,16384,24576,32768,65536]],
     ["thinking","Thinking",controls.toggle||controls.effort?["auto","on","default"]:["auto","default"]]
   ]) {
     const input=inputs[name]=el("select");
-    choices.forEach(v=>input.add(new Option(({auto:"Automatic","cpu-mmap":"CPU (memory mapped)",native:"LLMario2 Native",llamacpp:"llama.cpp"})[v]||v,v)));
+    choices.forEach(v=>{
+      const gpu=name==="device" && setup?.hardware.devices.find(d=>d.id===v);
+      const label=gpu?gpu.name+" · "+gpu.id+" · "+gpu.free_mib+" MiB free":
+        ({auto:"Automatic",cpu:"CPU","cpu-mmap":"CPU (memory mapped)",native:"LLMario2 Native",llamacpp:"llama.cpp"})[v]||v;
+      input.add(new Option(label,v));
+    });
     input.value=choices.includes(options[name])?options[name]:"auto";
     body.append(field(title,input));
   }

@@ -22,6 +22,7 @@ class Inventory:
     selector: bool
     layers: str
     status: str
+    vulkan_worker: str = ""
 
     def summary(self):
         return dict(status=self.status, device_control=self.selector, cpu_control=bool(self.selector or self.layers),
@@ -68,12 +69,39 @@ def inspect(worker, options=None, *, enumerate_devices=True):
         pass
     return Inventory((),selector,layers,"probe failed")
 
+def windows_inventory(root, preference):
+    """Use the actual GPU runtime as the driver probe. CPU runs independently."""
+    if preference=="cpu":
+        return Inventory((),False,"--n-gpu-layers","explicit CPU")
+    gpu = root / "vulkan" / "llama-server.exe"
+    if not gpu.is_file():
+        return Inventory((),False,"--n-gpu-layers","Vulkan runtime unavailable")
+    probe = inspect(gpu)
+    cards = tuple(d for d in probe.devices if d.family=="vulkan" and
+                  not re.search(r"llvmpipe|lavapipe|swiftshader|software rasterizer|microsoft basic",d.name,re.I))
+    status = "Vulkan" if cards else ("Vulkan probe failed" if probe.status=="probe failed" else "No supported Vulkan GPU")
+    return Inventory(cards,True,"--n-gpu-layers",status,str(gpu))
+
+
+def offloaded_layers(log):
+    matches = re.findall(r"offloaded (\d+)/\d+ layers to GPU", log)
+    return int(matches[-1]) if matches else 0
+
+
 def choose(inventory, preference, estimate):
     """Return a requested device, CPU, or None for worker-managed placement."""
     if preference=="cpu":
         if not (inventory.selector or inventory.layers):
             raise ValueError("This worker cannot enforce CPU placement.")
         return "cpu"
+    if inventory.status=="Vulkan runtime unavailable":
+        return "cpu"
+    if inventory.vulkan_worker:
+        # Leave room for the display and driver. The worker fits the layer
+        # count to the remaining dedicated or shared device memory.
+        cards = [d for d in inventory.devices if d.free_mib >= 512 and
+                 (preference=="auto" or preference.casefold()==d.id.casefold())]
+        return max(cards,key=lambda d:d.free_mib,default="cpu")
     if preference!="auto":
         for device in inventory.devices:
             if inventory.selector and device.id.casefold()==preference.casefold():
@@ -101,8 +129,17 @@ def apply(cmd,plan,inventory,preference,native):
         route="metal"
     elif selected:
         flag("--device",selected.id)
+        if inventory.vulkan_worker:
+            cmd[0]=inventory.vulkan_worker
+            flag(inventory.layers,"auto")
+            flag("--fit","on")
+            flag("--fit-target","384")
+            # Warm up before handing the session to the user so allocation
+            # failures can still recover without replaying a prompt.
+            if "--no-warmup" in cmd:cmd.remove("--no-warmup")
+            plan.update(backend="vulkan",selection="worker")
         # External workers retain their own layer split when memory is tight.
-        if inventory.layers and (selected.free_mib<<20)*9 >= plan["estimated_bytes"]*10:
+        if not inventory.vulkan_worker and inventory.layers and (selected.free_mib<<20)*9 >= plan["estimated_bytes"]*10:
             flag(inventory.layers,999)
         route=selected.id
         plan["device_name"]=selected.name
@@ -116,8 +153,10 @@ def apply(cmd,plan,inventory,preference,native):
     return route
 
 def for_launch(worker,options,native,preference):
-    # The supplied Linux ARM and Windows x64 builds are CPU-only. Keep the original launch flags
-    # and avoid spawning a second program for an invariant query.
+    if native=="cpu-x64" and worker is not None:
+        root=worker.parent.parent if worker.parent.name=="upstream" else worker.parent
+        return windows_inventory(root,preference)
+    # CPU-only builds need no extra process.
     if native in ("cpu-arm","cpu-x64") and preference in ("auto","cpu"):
         return Inventory((),False,"--n-gpu-layers","bundled CPU")
     if native=="metal" and preference=="auto":

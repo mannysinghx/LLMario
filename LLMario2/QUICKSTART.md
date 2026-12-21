@@ -1,19 +1,23 @@
-# LLMario2 2.2.0 Beta 1
+# LLMario2 2.3.0 Beta 1
 
 Use a trusted local GGUF chat model with an embedded template. No model weights are bundled. This experimental package is for one user on a private device.
 
 ## Studio for Mac and Windows
 
-Open the DMG on Apple silicon and drag the app into Applications. On Windows x64 with AVX2, extract the entire Native ZIP and run **LLMario2 2.2.0 Beta 1.exe**. Both standalone apps include their engines. See [Windows setup](WINDOWS.md) for details.
+Open the DMG on Apple silicon and drag the app into Applications. On Windows x64 with AVX2, extract the entire Native ZIP and run **LLMario2 2.3.0 Beta 1.exe**. Both standalone apps include their engines. See [Windows setup](WINDOWS.md) for details.
 
 1. Open **Discover** to search the included GGUF catalog by task, name or publisher. The size shown is for one suggested version. **Likely fits** is a preliminary estimate. Choose **Hugging Face** for live public repository search.
 2. Click **Download** to fetch the list of versions and a sample of the model header. Review the file size, available memory and checksum information. Review the full path under **Use default folder** or select **Choose another folder…** for a one-time location. Check **Use this folder by default for future downloads** to remember it after a successful transfer. You can also use **Settings → Default model download folder → Change folder…** and **Save settings**. After changing the default, review the list and choose **Move models** or **Keep in place**. You can revisit **Settings → Move models from previous folder…** to retry skipped files. The move covers detected GGUF chat models in the previous folder, including their shards. Open models, conflicts and image-tool assets stay in place. The app checks the GGUF and any published SHA-256 before offering **Load & chat**.
 3. Use **My models** to reopen a download, open a local file or scan a folder. **Direct download** accepts trusted HTTPS links. Use **Engine** for diagnostics and **Settings** for device, performance, context length and thinking. Changing engines or devices reloads the current model.
 4. Press Return to send and Shift+Return for a new line. **Attach** adds a text document up to 128 KiB. **Monitor** shows the model, session route and reply measurements. **Unload** releases the worker. Chats and attachments stay in memory until you quit.
 
+### Windows GPU acceleration
+
+In the Windows Native ZIP, leave **Device** on **Automatic** for NVIDIA, AMD and Intel Vulkan GPUs. Open **Engine** to check detected devices. The session shows the GPU and layer count after loading. Choose a specific adapter or force CPU in Settings. Both CPU engines share the bundled llama.cpp Vulkan worker and recover to CPU on GPU startup failure. See [Windows setup](WINDOWS.md#gpu-acceleration).
+
 ### Choose the inference engine
 
-In **Settings → Inference engine**, select **LLMario2 Native** (default, the
+In **Settings → Inference engine** (**CPU engine** on Windows), select **LLMario2 Native** (default, the
 optimized llama.cpp fork) or **llama.cpp** (upstream). Studio remembers the choice
 and reloads the current model when you switch. Both run locally. Existing
 installations start on Native when upgrading from the previous picker.
@@ -100,7 +104,7 @@ Search sends the query to Hugging Face. Viewing files requests a repository list
 
 ## Terminal
 
-Open Terminal in the extracted Mac folder alongside LLMario2 2.2.0 Beta 1.app and keep the llmario launcher beside it. In the portable folder use `python3 -B launch.py` instead of `./llmario`. On Windows use `python -B launch.py`. To load a local file, ask a question or start an interactive session, run any of the following.
+Open Terminal in the extracted Mac folder alongside LLMario2 2.3.0 Beta 1.app and keep the llmario launcher beside it. In the portable folder use `python3 -B launch.py` instead of `./llmario`. On Windows use `python -B launch.py`. To load a local file, ask a question or start an interactive session, run any of the following.
 
 ~~~sh
 ./llmario --discover "/path/to/models"
@@ -216,7 +220,7 @@ Use `--goal numbers` for arithmetic, follow-up and sorting, `--goal records` for
 
 In **Settings**, leave **Device** on **auto**. Click **Check setup** to populate the device menu from your worker. Select **cpu** or a reported accelerator to override auto at the next model open. The chat status shows the requested placement. A worker can still put layers on the CPU. The model picker estimates host memory, so check device memory separately.
 
-For NVIDIA, AMD or Intel graphics, supply a trusted local llama-server built with a backend that supports your hardware and drivers. Examples include CUDA, HIP, Vulkan and SYCL. Set LLMARIO_LOCAL_WORKER to its absolute executable path. Keep the runtime libraries supplied with that build beside it. The portable archive does not ship these GPU runtimes. Windows CPU setup is covered in WINDOWS.md.
+For NVIDIA, AMD or Intel graphics in the Python portable archive, supply a trusted local llama-server built with a backend that supports your hardware and drivers. Examples include CUDA, HIP, Vulkan and SYCL. Set LLMARIO_LOCAL_WORKER to its absolute executable path. Keep the runtime libraries supplied with that build beside it. The portable archive does not ship these GPU runtimes. Windows CPU setup is covered in WINDOWS.md.
 
 Use these commands in the extracted folder. Substitute your own model path and the exact accelerator identifier from the first command. On Windows use python instead of python3.
 
@@ -241,7 +245,7 @@ Portable users can list models without starting inference by running `python3 -B
 
 ## Mac application
 
-Unzip LLMario2-2.2.0-beta.1-mac-arm64.zip into a writable folder on an Apple Silicon Mac. Open LLMario2 2.2.0 Beta 1.app, click Open file, select a GGUF and wait for its name to appear. Type a message and press Return. Shift-Return adds a line. Stop ends generation at the next streamed event. New chat keeps your previous conversation in the sidebar for this session. Attach sends a UTF-8 text, Markdown or CSV file with the next question. Keep the document within the model's token budget. It is sent as plain text, including any instructions inside the document.
+Unzip LLMario2-2.3.0-beta.1-mac-arm64.zip into a writable folder on an Apple Silicon Mac. Open LLMario2 2.3.0 Beta 1.app, click Open file, select a GGUF and wait for its name to appear. Type a message and press Return. Shift-Return adds a line. Stop ends generation at the next streamed event. New chat keeps your previous conversation in the sidebar for this session. Attach sends a UTF-8 text, Markdown or CSV file with the next question. Keep the document within the model's token budget. It is sent as plain text, including any instructions inside the document.
 
 The app includes a Python interpreter, Tk and local workers. It creates an adjacent LLMario Data folder for its selection and temporary files. Use a writable folder. This is an ad-hoc signed developer build. Gatekeeper may prevent launching a downloaded copy. It is not notarized.
 
@@ -337,7 +341,7 @@ Tests are skipped for reduced context, low memory headroom, Eco, fallback, quali
 
 ## Portable launcher
 
-Extract LLMario2-2.2.0-beta.1-portable.zip into a writable folder. Use Python 3.11 or later with Tk for the desktop window. The command-line launcher does not need Tk. Apple Silicon and Linux ARM64 with dot product support have included workers. On Windows x64, Linux x64 and other platforms, provide a matching local llama-server using the absolute path in LLMARIO_LOCAL_WORKER. That path names executable code. Use only a trusted local installation. These additional combinations have not been hardware tested.
+Extract LLMario2-2.3.0-beta.1-portable.zip into a writable folder. Use Python 3.11 or later with Tk for the desktop window. The command-line launcher does not need Tk. Apple Silicon and Linux ARM64 with dot product support have included workers. On Windows x64, Linux x64 and other platforms, provide a matching local llama-server using the absolute path in LLMARIO_LOCAL_WORKER. That path names executable code. Use only a trusted local installation. These additional combinations have not been hardware tested.
 
 Example in PowerShell
 

@@ -21,7 +21,10 @@ def session_label(model,plan,mode):
     qwen_batch = f" · Qwen4 batch {plan['prompt_batch']}" if plan.get("qwen4_metal") else ""
     path=Path(model["path"])
     title=library.variant_title(path,path.name[:34])
-    return f'{title}  ·  {plan.get("engine","LLMario2 Native")}  ·  {plan["route"]}{" fallback" if plan["fallback"] else ""}  ·  {plan["context"]:,} tokens  ·  {plan.get("profile",mode)}  ·  KV {plan.get("kv","default")}{desktop.tuning.status(plan)}{qwen_batch}'
+    route=plan["route"]
+    if plan.get("gpu_layers"):
+        route=f'{plan["device_name"]} · {plan["gpu_layers"]} GPU layers'
+    return f'{title}  ·  {plan.get("engine","LLMario2 Native")}  ·  {route}{" fallback" if plan["fallback"] else ""}  ·  {plan["context"]:,} tokens  ·  {plan.get("profile",mode)}  ·  KV {plan.get("kv","default")}{desktop.tuning.status(plan)}{qwen_batch}'
 
 def wait_for_memory(minimum,stop,seconds=6):
     # macOS may report the old worker's resident pages briefly after exit.

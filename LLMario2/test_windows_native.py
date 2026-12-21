@@ -54,3 +54,52 @@ class WindowsNative(TestCase):
         self.assertFalse(any("METAL" in key for key in env))
         native.configure(cmd,plan,"fixed")
         self.assertEqual(backend.environment({},plan)["LLMARIO_REFERENCE"],"1")
+
+class WindowsVulkan(TestCase):
+    def setUp(self):
+        tmp=TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root=Path(tmp.name)
+        self.worker=self.root/"vulkan"/"llama-server.exe"
+        self.worker.parent.mkdir()
+        self.worker.touch()
+
+    def inventory(self, output):
+        result=devices.subprocess.CompletedProcess([],0,"Available devices:\n"+output,"")
+        with patch.object(devices.subprocess,"run",return_value=result) as run:
+            inv=devices.for_launch(self.root/"runtime.exe",None,"cpu-x64","auto")
+            self.assertEqual(run.call_args.args[0],[str(self.worker),"--list-devices"])
+        return inv
+
+    def test_cross_vendor_and_partial_offload(self):
+        inv=self.inventory("""  Vulkan0: Intel(R) Arc(TM) Graphics (8192 MiB, 6200 MiB free)
+  Vulkan1: AMD Radeon RX 7800 XT (16384 MiB, 12000 MiB free)
+  Vulkan2: NVIDIA GeForce RTX 4070 (12288 MiB, 8100 MiB free)
+  Vulkan3: llvmpipe (64000 MiB, 63000 MiB free)""")
+        self.assertEqual(len(inv.devices),3)
+        for pref,expected in (("auto","Vulkan1"),("Vulkan0","Vulkan0"),("vulkan2","Vulkan2")):
+            plan={"estimated_bytes":24<<30}
+            cmd=["runtime.exe","--n-gpu-layers","0","--no-warmup"]
+            self.assertEqual(devices.apply(cmd,plan,inv,pref,"cpu-x64"),expected)
+            self.assertEqual(cmd[0],str(self.worker))
+            self.assertEqual(cmd[cmd.index("--device")+1],expected)
+            self.assertEqual(cmd[cmd.index("--n-gpu-layers")+1],"auto")
+            self.assertEqual(cmd[cmd.index("--fit")+1],"on")
+            self.assertNotIn("--no-warmup",cmd)
+            self.assertEqual(plan["backend"],"vulkan")
+
+    def test_missing_busy_or_unavailable(self):
+        for text,pref in (("  (none)","auto"),("Vulkan0: AMD (8192 MiB, 100 MiB free)","auto"),
+                          ("Vulkan0: NVIDIA (4096 MiB, 3000 MiB free)","Vulkan1")):
+            self.assertEqual(devices.choose(self.inventory(text),pref,1024),"cpu")
+        with patch.object(devices.subprocess,"run",side_effect=OSError) as run:
+            devices.windows_inventory(self.root,"cpu")
+            run.assert_not_called()
+            self.assertEqual(devices.choose(devices.windows_inventory(self.root,"auto"),"auto",1024),"cpu")
+        self.worker.unlink()
+        self.assertEqual(devices.choose(devices.windows_inventory(self.root,"auto"),"Vulkan0",1024),"cpu")
+
+    def test_offload_evidence(self):
+        self.assertEqual(devices.offloaded_layers("load_tensors: offloaded 13/32 layers to GPU"),13)
+        self.assertEqual(devices.offloaded_layers("offloaded 0/32 layers to GPU"),0)
+        self.assertEqual(devices.offloaded_layers("Vulkan0: AMD"),0)

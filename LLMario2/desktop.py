@@ -310,7 +310,8 @@ def session(args,state,probe=None):
             selected=stack.enter_context(_session(retry,state,None,spare))
             selected[2]["fallback"]=True
         worker=selected[0].worker
-        selected[2]["engine"]=pc.ENGINES[engine] if pc.bundled(worker) else "External worker"
+        selected[2]["engine"]=("llama.cpp Vulkan" if selected[2].get("backend")=="vulkan" else
+                               pc.ENGINES[engine] if pc.bundled(worker) else "External worker")
         yield selected
 
 @contextmanager
@@ -329,6 +330,7 @@ def _session(args,state,probe=None,spare=None):
     native=backend.detect(not external).target
     inventory=devices.for_launch(worker,opts if external else None,native,preference)
     retry_cpu=False
+    cpu_worker=worker
     state.mkdir(exist_ok=True,parents=True,mode=0o700)
     store=state/("portable.json" if header_only else "selection.json")
     with tempfile.TemporaryDirectory(dir=state) as folder:
@@ -360,6 +362,7 @@ def _session(args,state,probe=None,spare=None):
             raise ValueError("No supported thinking switch found. Use Auto to keep the model default.")
         mode=direct.select(args.mode,args.model_defaults,external,opts,model,args.context)
         for attempt in range(2):
+            worker=cpu_worker
             with socket.socket() as s:
                 s.bind(("127.0.0.1",0))
                 port=s.getsockname()[1]
@@ -382,14 +385,20 @@ def _session(args,state,probe=None,spare=None):
             options=opts if external else None
             if enabled and compatible:
                 if args.power=="learn":
-                    choice=devices.choose(inventory,preference,plan["estimated_bytes"])
+                    choice=devices.choose(inventory,"cpu" if retry_cpu else preference,plan["estimated_bytes"])
                     placement=(choice.id,choice.name) if isinstance(choice,devices.Device) else choice or native
-                    meter=calibration.Session(state,worker,model,plan["context"],direct.threads(),"auto",placement)
+                    calibration_worker=Path(inventory.vulkan_worker) if inventory.vulkan_worker and isinstance(choice,devices.Device) else worker
+                    meter=calibration.Session(state,calibration_worker,model,plan["context"],direct.threads(),"auto",placement)
                     direct.apply_profile(cmd,plan,meter.profile,options)
                 else:direct.personal_profile(cmd,plan,args.power,options)
             route=devices.apply(cmd,plan,inventory,"cpu" if retry_cpu else preference,native)
+            gpu=plan.get("backend")=="vulkan"
+            if gpu:
+                worker=Path(cmd[0])
             direct.finalize_loading(cmd,plan,getattr(args,"low_memory",False))
-            plan["fallback"]=retry_cpu
+            plan["fallback"]=retry_cpu or (native=="cpu-x64" and not spare and args.device!="cpu"
+                                           and route=="cpu" and (args.device!="auto" or bool(inventory.devices)
+                                                                 or inventory.status in ("Vulkan probe failed","Vulkan runtime unavailable")))
             if args.power == "auto" and (enabled or retry_cpu):
                 direct.desktop_limits(cmd, plan, model, recovery=bool(spare or retry_cpu))
             if budget_model is not model:
@@ -399,7 +408,7 @@ def _session(args,state,probe=None,spare=None):
             if enabled and compatible and args.power not in ("learn","fixed"):
                 receipt=kv.configure(cmd,plan,model,state,options,args.kv,probe)
             paired=(getattr(args,"paired",False) and enabled and compatible and args.power=="auto"
-                    and not (probe or spare or retry_cpu or attempt or getattr(args,"low_memory",False))
+                    and not (gpu or probe or spare or retry_cpu or attempt or getattr(args,"low_memory",False))
                     and direct.paired_prompts(cmd,plan,model,inventory))
             if not paired and enabled and compatible and args.power=="auto" and not probe and not retry_cpu and not spare:
                 if not external and getattr(args,"foreground",False):
@@ -445,6 +454,9 @@ def _session(args,state,probe=None,spare=None):
                 try:
                     child=subprocess.Popen(cmd,env=backend.environment(pc.gguf_env(instance),plan),stdout=output,stderr=output,start_new_session=os.name=="posix",creationflags=subprocess.CREATE_NO_WINDOW if os.name=="nt" else 0)
                 except OSError as error:
+                    if gpu and not attempt:
+                        retry_cpu=True
+                        continue
                     raise StartupFailure(str(error),Path(model["path"])) from error
                 watch=None
                 try:
@@ -468,6 +480,9 @@ def _session(args,state,probe=None,spare=None):
                             elapsed=time.monotonic()-started
                             time.sleep(.008 if .1<elapsed<1.5 and plan.get("profile")=="adaptive" else .02)
                     else:
+                        if gpu and not attempt:
+                            retry_cpu=True
+                            continue
                         if native=="cpu-x64" and child.returncode in (0xC000001D, -1073741795):
                             raise StartupFailure("Unsupported CPU instruction. This Windows build requires AVX2.", Path(model["path"]))
                         if probe:raise RuntimeError("Cache test worker failed to start. Keeping the default cache.")
@@ -483,6 +498,12 @@ def _session(args,state,probe=None,spare=None):
                             mode="conservative"
                             continue
                         raise StartupFailure(log.read_text(errors="replace")[-600:]+"\nModel startup failed. Try a smaller context or model.",Path(model["path"]))
+                    if gpu:
+                        plan["gpu_layers"]=devices.offloaded_layers(log.read_text(errors="replace"))
+                        if not plan["gpu_layers"]:
+                            if attempt:raise StartupFailure("No model layers could be offloaded.",Path(model["path"]))
+                            retry_cpu=True
+                            continue
                     plan["open_seconds"]=time.monotonic()-spawn_start
                     if (isinstance(meter,tuning.Prefill) and plan.get("execution")=="metal-staged"
                             and 0<plan["open_seconds"]<600):

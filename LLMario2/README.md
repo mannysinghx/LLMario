@@ -1,6 +1,6 @@
-# LLMario2 2.2.0 Beta 1
+# LLMario2 2.3.0 Beta 1
 
-[Download the prerelease](https://github.com/mannysinghx/LLMario/releases/tag/llmario2-v2.2.0-beta.1) · [Quick start](QUICKSTART.md) · [Original LLMario](../README.md)
+[Download the prerelease](https://github.com/mannysinghx/LLMario/releases/tag/llmario2-v2.3.0-beta.1) · [Quick start](QUICKSTART.md) · [Original LLMario](../README.md)
 
 LLMario2 is a separate desktop build with a local inference engine, model discovery, GGUF downloads, chat, optional web research and optional image tools. The original LLMario app and release line remain available. Both standalone apps offer LLMario2 Native (default) and upstream llama.cpp in Settings. See [engine setup](QUICKSTART.md#choose-the-inference-engine) for build requirements.
 
@@ -19,7 +19,11 @@ Medians from ten warm requests per engine and model on December 21, 2026. Each p
 
 [Prompts, methodology and historical Vortex results](../benchmarks/results/2026-12-21-apple-m4-max-64gb-llmario2/SUMMARY.md) · [Machine-readable metrics](../benchmarks/results/2026-12-21-apple-m4-max-64gb-llmario2/metrics.json)
 
-## New in 2.2.0 Beta 1
+## New in 2.3.0 Beta 1
+
+Windows Studio automatically detects compatible NVIDIA, AMD and Intel GPUs with the bundled llama.cpp Vulkan worker. Choose a device or CPU engine in **Settings**. If GPU loading fails, Studio falls back to CPU. See [Windows setup](WINDOWS.md#gpu-acceleration).
+
+## Studio features
 
 - Choose a landscape theme and interface font in **Appearance**.
 - Set a default model folder in **Settings** or at download time. Review eligible files before moving them. Open files and destination conflicts stay in place.
@@ -30,12 +34,12 @@ Medians from ten warm requests per engine and model on December 21, 2026. Each p
 
 | Platform | Download | SHA-256 |
 | --- | --- | --- |
-| Apple silicon Mac | [Mac DMG](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.2.0-beta.1/LLMario2-2.2.0-beta.1-mac-arm64.dmg) | [Mac checksums](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.2.0-beta.1/SHA256SUMS) |
-| Windows x64 with AVX2 | [Windows Native ZIP](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.2.0-beta.1/LLMario2-2.2.0-beta.1-Windows-x64-Native.zip) | [Native ZIP checksum](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.2.0-beta.1/SHA256SUMS) |
+| Apple silicon Mac | [Mac DMG](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.3.0-beta.1/LLMario2-2.3.0-beta.1-mac-arm64.dmg) | [Mac checksums](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.3.0-beta.1/SHA256SUMS) |
+| Windows x64 with AVX2 | [Windows Native ZIP](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.3.0-beta.1/LLMario2-2.3.0-beta.1-Windows-x64-Native.zip) | [Native ZIP checksum](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.3.0-beta.1/SHA256SUMS) |
 
-**Mac.** Open the DMG, drag LLMario2 2.2.0 Beta 1 into Applications and eject the disk image. The app uses Metal and saves preferences in `~/Library/Application Support/LLMario2/Beta 1`. It is ad hoc signed and has no Apple notarization.
+**Mac.** Open the DMG, drag LLMario2 2.3.0 Beta 1 into Applications and eject the disk image. The app uses Metal and saves preferences in `~/Library/Application Support/LLMario2/Beta 1`. It is ad hoc signed and has no Apple notarization.
 
-**Windows.** Extract all files into a new folder. Launch **LLMario2 2.2.0 Beta 1.exe** beside the `_internal` folder. The app is unsigned. Windows may show a publisher warning. Preferences are stored in `%LOCALAPPDATA%/LLMario2/Beta 1`.
+**Windows.** Extract all files into a new folder. Launch **LLMario2 2.3.0 Beta 1.exe** beside the `_internal` folder. The app is unsigned. Windows may show a publisher warning. Preferences are stored in `%LOCALAPPDATA%/LLMario2/Beta 1`.
 
 Both standalone apps include Python and the LLMario2 engine, which builds on llama.cpp. The **Native** ZIP adds the optimized x64 CPU worker, native GGUF header reader, adaptive threading and guarded token selection. The earlier Windows ZIP used a stock worker. When a model is loaded, look for **LLMario2 Native** or **llama.cpp** in the session label. A custom `LLMARIO_LOCAL_WORKER` overrides the bundled worker.
 
@@ -49,9 +53,9 @@ Local chat runs on your computer. Web tools can send queries to external service
 
 ## Portable package and development
 
-The [Python portable ZIP](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.2.0-beta.1/LLMario2-2.2.0-beta.1-portable.zip) requires Python 3.11 or later and includes Apple silicon and Linux ARM64 workers. It requires a separate worker on Windows.
+The [Python portable ZIP](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.3.0-beta.1/LLMario2-2.3.0-beta.1-portable.zip) requires Python 3.11 or later and includes Apple silicon and Linux ARM64 workers. It requires a separate worker on Windows.
 
-For the exact standalone build sources, see the [shared release tag](https://github.com/mannysinghx/LLMario/tree/llmario2-v2.2.0-beta.1/LLMario2). The instructions below build ZIP packages from this checkout.
+For the exact standalone build sources, see the [shared release tag](https://github.com/mannysinghx/LLMario/tree/llmario2-v2.3.0-beta.1/LLMario2). The instructions below build ZIP packages from this checkout.
 
 This directory contains the app source, selected regression tests and native patches. The original Rust workspace builds separately. For a packaging build, verify and extract the portable release and copy its `bin/` and `linux/` directories here. These prebuilt binaries are distributed as release assets. The [native notes](native/README.md) describe engine development.
 

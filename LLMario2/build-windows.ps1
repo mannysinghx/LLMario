@@ -36,6 +36,14 @@ Expand-Archive build/upstream.zip build/upstream -Force
 New-Item -ItemType Directory -Force $upstream | Out-Null
 Copy-Item build/upstream/llama-server.exe,build/upstream/*.dll,build/upstream/LICENSE* $upstream
 Copy-Item "$root/_internal/runtimes/windows-amd64/*140*.dll" $upstream
+# Isolate the Vulkan DLLs so a missing or broken GPU driver cannot affect either CPU engine.
+$vulkan = "$root/_internal/runtimes/windows-amd64/vulkan"
+Invoke-WebRequest 'https://github.com/ggml-org/llama.cpp/releases/download/b13132/llama-b13132-bin-win-vulkan-x64.zip' -OutFile build/vulkan.zip
+if ((Get-FileHash build/vulkan.zip).Hash -ne '19059082b3e4d7bc300a0283c15238fb0e3050d366195a4d1248df429b3c33fa') {throw 'Vulkan engine hash mismatch'}
+Expand-Archive build/vulkan.zip build/vulkan -Force
+New-Item -ItemType Directory -Force $vulkan | Out-Null
+Copy-Item build/vulkan/llama-server.exe,build/vulkan/*.dll,build/vulkan/LICENSE* $vulkan
+Copy-Item "$root/_internal/runtimes/windows-amd64/*140*.dll" $vulkan
 Copy-Item LICENSE,LICENSE-llama.cpp,LICENSE-jsonhpp,NOTICE,WINDOWS.md "$root/"
 Copy-Item -Recurse docs "$root/"
 python -c "import importlib.metadata as m,pathlib,shutil;import os;dest=pathlib.Path('dist')/os.environ['LLMARIO_PACKAGE_NAME']/'docs';[(dest/(n+'-'+f.name)).write_bytes(f.locate().read_bytes()) for n in ('PySide6','PySide6_Essentials','PySide6_Addons','shiboken6','PyInstaller') for f in m.files(n) if 'dist-info' in str(f) and ('license' in str(f).lower() or 'copying' in str(f).lower()) and f.locate().is_file()]"
@@ -46,6 +54,7 @@ Push-Location dist
 7z x $zip -overify | Out-Null
 Set-Location "verify/$name"
 if ((Get-FileHash "_internal/$worker").Hash -ne $nativeHash) {throw 'Runtime hash changed'}
+if (!(Test-Path '_internal/runtimes/windows-amd64/vulkan/ggml-vulkan.dll')) {throw 'Missing Vulkan backend'}
 if (Test-Path '_internal/windows-cpu') {throw 'Unexpected stock server'}
 & "./_internal/$worker" --version
 $report = Join-Path $PWD 'test.txt'

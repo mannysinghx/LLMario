@@ -31,7 +31,7 @@
         <img class="hero-icon" src="icon.png" alt="LLMario app icon" width="96" height="96" />
         <p class="announces">
           <a class="announce" href="https://github.com/mannysinghx/LLMario/releases/tag/v0.2.6"><span class="pill new">New</span> 0.2.6: more speed details in the Monitor, long chats keep going, plus Qwen4 →</a>
-          <a class="announce" href="#beta"><span class="pill beta">Beta</span> LLMario2 2.2.0 Beta 1 for Mac and Windows →</a>
+          <a class="announce" href="#beta"><span class="pill beta">Beta</span> LLMario2 2.3.0 Beta 1 for Mac and Windows →</a>
         </p>
         <h1>Run open AI models privately on your Mac or PC</h1>
         <p class="lead">LLMario is a free, open-source app for chatting with open models like Qwen, Gemma, Llama and gpt-oss on your own computer. It picks the right engine for your hardware, checks the model fits in memory before loading it, and keeps local chats on your device.</p>
@@ -43,32 +43,33 @@
         <p class="fine">LLMario 0.2.6 · Free · Apache-2.0 · macOS 13+ (Apple Silicon and Intel) · Windows 10/11 x64 (preview) · command line and local API included · <a href="https://github.com/mannysinghx/LLMario/releases/latest">all downloads and checksums</a></p>
         <section class="beta-cta" id="beta" aria-labelledby="beta-heading">
           <div class="beta-main">
-            <h2 id="beta-heading">LLMario2 2.2.0 Beta 1 <span class="pill beta">Experimental</span></h2>
+            <h2 id="beta-heading">LLMario2 2.3.0 Beta 1 <span class="pill beta">Experimental</span></h2>
             <p>Get the same Studio on Mac and Windows. Switch between LLMario2 Native and llama.cpp in Settings. Both engines are included. You can keep LLMario installed.</p>
             <div class="beta-downloads">
-              <a class="btn beta" href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.2.0-beta.1/LLMario2-2.2.0-beta.1-mac-arm64.dmg">
+              <a class="btn beta" href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.3.0-beta.1/LLMario2-2.3.0-beta.1-mac-arm64.dmg">
                 Download for Mac <span>Apple silicon · DMG</span>
               </a>
-              <a class="btn beta" href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.2.0-beta.1/LLMario2-2.2.0-beta.1-Windows-x64-Native.zip">
+              <a class="btn beta" href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.3.0-beta.1/LLMario2-2.3.0-beta.1-Windows-x64-Native.zip">
                 Download for Windows <span>x64 with AVX2 · Native ZIP</span>
               </a>
             </div>
             <div class="beta-extras">
-              <a href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.2.0-beta.1/LLMario2-2.2.0-beta.1-mac-arm64.zip">Mac ZIP with CLI</a>
-              <a href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.2.0-beta.1/LLMario2-2.2.0-beta.1-portable.zip">Python portable ZIP</a>
-              <a href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.2.0-beta.1/SHA256SUMS">SHA-256 checksums</a>
+              <a href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.3.0-beta.1/LLMario2-2.3.0-beta.1-mac-arm64.zip">Mac ZIP with CLI</a>
+              <a href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.3.0-beta.1/LLMario2-2.3.0-beta.1-portable.zip">Python portable ZIP</a>
+              <a href="https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.3.0-beta.1/SHA256SUMS">SHA-256 checksums</a>
             </div>
-            <a class="beta-notes" href="https://github.com/mannysinghx/LLMario/releases/tag/llmario2-v2.2.0-beta.1">Installation and release notes →</a>
+            <a class="beta-notes" href="https://github.com/mannysinghx/LLMario/releases/tag/llmario2-v2.3.0-beta.1">Installation and release notes →</a>
           </div>
           <div class="beta-guide">
             <h3>What’s new in Studio</h3>
+            <p><strong>Use your Windows GPU.</strong> Studio detects compatible NVIDIA, AMD and Intel GPUs via Vulkan. It falls back to CPU if the GPU can’t load the model.</p>
             <p><strong>Make it yours.</strong> Choose a theme and font in Appearance, or follow your system theme.</p>
             <p><strong>Keep models on an external drive.</strong> Pick a folder once or save it as your default. When you switch folders, review which models to move.</p>
             <p><strong>See RAM and disk space separately.</strong> Try Load via disk for compatible Kimi Linear and Qwen4 models. This still uses RAM and can slow replies.</p>
             <details>
               <summary>Which download should I use?</summary>
               <p>On Apple silicon, drag the app from the DMG into Applications. Metal and optional local image tools require Apple silicon. The Mac app is ad hoc signed and isn’t notarized.</p>
-              <p>On Windows, extract the full ZIP and open LLMario2 2.2.0 Beta 1.exe. The app is unsigned and runs on CPU.</p>
+              <p>On Windows, extract the full ZIP and open LLMario2 2.3.0 Beta 1.exe. The app is unsigned. Update your graphics driver for Vulkan support, or choose CPU in Settings.</p>
               <p>Both standalone apps include Python. Model weights download separately. The portable ZIP requires Python 3.11+ and a separate worker on Windows.</p>
             </details>
           </div>
@@ -269,7 +270,7 @@ print(r.choices[0].message.content)</code></pre><button class="copy" type="butto
         <details><summary>"Engine not installed" / nothing happens when I chat</summary><p>Install an engine (step 1), then reopen LLMario. <strong>Models → Engines</strong> shows what LLMario found. <code>llmario doctor</code> gives full details.</p></details>
         <details><summary>Windows says "Windows protected your PC"</summary><p>The Windows preview isn't code-signed yet, so Microsoft SmartScreen shows this for new apps. Click <strong>More info</strong> → <strong>Run anyway</strong>. Only do this for the installer downloaded from this site or the <a href="https://github.com/mannysinghx/LLMario/releases">GitHub releases page</a>. You can check the download against its <code>.sha256</code> file with <code>Get-FileHash</code> in PowerShell.</p></details>
         <details><summary>macOS says the app can't be opened</summary><p>Official releases are notarized by Apple and open normally. If you received a build from someone else, prefer the GitHub release or install from source.</p></details>
-        <details><summary>Does it use Ollama or send data to a server?</summary><p>No. LLMario runs the open-source engines llama.cpp and MLX directly. LLMario2 2.2.0 Beta 1 also runs locally. If you enable web search, your search queries go to the provider you choose.</p></details>
+        <details><summary>Does it use Ollama or send data to a server?</summary><p>No. LLMario runs the open-source engines llama.cpp and MLX directly. LLMario2 2.3.0 Beta 1 also runs locally. If you enable web search, your search queries go to the provider you choose.</p></details>
         <details><summary>How do I remove it?</summary><p><strong>Mac:</strong> delete LLMario from Applications. <strong>Windows:</strong> Settings → Apps → LLMario → Uninstall. Models and settings are in <code>~/.llmario</code> (Windows: <code>%USERPROFILE%\.llmario</code>); delete that folder to free the space. Remove a source-built command-line tool with <code>cargo uninstall llmario</code>.</p></details>
       </section>
     </main>

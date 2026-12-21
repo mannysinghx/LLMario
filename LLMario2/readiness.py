@@ -32,7 +32,9 @@ def inspect(state, model_path=None, context=8192, power="auto",device="auto",low
         raise PermissionError("Extract LLMario into a writable folder and retry.") from error
     with folder as tmp:
         source={True:"battery",False:"AC",None:"unknown"}[power_source.read()]
-        inventory=devices.inspect(worker,options)
+        target=backend.detect(bundled).target
+        inventory=(devices.for_launch(worker,None,target,device) if target=="cpu-x64"
+                   else devices.inspect(worker,options))
         result=dict(native_header=bool(fast_header.reader()),hardware=inventory.summary(),system=platform.system(),cpu=platform.machine(),
                     worker=backend.detect(bundled).target,source=source,
                     writable=True,worker_help=True,python=platform.python_version(),cpu_budget=direct.threads())
@@ -59,7 +61,7 @@ def inspect(state, model_path=None, context=8192, power="auto",device="auto",low
                           model_status="reduced" if plan["reduced"] else "fits")
             if power!="learn" and (bundled or {"--poll","--poll-batch"}.issubset(options.replace(","," ").split())):
                 direct.personal_profile(cmd,plan,power,None if bundled else options)
-            launch=devices.for_launch(worker,None,result["worker"],device) if bundled and device=="auto" else inventory
+            launch=devices.for_launch(worker,None,target,device) if target=="metal" and device=="auto" else inventory
             devices.apply(cmd,plan,launch,device,result["worker"])
             direct.finalize_loading(cmd,plan,low_memory)
             if power == "auto":
@@ -72,7 +74,7 @@ def inspect(state, model_path=None, context=8192, power="auto",device="auto",low
                 if bundled:
                     import decode_policy
                     decode_policy.configure(cmd,plan,model,worker,state)
-            result["engine"]=plan["engine"]
+            if plan.get("backend")=="vulkan":result["engine"]="llama.cpp Vulkan"
             result["kernel_policy"]=backend.kernel_policy(result["worker"],plan["route"])
             if "buffer_budget_bytes" in plan:
                 result["optional_buffer_budget_MiB"]=plan["buffer_budget_bytes"]//pc.M
@@ -156,7 +158,9 @@ def validate_device(args,state):
     if args.context < 512:
         raise ValueError("Choose at least 512 context tokens.")
     worker=pc.engine_worker(args.backend)
-    inventory=devices.inspect(worker,portable.capabilities(worker))
+    target=backend.detect(pc.bundled(worker)).target
+    inventory=(devices.for_launch(worker,None,target,args.device) if target=="cpu-x64"
+               else devices.inspect(worker,portable.capabilities(worker)))
     report=dict(version=VERSION,system=platform.system(),cpu=platform.machine(),
                 python=platform.python_version(),probe=inventory.status,
                 accelerators=[dict(id=d.id,family=d.family,total_MiB=d.total_mib)
