@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>LLMario2 Beta 1</title>
+    <title>LLMario2</title>
     <link rel="stylesheet" href="styles.css" />
     <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; script-src 'self'; base-uri 'none'; form-action 'none'">
     <script defer src="icons.js"></script>
@@ -13,12 +13,13 @@
     <script defer src="images.js"></script>
     <script defer src="controls.js"></script>
     <script defer src="model-links.js"></script>
+    <script defer src="appearance.js"></script>
     <script defer src="studio.js"></script>
   </head>
   <body>
     <div class="app">
       <aside class="sidebar">
-        <div class="brand"><img src="mark.svg" alt="" width="32" height="32"><strong>LLMario2 <small class="brand-sub">Beta 1</small></strong></div>
+        <div class="brand"><img src="mark.svg" alt="" width="32" height="32"><strong>LLMario2 <small class="brand-sub"></small></strong></div>
         <button id="new-chat" class="btn primary" data-icon="plus">New chat</button>
         <nav aria-label="Models">
           <button class="nav-btn" data-tab="library" data-icon="compass">Discover</button>
@@ -28,6 +29,7 @@
         <nav id="chat-list" class="chat-list" aria-label="Chats"></nav>
         <div class="sidebar-foot">
           <button class="nav-btn" data-tab="engines" data-icon="cpu">Engine</button>
+          <button id="open-appearance" class="nav-btn" data-icon="palette" aria-haspopup="dialog">Appearance</button>
           <button id="open-settings" class="nav-btn" type="button">
             <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M4 6h8m4 0h0M4 14h2m4 0h6M12 6a2 2 0 1 0 4 0 2 2 0 0 0-4 0Zm-6 8a2 2 0 1 0 4 0 2 2 0 0 0-4 0Z" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
             Settings
@@ -39,17 +41,18 @@
       <main id="models-panel">
         <section id="tab-library" class="tab-panel">
           <header class="landscape">
+            <svg class="vista" viewBox="0 0 600 200" aria-hidden="true"><use href="#lake"/></svg>
             <h1>Discover models</h1>
             <p>Find an AI model to run privately on your computer.</p>
+            <div class="tools">
+              <label class="search" data-icon="search">
+                <input id="lib-search" type="search" aria-label="Search models" placeholder="Search by model, creator, or task…" autocomplete="off">
+                <kbd>/</kbd>
+              </label>
+              <button id="abliterated" class="btn" title="Find community models modified to reduce refusals">Abliterated</button>
+              <button id="hub" class="btn" data-icon="search" title="Search public GGUF repositories online">Hugging Face</button>
+            </div>
           </header>
-          <div class="tools">
-            <label class="search" data-icon="search">
-              <input id="lib-search" type="search" aria-label="Search models" placeholder="Search by model, creator, or task…" autocomplete="off">
-              <kbd>/</kbd>
-            </label>
-            <button id="abliterated" class="btn" title="Find community models modified to reduce refusals">Abliterated</button>
-            <button id="hub" class="btn" data-icon="search" title="Search public GGUF repositories online">Hugging Face</button>
-          </div>
           <div id="lib-tasks" class="chips" role="group" aria-label="Filter by task"></div>
           <div class="results">
             <label><input type="checkbox" id="fits"> Fits in memory</label><strong id="lib-count" aria-live="polite">Finding models…</strong>
@@ -59,7 +62,11 @@
         </section>
         <section id="tab-installed" class="tab-panel" hidden>
           <h1>My models</h1>
-          <p class="muted">Open a GGUF model or scan a folder. Your files stay where they are.</p>
+          <div class="resources">
+            <div><strong id="ram-free">Checking RAM…</strong><span id="disk-free"></span></div>
+            <button id="refresh-ram" class="btn small">Refresh RAM</button>
+          </div>
+          <p class="muted">Files stay on disk. Memory-mapped CPU loads weights as needed and can be slower.</p>
           <div class="tools"><button class="btn" id="open-file">Open file…</button><button class="btn" id="scan">Add folder…</button><button class="btn" id="common">Find on computer</button><button class="btn" id="direct">Direct download</button></div>
           <input type="search" id="local-search" placeholder="Filter local models" aria-label="Filter local models">
           <div id="installed-list" class="rows"></div>
@@ -133,5 +140,91 @@
     </dialog>
     <div id="transfer" hidden><div id="transfer-label"></div><progress></progress><button class="btn small" id="stop-download">Cancel</button></div>
     <div class="toasts" id="toasts" role="status"></div>
+    <dialog id="appearance" aria-labelledby="appearance-title">
+      <form method="dialog">
+        <header>
+          <h2 id="appearance-title">Appearance</h2>
+          <button class="icon-btn" aria-label="Close appearance">✕</button>
+        </header>
+        <fieldset>
+          <legend>Landscape theme</legend>
+          <div class="choices">
+            <label><input type="radio" name="theme" value="alpine"><svg data-theme="alpine" viewBox="240 0 360 200" aria-hidden="true"><use href="#lake"/></svg>Alpine</label>
+            <label><input type="radio" name="theme" value="ember"><svg data-theme="ember" viewBox="240 0 360 200" aria-hidden="true"><use href="#lake"/></svg>Ember</label>
+            <label><input type="radio" name="theme" value="dusk"><svg data-theme="dusk" viewBox="240 0 360 200" aria-hidden="true"><use href="#lake"/></svg>Dusk</label>
+            <label><input type="radio" name="theme" value="midnight"><svg data-theme="midnight" viewBox="240 0 360 200" aria-hidden="true"><use href="#lake"/></svg>Midnight</label>
+          </div>
+          <label class="automatic"><input type="radio" name="theme" value="system"> Follow system <small>Alpine in light mode, Midnight in dark mode</small></label>
+        </fieldset>
+        <fieldset>
+          <legend>Interface font</legend>
+          <div class="choices">
+            <label><input type="radio" name="font" value="classic"><span data-font="classic">Aa</span>Classic</label>
+            <label><input type="radio" name="font" value="system"><span data-font="system">Aa</span>System</label>
+            <label><input type="radio" name="font" value="serif"><span data-font="serif">Aa</span>Serif</label>
+            <label><input type="radio" name="font" value="mono"><span data-font="mono">Aa</span>Mono</label>
+          </div>
+        </fieldset>
+        <footer>
+          <button type="button" id="reset-look" class="btn ghost">Restore defaults</button>
+          <button class="btn primary">Done</button>
+        </footer>
+      </form>
+    </dialog>
+
+    <!-- The same drawing inherits each palette in the header and theme previews. -->
+    <svg width="0" height="0" aria-hidden="true" style="position:absolute">
+      <defs>
+        <linearGradient id="haze" x2="0" y2="1">
+          <stop stop-color="#fff" stop-opacity="0"/>
+          <stop offset="1" stop-color="#fff2c9" stop-opacity=".55"/>
+        </linearGradient>
+        <path id="fir" d="M0 0 -4 14 -2 13 -7 24 -4 22 -10 34 -6 32 -12 44 -2 42 -1 49 1 49 2 42 12 44 6 32 10 34 4 22 7 24 2 13 4 14Z"/>
+        <g id="pines">
+          <use href="#fir" transform="translate(0 15) scale(.73)"/>
+          <use href="#fir" x="12"/>
+          <use href="#fir" transform="translate(23 14) scale(.8)"/>
+          <use href="#fir" transform="translate(33 8) scale(.9)"/>
+        </g>
+        <g id="lake">
+          <path fill="var(--sky)" d="M0 0H600V200H0Z"/>
+          <path fill="url(#haze)" d="M0 0H600V140H0Z"/>
+          <circle cx="373" cy="65" r="37" fill="var(--sun)"/>
+          <path fill="white" opacity=".45" d="M112 45h139l-29-3-12-4-25 1-18 4ZM389 31h119l-40-3-17-5-16 5ZM272 72h95l-51-5Z"/>
+          <path fill="none" stroke="var(--ridge)" stroke-width="1.7" stroke-linecap="round" d="M251 30q6 0 9 5 3-6 10-7m9-10q5 0 7 4 2-4 7-5m-13 26q4 0 6 3 2-4 6-4"/>
+          <path fill="var(--far)" d="M0 95 132 80 168 90 224 65 247 69 279 52 322 82 346 78 385 99 480 52 600 68V142H0Z"/>
+          <path fill="var(--rock)" d="M0 76 109 55 143 69 173 63 231 97 277 89 335 113 382 96 413 69 428 65 470 26 487 40 495 39 525 66 571 48 600 62V141H0Z"/>
+          <path fill="var(--ridge)" opacity=".64" d="M470 26 461 55 443 76 449 74 403 108 500 78 525 66 495 39 487 40Z"/>
+          <path fill="var(--snow)" d="M413 69 428 65 470 26 487 40 495 39 525 66 496 48 504 60 478 43 483 55 470 38 451 65 457 49 437 66 442 58ZM244 71 279 52 310 74 281 61 275 67 274 60Z"/>
+          <path fill="var(--ridge)" d="M0 70 99 67 191 96 231 100 274 115 307 117 339 131 401 110 431 106 497 80 526 78 600 46V144H0Z"/>
+          <path fill="var(--water)" d="M0 132H600V200H0Z"/>
+          <path fill="var(--sun)" opacity=".77" d="M340 133h65l-26 3 17 2-41 1 11-3Zm11 11h37l-6 2h-29Zm11 8h28l-17 2Zm-11 12h36l-28 2Zm16 9h13l-8 2Z"/>
+          <path fill="var(--ridge)" opacity=".32" d="M0 138h303l-85 8 58 3-115 12 115 3-17 7L0 189Zm600-5H441l40 9-73 5 97 8-90 6 185 23Z"/>
+          <g fill="var(--forest)">
+            <path d="M0 88 163 99 205 120 252 129 295 135H0ZM600 72 525 99 495 111 434 127 399 136H600Z"/>
+            <use href="#pines" transform="translate(477 97) scale(.52)"/>
+            <use href="#pines" transform="translate(504 78) scale(.8)"/>
+            <use href="#pines" transform="translate(441 115) scale(.34)"/>
+            <use href="#pines" transform="translate(184 91) scale(.77)"/>
+            <use href="#pines" transform="translate(218 110) scale(.47)"/>
+          </g>
+          <path fill="var(--shore)" d="M600 87 549 119 511 139 479 144 462 151 423 157 467 161 409 177 356 186 319 200H600Z"/>
+          <g transform="translate(461 118)">
+            <path fill="#ae4934" d="M0 15 13 0H35L47 15V27H0Z"/>
+            <path fill="#fa9161" d="M0 15 13 0 25 15V27H0Z"/>
+            <path fill="var(--shore)" d="M-4 16 12-3H36L51 16H24L12 2 1 16ZM9 16h7v11H9Z"/>
+            <path fill="#ffe59a" d="M30 18h5v5h-5zm9 0h5v5h-5zM10 9h5v4h-5z"/>
+          </g>
+          <g fill="var(--shore)">
+            <use href="#pines" transform="translate(519 70) scale(1.5)"/>
+            <use href="#pines" transform="translate(558 12) scale(2.2)"/>
+            <use href="#fir" transform="translate(594 2) scale(2.9)"/>
+            <use href="#pines" transform="translate(438 129) scale(.52)"/>
+            <use href="#pines" transform="translate(108 72) scale(1.5)"/>
+            <path d="M0 111 170 134 225 151 250 155 208 164 312 200H0Z"/>
+          </g>
+        </g>
+      </defs>
+    </svg>
   </body>
 </html>

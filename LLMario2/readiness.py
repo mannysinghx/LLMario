@@ -6,6 +6,7 @@ import platform
 import subprocess
 import tempfile
 
+from release_version import VERSION
 import devices
 import backend
 import direct
@@ -103,7 +104,7 @@ def exercise(args, state):
         raise ValueError("Provide a local GGUF path for --self-test.")
     state.mkdir(parents=True, exist_ok=True, mode=0o700)
     result=dict(system=platform.system(),cpu=platform.machine(),turns=[],
-                version="current",python=platform.python_version(),cpu_budget=direct.threads(),
+                version=VERSION,python=platform.python_version(),cpu_budget=direct.threads(),
                 power={True:"battery",False:"AC",None:"unknown"}[power_source.read()])
     with tempfile.TemporaryDirectory(dir=state) as folder:
         start=time.perf_counter()
@@ -156,7 +157,7 @@ def validate_device(args,state):
         raise ValueError("Choose at least 512 context tokens.")
     worker=pc.engine_worker(args.backend)
     inventory=devices.inspect(worker,portable.capabilities(worker))
-    report=dict(version="current",system=platform.system(),cpu=platform.machine(),
+    report=dict(version=VERSION,system=platform.system(),cpu=platform.machine(),
                 python=platform.python_version(),probe=inventory.status,
                 accelerators=[dict(id=d.id,family=d.family,total_MiB=d.total_mib)
                               for d in inventory.devices],

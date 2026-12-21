@@ -13,13 +13,13 @@ const btn = (text, action, cls = "btn") => {
   node.onclick = action;
   return node;
 };
-const bytes = n => n >= 1e9 ? (n/1e9).toFixed(1)+" GB" : Math.round(n/1e6)+" MB";
+const bytes = n => n >= 1e12 ? (n/1e12).toFixed(2)+" TB" : n >= 1e9 ? (n/1e9).toFixed(1)+" GB" : Math.round(n/1e6)+" MB";
 const ram = n => (n/2**30).toFixed(1)+" GiB";
 const dialog = $("#download");
 const requests = new Map(), local = new Map(), chats = new Map();
 const options = {backend:"native", context:8192, power:"auto", device:"auto", thinking:"auto"};
 const labels = {chat:"Chat",reasoning:"Reasoning",coding:"Coding",agents:"Agents",multilingual:"Multilingual","long-context":"Long context",small:"Small & fast"};
-let seq=0, catalog=[], folder, available, monitorOpen=false, activeTask, transfer, chat, loaded, busy, pending;
+let seq=0, catalog=[], folder, previousFolder, storageVolume, available, monitorOpen=false, activeTask, transfer, chat, loaded, busy, pending;
 let openSettingsAfterCheck=false, setup, session="", stats="", controls={}, attachment, latestRequest=0;
 
 function native(op, data={}) {
@@ -37,6 +37,13 @@ function receive(events) {
       requests.delete(id);
       if (error) job.reject(new Error(error));
       else job.resolve(data);
+    } else if (event === "moveProgress") {
+      const [index,total,name]=value;
+      $("#move-progress").textContent="Moving "+index+" of "+total+" · "+name;
+    } else if (event === "defaultFolder") {
+      previousFolder=folder;
+      folder=value;
+      if(!$("#tab-installed").hidden) showStorage(folder);
     } else if (event === "progressBytes") {
       const [n,total] = value;
       const bar = $("#transfer progress");
@@ -67,6 +74,7 @@ function navigate(tab) {
   $("#models-panel").scrollTop=0;
   showMonitor();
   if (tab==="chat") $("#input").focus();
+  if (tab==="installed") refreshMemory();
   if (tab==="engines" && !setup && !busy) runTest("doctor");
 }
 function field(label, input) {
@@ -106,12 +114,12 @@ function card(c) {
 function discover() {
   const filters={query:$("#lib-search").value,task:activeTask,fits:$("#fits").checked,order:$("#order").value};
   // Derivatives may reuse the base model's exact filenames and byte counts.
-  const installed=[...local.values()].filter(m=>m.context&&!/abliterated/i.test(m.path));
+  const installed=[...local.values()].filter(m=>m.size&&!/abliterated/i.test(m.path));
   const cards=catalog.map(c=>{
     const saved=installed.find(m=>m.name===c.file.split("/").pop() && m.size===c.approxBytes)
       || (c.localPrefix && installed.filter(m=>m.name.startsWith(c.localPrefix) && m.architecture===c.architecture)
           .sort((a,b)=>b.context-a.context || b.size-a.size)[0]);
-    return saved?{...c, saved, fits:true, approxBytes:saved.size}:c;
+    return saved?{...c, saved, fits:!!saved.context||loaded===saved.path, approxBytes:saved.size}:c;
   });
   const rows=matches(cards,filters,labels);
   $("#catalog-list").replaceChildren(...rows.map(card));
@@ -122,32 +130,56 @@ function discover() {
     $("#catalog-list").append(empty);
   }
 }
-function destination(onChange) {
-  const section=el("div","destination");
-  const path=el("div","path",folder);
-  const choose=btn("Choose folder",async()=>{
-    folder=await native("folder");
-    path.textContent=folder;
-    onChange?.();
-  },"btn small");
-  choose.prepend(icon("folder"));
-  section.append(el("strong",null,"Download folder"),path,choose);
-  return section;
+function destination() {
+  const section=el("fieldset","destination");
+  const legend=el("legend",null,"Where should this model be saved?");
+  const useDefault=btn("",()=>select(folder),"storage-option");
+  const choose=btn("",async()=>{
+    const path=await native("folder");
+    if(path)select(path);
+  },"storage-option");
+  const selectedPath=el("span","path");
+  const target=el("small","muted");
+  useDefault.append(icon("folder"),el("strong",null,"Use default folder"),el("span","path",folder));
+  choose.append(icon("folder"),el("strong",null,"Choose another folder…"),selectedPath);
+  const remember=el("input");
+  remember.type="checkbox";
+  const preference=el("label","check");
+  preference.append(remember,"Use this folder by default for future downloads");
+  section.append(legend,useDefault,choose,preference,target);
+  function select(path){
+    section.dataset.folder=path;
+    const custom=path!==folder;
+    useDefault.setAttribute("aria-pressed",String(!custom));
+    choose.setAttribute("aria-pressed",String(custom));
+    preference.hidden=!custom;
+    if(!custom)remember.checked=false;
+    selectedPath.textContent=custom?path:(storageVolume?"Choose a folder on "+storageVolume:"Choose a local folder");
+    showTarget(path);
+    section.dispatchEvent(new Event("change"));
+  }
+  function showTarget(path){
+    target.hidden=path===section.dataset.folder;
+    target.textContent=target.hidden?"":"Model subfolder: "+path;
+  }
+  select(folder);
+  return {section,showTarget,get path(){return section.dataset.folder;},
+    get makeDefault(){return remember.checked && !preference.hidden;}};
+
 }
-async function review(c) {
+async function review(c, storage=destination()) {
+  const initial=storage.path;
   const body=modal("Download model",heading(c),el("p","muted",c.family?summary(c):c.repo));
   const message=el("p","muted","Checking available versions and memory…");
   body.append(message);
   try {
-    const rows=await native("list",{repo:c.repo,context:options.context,revision:c.revision,file:c.linkedFile});
+    const rows=await native("list",{destination:initial,repo:c.repo,context:options.context,revision:c.revision,file:c.linkedFile});
     if (!body.isConnected || !dialog.open) return;
     const select=el("select");
     const choices=rows.filter(v=>v.available_ram_bytes<=v.available);
     const installed=rows.filter(v=>v.local && v.available_ram_bytes<=v.available);
     const pick=installed.at(-1) || choices.find(v=>v.file===c.file) || choices.find(v=>v.quant==="Q4_K_M") || choices.filter(v=>v.quant.startsWith("UD-")).at(-1) || choices[0] || rows[0];
-    for (const [i,v] of rows.entries()) {
-      select.add(new Option(v.quant+" · "+bytes(v.download_bytes)+(v.local?" · On disk":v===pick && choices.length?" · Suggested":"")+" · "+v.file,i));
-    }
+    for (const i of rows.keys()) select.add(new Option("",i));
     select.value=String(rows.indexOf(pick));
     const detail=el("details");
     detail.append(el("summary",null,"Technical details"),el("p",null,c.description),el("p",null,[c.repo,c.license].filter(Boolean).join(" · ")));
@@ -159,16 +191,29 @@ async function review(c) {
       const id=++revision;
       const v=rows[select.selectedIndex];
       go.disabled=true;
-      const local=await native("localVariant",{key:v.key,context:options.context}).catch(()=>null);
+      const destination=storage.path;
+      const args={key:v.key,destination};
+      storage.showTarget(destination);
+      for(const [i,option] of [...select.options].entries()){
+        const label=rows[i].quant+" · "+bytes(rows[i].download_bytes);
+        option.textContent=label+(initial===destination && rows[i].local?" · On disk":rows[i]===pick && choices.length?" · Suggested":"")+" · "+rows[i].file;
+      }
+      let local;
+      try {
+        local=await native("localVariant",{...args,context:options.context});
+      } catch(e) {
+        if(id===revision)message.textContent=e.message;
+        return;
+      }
       if(id!==revision)return;
       go.disabled=false;
-      if(local?.folder)body.querySelector(".destination .path").textContent=local.folder;
+      storage.showTarget(local.folder);
       if(local?.required!=null) {
         message.className=local.required<=local.available?"muted":"caution";
         message.textContent="Found in this folder. We’ll verify the files before use. About "+ram(local.required)+" of "+ram(local.available)+" available memory needed.";
         file.textContent=v.file+" · "+v.parts+" file(s)";
         go.textContent="Verify and use";
-        go.onclick=()=>download(c.name,{key:v.key},true);
+        go.onclick=()=>download(c.name,{...args,makeDefault:storage.makeDefault},true);
         return;
       }
       const fits=v.available_ram_bytes<=v.available;
@@ -177,24 +222,25 @@ async function review(c) {
         (v.checksums?"SHA-256 verification included.":"No published checksum for one or more files.");
       file.textContent=v.file+" · "+v.parts+" file(s) · "+v.context.toLocaleString()+" context tokens";
       go.textContent=(fits?"Download":"Download anyway")+" · "+bytes(v.download_bytes);
-      go.onclick=()=>download(c.name,{key:v.key});
+      go.onclick=()=>download(c.name,{...args,makeDefault:storage.makeDefault});
     };
     select.onchange=update;
+    storage.section.onchange=e=>{if(e.target===storage.section)update();};
     update();
     const actions=el("div","settings-actions");
     actions.append(btn("Cancel",()=>dialog.close(),"btn ghost"),go);
-    body.append(field("Version",select),message,detail,destination(update),actions);
+    body.append(field("Version",select),message,detail,storage.section,actions);
   } catch(e) {
     message.textContent=e.message;
     if(e.message.includes("No complete GGUF")&&!c.revision&&!/gguf$/i.test(c.repo)){
       message.textContent="This repository has no complete GGUF models. Check for a GGUF edition from the same publisher.";
-      body.append(btn("Check "+c.repo+"-GGUF",()=>openHubModel({repo:c.repo+"-GGUF"}),"btn repo"));
+      body.append(btn("Check "+c.repo+"-GGUF",()=>openHubModel({repo:c.repo+"-GGUF"},storage),"btn repo"));
     }
   }
 }
-function openHubModel({repo,revision,file}){
+function openHubModel({repo,revision,file},storage){
   if(repo.toLowerCase()==="tongyi-mai/z-image-turbo"&&!file&&(!revision||revision==="main"))return zImageDetails();
-  return review({repo,revision,linkedFile:file,name:repo.split("/").pop(),publisher:repo.split("/")[0]});
+  return review({repo,revision,linkedFile:file,name:repo.split("/").pop(),publisher:repo.split("/")[0]},storage);
 }
 async function browseHub(abliterated=false) {
   const query=el("input");
@@ -229,6 +275,7 @@ async function browseHub(abliterated=false) {
 }
 function direct(value="") {
   const url=el("input"),hash=el("input");
+  const storage=destination();
   url.placeholder="https://…/model.gguf";
   url.value=value;
   const go=btn("Continue",()=>{
@@ -241,20 +288,23 @@ function direct(value="") {
           if(!link.file)throw new Error("A manual checksum requires a link to a single GGUF file.");
           const fileURL=new URL(text);
           fileURL.pathname=fileURL.pathname.replace("/blob/","/resolve/");
-          return download("Direct download",{url:fileURL.href,digest});
+          return download("Direct download",{url:fileURL.href,digest,destination:storage.path,makeDefault:storage.makeDefault});
         }
-        return openHubModel(link);
+        return openHubModel(link,storage);
       }
-      return download("Direct download",{url:link.url,digest});
+      return download("Direct download",{url:link.url,digest,destination:storage.path,makeDefault:storage.makeDefault});
     } catch(e){notice(e.message);}
   },"btn primary");
+  const actions=el("div","settings-actions");
+  actions.append(btn("Cancel",()=>dialog.close(),"btn ghost"),go);
   modal("Download from a link",el("p","muted","Hugging Face links open version review. Direct files and links with a manual checksum start downloading when you continue."),
-    field("Hugging Face repository or HTTPS file link",url),field("SHA-256 for direct files (optional)",hash),destination(),go);
+    field("Hugging Face repository or HTTPS file link",url),field("SHA-256 for direct files (optional)",hash),storage.section,actions);
   url.focus();
 }
 async function download(name,args,verify=false) {
   if (transfer) return notice("Finish or cancel the current download first.");
   dialog.close();
+  const oldFolder=folder;
   transfer=verify?"Verifying "+name:name;
   discover();
   $("#transfer-label").textContent="Starting "+name+"…";
@@ -269,15 +319,45 @@ async function download(name,args,verify=false) {
       navigate("installed");
       const actions=el("div","settings-actions");
       actions.append(btn("Later",()=>dialog.close(),"btn ghost"),loadButton(entry));
-      modal(verify?"Files verified":"Download complete",el("strong",null,entry.title),el("p","muted",entry.path),el("p",null,entry.detail),actions);
-    } else notice(name+" is ready in My models.");
+      const body=modal(verify?"Files verified":"Download complete",el("strong",null,entry.title),el("p","muted",entry.path),el("p",null,entry.detail));
+      if(args.makeDefault && folder===args.destination && oldFolder!==folder) {
+        body.append(el("p",null,"Default folder updated. Move existing models from "+oldFolder+"?"),
+                    btn("Review models to move…",reviewMove));
+      }
+      body.append(actions);
+    } else notice(name+" is ready in My models."+(args.makeDefault && oldFolder!==folder?" You can move existing models in Settings.":""));
   } catch(e) { notice(e.message); }
   finally { transfer=null; $("#transfer").hidden=true; discover(); }
 }
+function showMemory(memory) {
+  available=memory;
+  $("#hw-line").textContent=$("#ram-free").textContent=ram(memory)+" RAM available";
+  for(const c of catalog) c.fits=c.minimum<=memory;
+}
+async function showStorage(path) {
+  const disk=await native("storage");
+  if(path!==folder)return;
+  $("#disk-free").textContent=disk?disk.volume+" · "+bytes(disk.free)+" free on disk":"Storage unavailable";
+  $("#disk-free").title=path;
+}
+async function refreshMemory() {
+  if(folder) showStorage(folder);
+  const result=await native("resources",options);
+  showMemory(result.memory);
+  addModels(result.models);
+}
 function loadButton(m) {
-  const button=btn(loaded===m.path?"Chat":"Load & chat",()=>start(m.path),"btn small primary");
-  button.disabled=!m.context;
-  return button;
+  if(!m.context && m.path!==loaded){
+    if(m.status==="No room")return btn("Check RAM",async()=>{
+      await refreshMemory();
+      const current=local.get(m.path);
+      if(dialog.open)dialog.close();
+      notice(current?.context?"There’s enough RAM now. Choose a load option to start.":current?.detail||"Check that the model disk is connected.");
+    },"btn small");
+    return btn("Details",()=>modal(m.title,el("p",null,m.detail),el("p","muted",m.path)),"btn small");
+  }
+  const label=loaded===m.path?"Chat":m.mapped?"Load via disk":"Load & chat";
+  return btn(label,()=>start(m.path),"btn small primary");
 }
 function addModels(entries) {
   for(const m of entries) local.set(m.path,m);
@@ -301,7 +381,8 @@ function renderLocal() {
     const row=el("article","row"), info=el("div","info");
     const name=el("div","name",m.title);
     if (m.path===loaded) name.append(el("span","badge ok","Loaded"));
-    info.append(name,el("div","meta",m.size?bytes(m.size)+" · "+m.detail:m.detail),el("div","meta",m.path));
+    const detail=loaded===m.path?"Ready to chat":m.detail;
+    info.append(name,el("div","meta",m.size?bytes(m.size)+" on disk · "+detail:detail),el("div","meta",m.path));
     row.append(info, loadButton(m));
     list.append(row);
   }
@@ -326,7 +407,8 @@ function start(path, previous) {
     session=stats="";
     loaded=null;
     setBusy("open");
-    native("open",{...options,path}).catch(e=>handleEngine("error",e.message));
+    const placement=local.get(path)?.mapped?{device:"cpu-mmap",power:"auto"}:{};
+    native("open",{...options,...placement,path}).catch(e=>handleEngine("error",e.message));
   } else setBusy(null);
 }
 function setBusy(op) {
@@ -379,13 +461,14 @@ function renderChat() {
   transcript.replaceChildren(thread);
   if(!chat.messages.length) {
     const welcome=el("div","welcome");
-    const mark=el("img");
-    mark.src="mark.svg";mark.alt="";
+    const mark=$(".landscape .vista").cloneNode(true);
+    mark.setAttribute("viewBox","317 0 200 200");
     welcome.append(mark,el("h1",null,"What can I help with?"),el("p",null,"Choose Local for private chat or Web Search for answers with sources."));
     const ideas=el("div","suggestions");
-    for(const [title,text] of [["Explain an idea","Explain how solar panels work in simple terms."],["Brainstorm","Suggest three ideas for a weekend project."],["Write a draft","Draft a friendly invitation to a team lunch."],["Help with code","Write a Python function that removes duplicates."]]){
+    for(const [shape,title,text] of [["book","Explain an idea","Explain how solar panels work in simple terms."],["spark","Brainstorm","Suggest three ideas for a weekend project."],["lines","Write a draft","Draft a friendly invitation to a team lunch."],["code","Help with code","Write a Python function that removes duplicates."]]){
       const b=btn("",()=>{$("#input").value=text;updateComposer();$("#input").focus();},"suggestion");
       b.append(el("strong",null,title),el("span",null,text));
+      b.firstChild.prepend(icon(shape));
       ideas.append(b);
     }
     welcome.append(ideas);
@@ -522,7 +605,7 @@ function handleEngine(event,value){
     case "setup":
       setup=value;
       if(openSettingsAfterCheck){openSettingsAfterCheck=false;settings();}
-      $("#diagnostic").textContent="Setup checked. "+ram(value.available_MiB*2**20)+" available.";
+      $("#diagnostic").textContent="Setup checked. "+ram(value.available_MiB*2**20)+" RAM available.";
       setBusy(null);
       break;
     case "progress":case "notice":case "assessed":
@@ -564,8 +647,103 @@ function runTest(op) {
     el("p",null,op==="check"?"Run 12 local tests and reload the model? This can take several minutes.":"Run six built-in prompts? Your conversation stays separate."),
     btn("Start",run,"btn primary"));
 }
+async function reviewMove(){
+  if(busy || transfer)return notice("Finish the current task first.");
+  const status=el("p","muted","Checking model files and which ones are in use…");
+  const body=modal("Move existing models?",status);
+  let plan;
+  try {
+    plan=await native("previewMove");
+  } catch(error) {
+    status.textContent=error.message;
+    return;
+  }
+  if(!body.isConnected || !dialog.open)return;
+  const count=plan.models.length;
+  const size=plan.models.reduce((sum,m)=>sum+m.size,0);
+  status.textContent="Your new default is saved. Only the listed GGUF chat models will move. Subfolders and split files stay together.";
+  const paths=el("div","move-paths");
+  for(const [label,path] of [["From",plan.source],["To",plan.destination]]) {
+    paths.append(el("strong",null,label),el("span","path",path));
+  }
+  body.append(paths);
+  const list=el("div","move-list");
+  for(const m of plan.models){
+    const row=el("div");
+    row.append(el("span",null,m.name),el("small","muted",bytes(m.size)+(m.parts>1?" · "+m.parts+" parts":"")));
+    list.append(row);
+  }
+  const label=count===1?"1 model":count+" models";
+  if(count)body.append(el("strong",null,label+" · "+bytes(size)),list);
+  else body.append(el("p",null,"No eligible chat models to move."));
+  if(plan.skipped.length){
+    const skipped=el("details","move-skipped");
+    skipped.append(el("summary",null,"Staying in place ("+plan.skipped.length+")"));
+    for(const item of plan.skipped)skipped.append(el("p","muted",item));
+    body.append(skipped);
+  }
+  const actions=el("div","settings-actions");
+  actions.append(btn(count?"Keep in place":"Done",()=>dialog.close(),"btn ghost"));
+  if(count)actions.append(btn("Move "+label,()=>moveModels(plan.token),"btn primary"));
+  body.append(actions);
+}
+
+async function moveModels(token){
+  const progress=el("p",null,"Preparing files…");
+  progress.id="move-progress";
+  const stop=btn("Stop moving",async()=>{
+    stop.disabled=true;
+    await native("cancelDownload");
+  });
+  const body=modal("Moving models",progress,stop);
+  const preventClose=e=>e.preventDefault();
+  dialog.addEventListener("cancel",preventClose);
+  $("#dismiss").hidden=true;
+  try {
+    const {moved,errors}=await native("moveModels",{token});
+    for(const old of Object.keys(moved))local.delete(old);
+    for(const c of new Set([...chats.values(),chat]))if(c && moved[c.path])c.path=moved[c.path];
+    await scan("scan");
+    if(!$("#tab-installed").hidden)showStorage(folder);
+    const count=Object.keys(moved).length;
+    $("#download-title").textContent=errors.length?"Move report":"Move complete";
+    body.replaceChildren(el("p",null,(count===1?"1 model moved to ":count+" models moved to ")+folder));
+    for(const message of errors)body.append(el("p","caution",message));
+  } catch(error) {
+    $("#download-title").textContent="Move interrupted";
+    body.replaceChildren(el("p","caution",error.message));
+  } finally {
+    dialog.removeEventListener("cancel",preventClose);
+    $("#dismiss").hidden=false;
+    body.append(btn("Done",()=>dialog.close(),"btn primary"));
+  }
+}
+
 function settings(){
   const body=modal("Settings",el("p","muted","Changing engines or devices reloads the current model. For Kimi Linear on a memory-limited Mac, choose CPU (memory mapped)."));
+  const downloads=el("div","download-preference");
+  const path=el("div","path",folder);
+  let selectedFolder;
+  const hint=el("small","muted");
+  const review=btn("Move models from previous folder…",reviewMove,"btn small");
+  function updateHint(){
+    const changed=selectedFolder && selectedFolder!==folder;
+    hint.textContent=(storageVolume?"Downloads stay on "+storageVolume+". ":"")+
+      (changed?"After saving, you can review and move existing models.":"Changing folders leaves files in place unless you choose to move them.");
+    review.hidden=!!changed || !previousFolder;
+  }
+  updateHint();
+  const change=btn("Change folder…",async()=>{
+    const choice=await native("folder");
+    if(!choice)return;
+    selectedFolder=choice;
+    path.textContent=choice;
+    updateHint();
+  },"btn small");
+  change.prepend(icon("folder"));
+  downloads.append(el("strong",null,"Default model download folder"),change,path);
+  downloads.append(hint,review);
+  body.append(downloads);
   const devices=["auto","cpu","cpu-mmap",...(setup?.hardware.devices||[]).map(d=>d.id)];
   const inputs={};
   for(const [name,title,choices] of [
@@ -592,7 +770,10 @@ function settings(){
     const next={...options};
     for(const [key,input] of Object.entries(inputs))next[key]=key==="context"?Number(input.value):input.value;
     const reload=(next.backend!==options.backend || next.device!==options.device) && loaded;
-    await native("settings",next);
+    const oldFolder=folder;
+    folder=await native("settings",selectedFolder?{...next,destination:selectedFolder}:next);
+    if(oldFolder!==folder)previousFolder=oldFolder;
+    if(!$("#tab-installed").hidden)showStorage(folder);
     if(next.backend!==options.backend)setup=null;
     Object.assign(options,next);
     dialog.close();
@@ -603,6 +784,10 @@ function settings(){
       native("open",{...options,path:reload}).catch(e=>handleEngine("error",e.message));
     }
     await scan("scan");
+    if(oldFolder!==folder){
+      if(!busy && !transfer && !dialog.open)await reviewMove();
+      else notice("Default updated. Review existing models to move in Settings.");
+    }
   },"btn primary"));
 }
 async function copy(text) {await native("copy",{text});notice("Copied");}
@@ -644,6 +829,7 @@ async function init(){
   }
   $("#hub").onclick=()=>browseHub();
   $("#abliterated").onclick=()=>browseHub(true);
+  $("#refresh-ram").onclick=refreshMemory;
   $("#open-file").onclick=()=>scan("file");
   $("#scan").onclick=()=>scan("add");
   $("#common").onclick=()=>scan("common");
@@ -679,7 +865,7 @@ async function init(){
   for(const op of ["doctor","check","assess"])$("#"+op).onclick=()=>runTest(op);
   $("#cancel-test").onclick=()=>native("stop");
   document.onkeydown=e=>{
-    if(dialog.open)return;
+    if(dialog.open || $("#appearance").open)return;
     if(e.metaKey) {
       if(e.key==="n")$("#new-chat").click();
       if(e.key==="o")$("#open-file").click();
@@ -696,14 +882,19 @@ async function init(){
   navigate("library");
   renderChats();
   const info=await native("init");
+  document.title="LLMario2 "+info.version;
+  $(".brand-sub").textContent=info.version;
+  setupAppearance(info.settings.appearance);
   configureWeb(info);
   setupImages();
   if(info.settings.media?.enabled)try{await applyImages(info.settings.media);}catch(e){notice(e.message);}
   available=info.memory;
   folder=info.folder;
+  previousFolder=info.settings.previousFolder;
+  storageVolume=info.volume;
   for(const k of Object.keys(options))options[k]=info.settings[k]??options[k];
   catalog=info.models.map(c=>({...c,fits:c.minimum<=available}));
-  $("#hw-line").textContent=ram(available)+" available";
+  showMemory(available);
   discover();
   setBusy(null);
   setInterval(()=>{if(pending&&!$("#monitor-panel").hidden)monitor();},1000);

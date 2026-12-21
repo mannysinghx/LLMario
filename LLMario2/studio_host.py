@@ -2,8 +2,11 @@
 import json
 import os
 from pathlib import Path
+from release_version import APP_NAME, LABEL
 import model_controls
 import queue
+import shutil
+import subprocess
 import tempfile
 import threading
 
@@ -14,6 +17,7 @@ import hub_models
 import library
 import model_fetch
 import model_storage
+import model_move
 import personal as pc
 import web_research as web
 
@@ -54,6 +58,42 @@ def choose(kind, initial=None):
         return Path(panel.URL().path())
 
 
+def model_row(entry, args, memory):
+    """Budget RAM separately from the complete GGUF size on disk."""
+    model = entry.model
+    row = dict(entry.summary(), path=str(entry.path), title=entry.title,
+               size=(model or {}).get("size_bytes", 0), mapped=False)
+    if not model:
+        if entry.path.name.lower().startswith("mmproj") and entry.detail=="No embedded chat template":
+            row["detail"]="Vision projector for a matching multimodal model. Cannot chat independently."
+        return row
+    device = args.get("device", "auto")
+    mapped = pc.mapped_cpu_model(model)
+    # Honor explicit placement. Automatic may fall back to a disk-backed CPU
+    # plan only when the normal plan cannot even fit the minimum context.
+    candidates = [mapped] if device == "cpu-mmap" else [model]
+    if device == "auto" and mapped is not model:
+        candidates.append(mapped)
+    for candidate in candidates:
+        try:
+            plan = pc.plan(candidate, memory, args["context"])
+        except MemoryError:
+            continue
+        disk = candidate is not model or device == "cpu-mmap"
+        tokens = plan["context"]
+        label = "Memory-mapped CPU · " if disk else ""
+        required = pc.admission(candidate, tokens)
+        row.update(context=tokens, mapped=disk, estimated_mib=plan["estimated_bytes"] // pc.M,
+                   status="Reduced" if plan["reduced"] else "Fits",
+                   detail=f"{label}~{required/2**30:.1f} GiB RAM incl. reserve · {tokens:,} tokens")
+        return row
+    minimum = pc.admission(candidates[-1], 512)
+    hint = " Try CPU (memory mapped) in Settings." if device not in ("auto", "cpu-mmap") and mapped is not model else ""
+    row.update(context=0, status="No room", estimated_mib=0,
+               detail=f"Needs ~{minimum/2**30:.1f} GiB RAM for 512 tokens including reserve.{hint}")
+    return row
+
+
 class Studio:
     def __init__(self, state, engine_loop):
         self.state = state
@@ -73,6 +113,9 @@ class Studio:
         self.profiles = state / "model-controls.json"
         self.saved_profiles = read_json(self.profiles, {})
         self.destination = model_storage.initial(self.settings.get("folder"), state / "models")
+        self.picked_folder = None
+        self.move_plan = None
+        self.moving = False
         self.entries = {}
         self.variants = {}
         self.transfer = None
@@ -87,6 +130,27 @@ class Studio:
         self.worker = threading.Thread(target=engine_loop, args=(self,), daemon=False)
         self.worker.start()
 
+    def download_folder(self, data):
+        # Only accept the configured default or a native picker selection.
+        selected = data.get("destination")
+        if selected is None or selected == str(self.destination):
+            return model_storage.destination(self.destination)
+        if self.picked_folder is None or selected != str(self.picked_folder):
+            raise ValueError("Choose the download folder again.")
+        return model_storage.destination(self.picked_folder)
+
+    def save_preferences(self, changes, destination=None):
+        updated = dict(self.settings, **changes)
+        if destination is not None:
+            updated["folder"] = str(destination)
+            if destination != self.destination:
+                updated["previousFolder"] = str(self.destination)
+                self.remember(self.destination)
+        save_json(self.prefs, updated)
+        self.settings = updated
+        if destination is not None:
+            self.destination = destination
+
     def remember(self, folder):
         folders = read_json(self.folders, [])
         save_json(self.folders, list(dict.fromkeys([str(folder), *folders]))[:24])
@@ -96,8 +160,44 @@ class Studio:
         mapped = args.get("device")=="cpu-mmap"
         entries = library.scan(roots, args["context"], args["power"], recursive=True, mapped_cpu=mapped)[1] if roots else []
         self.entries.update({str(e.path): e for e in entries})
-        return [dict(e.summary(), path=str(e.path), title=e.title,
-                     size=(e.model or {}).get("size_bytes", 0)) for e in entries]
+        memory = pc.available()
+        return [model_row(e, args, memory) for e in entries]
+
+    def preview_move(self):
+        old = Path(self.settings["previousFolder"])
+        new = self.destination
+        groups, skipped = model_move.preview(old, new, list(self.entries.copy().values()), self.current_model)
+        import uuid
+        token = uuid.uuid4().hex
+        self.move_plan = (token, old.resolve(), new.resolve(), groups)
+        return dict(token=token, source=str(old), destination=str(new), skipped=skipped,
+                    models=[dict(name=str(g.paths[0].relative_to(old.resolve())), size=g.size,
+                                 parts=len(g.paths)) for g in groups])
+
+    def move_models(self, plan):
+        _, old, new, groups = plan
+        moved, errors = {}, []
+        for index, group in enumerate(groups):
+            if self.cancel_download.is_set():
+                errors.append("Stopped before the next model.")
+                break
+            path = group.paths[0]
+            target = new / path.relative_to(old)
+            self.events.put(("moveProgress", [index+1, len(groups), path.name]))
+            try:
+                if str(path) == self.current_model:
+                    raise ValueError("Model is loaded")
+                if model_storage.destination(old) != old or model_storage.destination(new) != new:
+                    raise ValueError("Folder changed")
+                if str(target) in self.saved_profiles:
+                    raise ValueError("Destination already has model settings")
+                model_move.move_group(group, old, new, self.cancel_download)
+                moved[str(path)] = str(target)
+            except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:
+                errors.append(f"{path.name} — {error}")
+        # The UI thread updates profiles before publishing the result to the web view.
+        self.events.put(("moveFinished", (moved, errors)))
+        return dict(moved=moved, errors=errors)
 
     def background(self, request, work, transfer=False):
         def run():
@@ -112,12 +212,53 @@ class Studio:
         thread.start()
 
     def dispatch(self, op, data, request):
+        if self.moving and op not in ("cancelDownload", "stop", "copy"):
+            raise ValueError("Wait for the model move to finish.")
+        if op in ("previewMove", "moveModels"):
+            if self.transfer and self.transfer.is_alive():
+                raise ValueError("Wait for the current transfer to finish.")
+            if op == "previewMove":
+                if not self.settings.get("previousFolder"):
+                    raise ValueError("No previous model folder.")
+                self.background(request, self.preview_move)
+                return PENDING
+            plan = self.move_plan
+            if (not plan or plan[0] != data.get("token") or plan[2] != self.destination.resolve()
+                    or plan[1] != Path(self.settings["previousFolder"]).resolve()):
+                raise ValueError("The folder changed. Review the models again.")
+            self.move_plan = None
+            self.moving = True
+            self.cancel_download.clear()
+            def run_move():
+                try:
+                    return self.move_models(plan)
+                finally:
+                    self.events.put(("moveEnded", None))
+            self.background(request, run_move, True)
+            return PENDING
+        if op == "storage":
+            path = self.destination
+            # Avoid blocking the UI on an external drive that is asleep.
+            def storage():
+                try:
+                    mount = next((p for p in path.parents if p.is_mount()), Path("/"))
+                    return dict(volume=mount.name or "Mac", free=shutil.disk_usage(path).free)
+                except OSError:
+                    return None
+            self.background(request, storage)
+            return PENDING
+        if op == "resources":
+            memory = pc.available()
+            entries = self.entries.copy()
+            return dict(memory=memory, models=[model_row(e, data, memory) for e in entries.values()])
         if op == "init":
             memory = pc.available()
             rows = read_json(UI / "models.json", [])
             for row in rows:
                 row["minimum"] = (pc.runtime_bytes(row["approxBytes"]) * 5 + 3) // 4
-            return dict(models=rows, folder=str(self.destination), memory=memory, web=self.web_options,
+            config = model_storage.preference()
+            return dict(version=LABEL, models=rows, folder=str(self.destination), volume=config[0].name if config else None,
+                        memory=memory, web=self.web_options,
                         settings=self.settings, worker=str(pc.STOCK if self.settings["backend"]=="llamacpp" else pc.WORKER))
         if op in ("modelControls","profileActive"):
             path=self.current_model
@@ -177,13 +318,23 @@ class Studio:
             if path.parent.name!='Creations':raise ValueError('Only saved creations can be revealed.')
             ns.NSWorkspace.sharedWorkspace().activateFileViewerSelectingURLs_([ns.NSURL.fileURLWithPath_(str(path))])
             return
+        if op == "appearance":
+            if (data.get("theme") not in ("system", "alpine", "ember", "dusk", "midnight")
+                    or data.get("font") not in ("classic", "system", "serif", "mono")):
+                raise ValueError("Unknown theme or font.")
+            appearance = dict(theme=data["theme"], font=data["font"])
+            save_json(self.prefs, dict(self.settings, appearance=appearance))
+            self.settings["appearance"] = appearance
+            return
         if op == "settings":
             engine=data.get("backend",self.settings["backend"])
             if engine not in pc.ENGINES:
                 raise ValueError("Unknown inference backend.")
-            self.settings["backend"]=engine
-            self.settings.update({k:data[k] for k in ("power","context","device","thinking")})
-            save_json(self.prefs, self.settings)
+            changes = {k:data[k] for k in ("power","context","device","thinking")}
+            changes["backend"] = engine
+            destination = self.download_folder(data) if "destination" in data else None
+            self.save_preferences(changes, destination)
+            return str(self.destination)
         elif op == "webSettings":
             provider=data["provider"]
             if provider not in web.PROVIDERS:raise ValueError("Select a search provider.")
@@ -212,12 +363,11 @@ class Studio:
             self.background(request,launch)
             return PENDING
         elif op == "folder":
-            path = choose("folder", self.destination)
-            if path:
-                self.destination = model_storage.destination(path)
-                self.settings["folder"] = str(self.destination)
-                save_json(self.prefs, self.settings)
-            return str(self.destination)
+            path = choose("folder", self.picked_folder or self.destination)
+            if not path:
+                return None
+            self.picked_folder = model_storage.destination(path)
+            return str(self.picked_folder)
         elif op == "attach":
             path = choose("text")
             if path:
@@ -245,6 +395,7 @@ class Studio:
             self.background(request, lambda: search(data["term"]))
             return PENDING
         elif op == "list":
+            folder = self.download_folder(data)
             def listing():
                 rows = hub_models.listing(data["repo"], data["context"],data.get("revision","main"),data.get("file"))
                 results = []
@@ -252,7 +403,7 @@ class Studio:
                 for variant, info in rows:
                     key = variant.parts[0].url
                     self.variants[key] = (data["repo"],variant)
-                    target=hub_models.studio_folder(data["repo"],variant,self.destination)
+                    target=hub_models.studio_folder(data["repo"],variant,folder)
                     local = bool(hub_models.existing_files(variant, target))
                     results.append(dict(info, key=key, available=available, local=local))
                 return results
@@ -260,20 +411,23 @@ class Studio:
             return PENDING
         elif op == "localVariant":
             repo,variant = self.variants[data["key"]]
-            target=hub_models.studio_folder(repo,variant,self.destination)
+            target=hub_models.studio_folder(repo,variant,self.download_folder(data))
             paths = hub_models.existing_files(variant, target)
             if paths:
                 import portable
                 try:
-                    return dict(folder=str(target),required=pc.admission(portable.metadata(paths[0]),data["context"]), available=pc.available())
+                    return dict(folder=str(paths[0].parent),required=pc.admission(portable.metadata(paths[0]),data["context"]), available=pc.available())
                 except (OSError,ValueError):
                     pass
+            if len(variant.parts)>1:
+                target = target / (Path(variant.name).stem + ".parts")
             return dict(folder=str(target))
         elif op == "download":
             if self.transfer and self.transfer.is_alive():
                 raise ValueError("Another download is in progress.")
             self.cancel_download.clear()
-            folder = model_storage.destination(self.destination)
+            folder = self.download_folder(data)
+            previous = self.destination
             def progress(done, total):
                 self.events.put(("progressBytes", [done,total]))
             def download():
@@ -284,7 +438,11 @@ class Studio:
                 else:
                     path = model_fetch.download(data["url"], folder, data["digest"], self.cancel_download, progress)
                 self.remember(path.parent)
-                return self.scan([path], data)
+                rows = self.scan([path], data)
+                if data.get("makeDefault") is True and folder != previous:
+                    # Serialize preference changes with Settings on the main thread.
+                    self.events.put(("downloadDefault", (previous, folder)))
+                return rows
             self.background(request, download, True)
             return PENDING
         elif op == "cancelDownload":
@@ -329,6 +487,33 @@ class Studio:
         messages = []
         while not self.events.empty():
             op, value = self.events.get_nowait()
+            if op == "moveEnded":
+                self.moving = False
+                continue
+            if op == "moveFinished":
+                moved, errors = value
+                profiles = self.saved_profiles.copy()
+                for old, new in moved.items():
+                    self.entries.pop(old, None)
+                    if old in profiles:
+                        profiles[new] = profiles.pop(old)
+                if profiles != self.saved_profiles:
+                    self.saved_profiles = profiles
+                    try:
+                        save_json(self.profiles, profiles)
+                    except OSError as error:
+                        errors.append(f"Could not save model settings: {error}")
+                continue
+            if op == "downloadDefault":
+                previous, folder = value
+                # A later change in Settings takes precedence over a long transfer.
+                if self.destination == previous:
+                    try:
+                        self.save_preferences({}, model_storage.destination(folder))
+                        messages.append(["defaultFolder", str(self.destination)])
+                    except (OSError, ValueError) as error:
+                        messages.append(["notice", f"Could not save the default folder: {error}"])
+                continue
             if op in ('done','cancel','error','overflow'):self.media_busy=False
             if op == "turns":
                 self.histories[self.active], value = value
@@ -377,6 +562,8 @@ class Host(ns.NSObject, protocols=[objc.protocolNamed("WKScriptMessageHandler")]
 
     def poll_(self, timer):
         if self.studio.closing:
+            if self.studio.moving:
+                self.studio.drain()
             if not self.studio.worker.is_alive() and not (self.studio.transfer and self.studio.transfer.is_alive()):
                 timer.invalidate()
                 ns.NSApp.replyToApplicationShouldTerminate_(True)
@@ -390,6 +577,8 @@ class Host(ns.NSObject, protocols=[objc.protocolNamed("WKScriptMessageHandler")]
         self.window.orderOut_(None)
         self.studio.worker.join(timeout=0.15)
         if not self.studio.worker.is_alive() and not (self.studio.transfer and self.studio.transfer.is_alive()):
+            if self.studio.moving:
+                self.studio.drain()
             return ns.NSTerminateNow
         return ns.NSTerminateLater
 
@@ -419,7 +608,7 @@ def run(state, engine_loop):
     mask = ns.NSWindowStyleMaskTitled | ns.NSWindowStyleMaskClosable | ns.NSWindowStyleMaskMiniaturizable | ns.NSWindowStyleMaskResizable
     window = host.window = ns.NSWindow.alloc().initWithContentRect_styleMask_backing_defer_(rect, mask, ns.NSBackingStoreBuffered, False)
     window.setReleasedWhenClosed_(False)
-    window.setTitle_("LLMario2 Beta 1")
+    window.setTitle_(APP_NAME)
     window.setMinSize_((820, 550))
     config = WebKit.WKWebViewConfiguration.new()
     config.userContentController().addScriptMessageHandler_name_(host, "studio")

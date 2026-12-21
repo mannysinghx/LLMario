@@ -30,3 +30,78 @@ class StorageTests(unittest.TestCase):
                 for outside in [root.parent,root/"link"/"other",root/".."/"other"]:
                     with self.assertRaisesRegex(ValueError,"Choose a folder"):
                         storage.destination(outside)
+
+
+@unittest.skipUnless(storage.sys.platform == "darwin", "Studio requires macOS")
+class DownloadFolderTests(unittest.TestCase):
+    def test_picker_and_transfer_use_one_time_location(self):
+        import studio_host as host
+        with tempfile.TemporaryDirectory() as tmp, patch.object(storage, "preference", return_value=None):
+            root = Path(tmp).resolve()
+            default = root / "models"
+            custom = root / "chosen"
+            custom.mkdir()
+            studio = host.Studio(root, lambda _: None)
+            self.addCleanup(studio.close)
+            self.assertEqual(studio.dispatch("init", {}, 0)["folder"], str(default))
+            with patch.object(host, "choose", side_effect=[custom, None]):
+                self.assertEqual(studio.dispatch("folder", {}, 1), str(custom))
+                self.assertIsNone(studio.dispatch("folder", {}, 2))
+            self.assertEqual(studio.destination, default)
+            self.assertNotIn("folder", studio.settings)
+            self.assertEqual(studio.download_folder({}), default)
+            with self.assertRaises(ValueError):
+                studio.download_folder(dict(destination=str(root / "unpicked")))
+            with patch.object(studio, "scan", return_value=[]), patch.object(host.model_fetch, "download", return_value=custom/"test.gguf") as fetch:
+                studio.dispatch("download", dict(destination=str(custom),url="https://example.org/test.gguf",digest=""), 3)
+                studio.transfer.join(2)
+                self.assertEqual(fetch.call_args.args[1], custom)
+            parts = tuple(host.hub_models.Part(f"model-{n:05}-of-00002.gguf","url",100,"sha") for n in (1,2))
+            variant = host.hub_models.Variant("Q4",parts)
+            studio.variants["test"] = ("publisher/model-abliterated", variant)
+            data = dict(destination=str(custom),key="test",context=8192)
+            target = custom / "publisher--model-abliterated"
+            checked = studio.dispatch("localVariant", data, 4)
+            self.assertEqual(checked["folder"], str(target / "model-00001-of-00002.parts"))
+            with patch.object(studio, "scan", return_value=[]), patch.object(host.hub_models, "fetch", return_value=target/"test.gguf") as fetch:
+                studio.dispatch("download", data, 5)
+                studio.transfer.join(2)
+                self.assertEqual(fetch.call_args.args[1], target)
+            self.assertEqual(studio.download_folder(dict(destination=str(default))), default)
+
+    def test_default_persists_only_after_success_or_settings_save(self):
+        import studio_host as host
+        with tempfile.TemporaryDirectory() as tmp, patch.object(storage, "preference", return_value=None):
+            root = Path(tmp).resolve()
+            first, second = root/"first", root/"second"
+            first.mkdir()
+            second.mkdir()
+
+            def launch():
+                studio = host.Studio(root, lambda _: None)
+                self.addCleanup(studio.close)
+                return studio
+
+            studio = launch()
+            with patch.object(host, "choose", return_value=first):
+                studio.dispatch("folder", {}, 1)
+            data = dict(destination=str(first), makeDefault=True, url="https://example.org/model.gguf", digest="")
+            with patch.object(host.model_fetch, "download", side_effect=InterruptedError("Cancelled")):
+                studio.dispatch("download", data, 2)
+                studio.transfer.join(2)
+                studio.drain()
+            self.assertEqual(studio.destination, root/"models")
+            with patch.object(studio, "scan", return_value=[]), patch.object(host.model_fetch, "download", return_value=first/"model.gguf"):
+                studio.dispatch("download", data, 3)
+                studio.transfer.join(2)
+                self.assertIn(["defaultFolder", str(first)], studio.drain())
+            reopened = launch()
+            self.assertEqual(reopened.destination, first)
+            with patch.object(host, "choose", return_value=second):
+                reopened.dispatch("folder", {}, 4)
+            self.assertEqual(launch().destination, first)
+            settings = dict(context=8192, power="auto", thinking="auto", device="auto", destination=str(second))
+            self.assertEqual(reopened.dispatch("settings", settings, 5), str(second))
+            reopened.events.put(("downloadDefault", (first, root/"older")))
+            reopened.drain()
+            self.assertEqual(launch().destination, second)

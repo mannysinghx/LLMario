@@ -41,7 +41,7 @@ def register(work,path,store,verify,entry=None):
         saved=json.loads(store.read_text())
         old=saved.get("header") or tomllib.loads(saved["registry"])["models"][0]
         if path is None:path=Path(old["path"])
-        if saved.get("schema")==37 and not verify and str(path)==old["path"] and files(old)==saved["files"] and stamp(pc.GATEWAY)==saved["gateway"]:
+        if saved.get("schema")==38 and not verify and str(path)==old["path"] and files(old)==saved["files"] and stamp(pc.GATEWAY)==saved["gateway"]:
             if "registry" in saved:(work/"registry.toml").write_text(saved["registry"])
             return old,True
         full=full or ("registry" in saved and str(path)==old["path"])
@@ -56,7 +56,7 @@ def register(work,path,store,verify,entry=None):
     return model,False
 
 def remember(work,model,store):
-    data=dict(schema=37,files=files(model),gateway=stamp(pc.GATEWAY))
+    data=dict(schema=38,files=files(model),gateway=stamp(pc.GATEWAY))
     if (work/"registry.toml").is_file():data["registry"]=(work/"registry.toml").read_text()
     else:data["header"]=model
     with tempfile.NamedTemporaryFile(mode="w",dir=store.parent,delete=False) as f:

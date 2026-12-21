@@ -83,9 +83,13 @@ def assess(path, memory, requested, device, battery, policy, mapped_cpu=False):
             return Entry(path, "Review", "Draft helper only. Choose a full chat model instead.")
         if before != fingerprint(path):
             raise ValueError("File changed during scan. Scan again.")
-        plan = pc.plan(pc.mapped_cpu_model(model) if mapped_cpu else model, memory, requested)
-    except MemoryError as error:
-        return Entry(path, "No room", str(error) or "Close other apps or choose a smaller file.")
+        try:
+            plan = pc.plan(pc.mapped_cpu_model(model) if mapped_cpu else model, memory, requested)
+        except MemoryError as error:
+            # Keep validated metadata so Studio can recheck RAM without reading the disk again.
+            return Entry(path, "No room", str(error), model, before)
+    except MemoryError:
+        return Entry(path, "Review", "Not enough RAM to inspect the model header.")
     except (OSError, ValueError, TypeError, OverflowError, struct.error) as exc:
         return Entry(path, "Review", str(exc)[:160])
     plan["weight_bytes"] = model["size_bytes"]

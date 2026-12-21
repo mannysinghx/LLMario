@@ -9,7 +9,7 @@ import platform
 import sys
 import tempfile
 
-EXECUTABLES = {"LLMario.command", "linux/gateway", "linux/server", "bin/gateway", "bin/runtime"}
+EXECUTABLES = {"LLMario.command", "linux/gateway", "linux/server", "bin/gateway", "bin/runtime", "bin/llama-server"}
 
 
 def digest(path):

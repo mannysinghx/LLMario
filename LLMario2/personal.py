@@ -126,8 +126,8 @@ def plan(model,memory,requested=8192):
             else:hi=mid-1
         n=lo*256
     minimum=admission(model,512)
-    raise MemoryError(f"Needs about {minimum/2**30:.2f} GiB available for 512 tokens including reserve. "
-                      f"Currently {memory/2**30:.2f} GiB available. Close unused apps or select a smaller model.")
+    raise MemoryError(f"Needs about {minimum/2**30:.2f} GiB RAM for 512 tokens including reserve. "
+                      f"Currently {memory/2**30:.2f} GiB RAM available. Close unused apps or select a smaller model.")
 
 def install(path,home):
     path=path.resolve(strict=True)

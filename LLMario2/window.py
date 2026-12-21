@@ -8,6 +8,9 @@ from chat_ui import ChatLayout
 
 def state_path():
     if getattr(sys,"frozen",False):
+        # Keep the standalone Beta 1 settings and library across upgrades.
+        if (Path(sys.executable).resolve().parents[1]/"Resources"/"standalone.flag").is_file():
+            return Path.home()/"Library/Application Support/LLMario2/Beta 1"
         return Path(sys.executable).resolve().parents[3]/"LLMario Data"
     return desktop.pc.ROOT/"home/desktop"
 

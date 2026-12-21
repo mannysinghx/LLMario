@@ -107,8 +107,10 @@ def _read_fields(f,ceiling,cached=False,inspect_output=False,*,prefix=False,file
         # Tuning also uses this directory to find the vocabulary quantization.
         if tensor_count>100000:raise ValueError("Too many tensor descriptors")
         output=embedding=None
-        experts=fields.get("kimi-linear.expert_count")
-        used=fields.get("kimi-linear.expert_used_count")
+        arch=fields.get("general.architecture")
+        experts=fields.get(f"{arch}.expert_count")
+        used=fields.get(f"{arch}.expert_used_count")
+        offsets=[]
         spans=[]
         for _ in range(tensor_count):
             name=string()
@@ -118,9 +120,11 @@ def _read_fields(f,ceiling,cached=False,inspect_output=False,*,prefix=False,file
             kind=read("I")
             offset=read("Q")
             # Only count complete, block-aligned expert matrices with known GGML layouts.
-            block={12:144,13:176,14:210}.get(kind)
+            offsets.append(offset)
+            # Bytes per 256 weights: Q4/5/6_K, IQ3_XXS, IQ3_S, IQ2_S, IQ4_XS.
+            block={12:144,13:176,14:210,18:98,21:110,22:82,23:136}.get(kind)
             if (geometry.positive(experts) and geometry.positive(used) and used<experts
-                    and block and ndim==3 and shape[2]==experts and shape[0]%256==0
+                    and block and ndim==3 and shape[2]==experts and all(shape) and shape[0]%256==0
                     and re.fullmatch(r"blk[.]\d+[.]ffn_(gate|up|down)_exps[.]weight",name)):
                 spans.append((offset,offset+shape[0]//256*shape[1]*experts*block))
             if (name=="per_layer_token_embd.weight" and ndim==2 and kind==20
@@ -131,9 +135,17 @@ def _read_fields(f,ceiling,cached=False,inspect_output=False,*,prefix=False,file
             if name=="output.weight":output=(kind,shape)
             if name=="token_embd.weight":embedding=(kind,shape)
         if spans and file_size:
-            spans.sort()
-            if (spans[-1][1]+f.tell()<=file_size and
-                    all(a[1]<=b[0] for a,b in zip(spans,spans[1:]))):
+            # Verify each credited span against the next tensor or the end
+            # of this shard. Never include the separate lazy embedding.
+            alignment=fields.get("general.alignment",32)
+            if geometry.positive(alignment) and len(set(offsets))==len(offsets):
+                data_start=(f.tell()+alignment-1)//alignment*alignment
+                offsets.sort()
+                ends=dict(zip(offsets,offsets[1:]+[file_size-data_start]))
+                spans=[(a,b) for a,b in spans if b==ends[a] and b<=file_size-data_start]
+            else:
+                spans=[]
+            if spans:
                 # CPU mmap only. Charge at least a quarter of the expert bank
                 # or eight disjoint token selections, plus all other weights.
                 resident=min(experts,max((experts+3)//4,8*used))
@@ -183,7 +195,7 @@ def metadata(path):
     return dict(path=str(path),files=files,format="gguf",size_bytes=size,architecture=arch,shape=shape,
                 **({"display_name":fields["general.name"]} if isinstance(fields.get("general.name"),str) else {}),
                 **({"on_demand_bytes":lazy} if arch=="qwen4exp" and lazy else {}),
-                **({"pageable_expert_bytes":fields["_pageable"]} if count==1 and arch=="kimi-linear" and fields.get("_pageable") else {}),
+                **({"pageable_expert_bytes":fields["_pageable"]} if arch in ("kimi-linear","qwen4exp") and fields.get("_pageable") else {}),
                 controls=fields.get("_controls",{}),dense_attention=dense)
 
 def cpu_worker():
