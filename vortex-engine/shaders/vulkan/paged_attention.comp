@@ -1,0 +1,179 @@
+#version 450
+// paged_attention_v2: every token attends over positions 0..=position of its own sequence,
+// reading keys and values from the paged KV pool through the sequence's block table.
+//
+// A token's context is cut into segments of SEGMENT positions, and one work group of WIDTH
+// invocations computes one (segment, head, token), so a single decode token over a long
+// context keeps many groups busy, not one. A group reads every key of its segment once:
+//
+//   1. scores: invocation i scores positions i, i + WIDTH, ... of the segment into shared
+//      memory, and the group finds the largest, m;
+//   2. the scores become the weights exp(score - m), whose sum is s;
+//   3. values: invocation i owns the pairs of output dimensions i, i + WIDTH, ... and sums,
+//      for each, the segment's weighted values into o.
+//
+// The group writes (m, s, o) to `partial`. paged_attention_combine brings the segments of each
+// (head, token) to their common maximum, adds them in order and divides.
+//
+// This is the softmax of the CPU reference with the sums taken in a different order. The
+// order depends on the token's own context and on nothing else in the batch, so a token's
+// output is the same, bit for bit, whatever else is computed with it.
+//
+// An invocation's loops are as long as a segment and a head, whatever the context: a driver
+// that ends loops early (loop_selftest.comp) does not limit the context here.
+//
+// The pool is addressed in 32-bit words: a word is one float or two half floats, and a head
+// is an even number of elements.
+
+#extension GL_GOOGLE_include_directive : require
+#include "common.glsl"
+
+// Positions per segment; shared memory holds a float and a word for each.
+#define SEGMENT 64u
+#define WIDTH 32u
+
+layout(local_size_x = 32) in;
+
+layout(push_constant) uniform Params {
+    uint slot_words;    // words between pool slots
+    uint key_base;      // word offset of this layer's keys in a block
+    uint value_base;    // word offset of this layer's values in a block
+    uint token_words;   // one token's keys (all key/value heads)
+    uint heads;
+    uint kv_heads;
+    uint head_dim;
+    uint block_tokens;
+    uint f16;           // 1: the pool holds half floats; 0: floats
+    uint tokens;        // tokens of this call
+    float scale;
+    uint first_token;   // the call's first token in the batch
+    uint segs;          // segments a token has room for in `partial`
+} p;
+
+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 1) writeonly buffer Partial { float partial[]; };
+layout(set = 0, binding = 2) readonly buffer Pool { uint pool[]; };
+layout(set = 0, binding = 3) readonly buffer Positions { uint positions[]; };
+layout(set = 0, binding = 4) readonly buffer TableOffsets { uint table_offsets[]; };
+layout(set = 0, binding = 5) readonly buffer BlockTables { uint block_tables[]; };
+
+// Scores, then weights, of the segment's positions.
+shared float weight[SEGMENT];
+// Where each position's token starts in the pool, at this head: a word offset.
+shared uint place[SEGMENT];
+// Each invocation's largest score, and then the sum of its weights.
+shared float lane_max[WIDTH];
+shared float lane_sum[WIDTH];
+
+// Elements 4 * i .. + 4 of the head that starts at word `at` of the pool.
+vec4 kv_quad(uint at, uint i) {
+    if (p.f16 != 0u) {
+        return vec4(halves_to_floats(pool[at + 2u * i]), halves_to_floats(pool[at + 2u * i + 1u]));
+    }
+    uint e = at + 4u * i;
+    return uintBitsToFloat(uvec4(pool[e], pool[e + 1u], pool[e + 2u], pool[e + 3u]));
+}
+
+// Elements 2 * i and 2 * i + 1 of the head that starts at word `at` of the pool.
+vec2 kv_pair(uint at, uint i) {
+    if (p.f16 != 0u) {
+        return halves_to_floats(pool[at + i]);
+    }
+    return uintBitsToFloat(uvec2(pool[at + 2u * i], pool[at + 2u * i + 1u]));
+}
+
+// q . key over the head's elements, four at a time, in blocks of 8 fours while they last.
+float dot_key(uint qo, uint at) {
+    uint quads = p.head_dim / 4u;
+    vec4 sum = vec4(0.0);
+    uint i = 0u;
+    for (; i + 8u <= quads; i += 8u) {
+        for (uint k = 0u; k < 8u; k++) {
+            uint e = qo + 4u * (i + k);
+            sum += vec4(q[e], q[e + 1u], q[e + 2u], q[e + 3u]) * kv_quad(at, i + k);
+        }
+    }
+    for (; i < quads; i++) {
+        uint e = qo + 4u * i;
+        sum += vec4(q[e], q[e + 1u], q[e + 2u], q[e + 3u]) * kv_quad(at, i);
+    }
+    float tail = 0.0;
+    if (p.head_dim % 4u != 0u) {
+        // The last two elements of a head that is not whole fours.
+        uint e = qo + 4u * quads;
+        vec2 last = vec2(q[e], q[e + 1u]) * kv_pair(at, 2u * quads);
+        tail = last.x + last.y;
+    }
+    return sum.x + sum.y + sum.z + sum.w + tail;
+}
+
+void main() {
+    uint seg = gl_WorkGroupID.x;
+    uint head = gl_WorkGroupID.y;
+    uint token = p.first_token + gl_WorkGroupID.z;
+    uint lane = gl_LocalInvocationID.x;
+    uint context = positions[token] + 1u;
+    uint first = seg * SEGMENT;
+    // The whole group leaves here or none of it does: the barriers below are reached by all.
+    if (first >= context) {
+        // Nothing of this token's context is in the segment; the combine step does not read it.
+        return;
+    }
+    uint count = min(SEGMENT, context - first);
+    // Query head h reads key/value head h / (heads / kv_heads).
+    uint head_elems = (head / (p.heads / p.kv_heads)) * p.head_dim;
+    uint head_words = p.f16 != 0u ? head_elems / 2u : head_elems;
+    uint qo = (token * p.heads + head) * p.head_dim;
+    uint table = table_offsets[token];
+
+    // 1. Scores, and the largest of them. A position past the end of the context stands in
+    // for the last one inside it, and counts for nothing.
+    float m = -3.402823466e38;
+    for (uint k = 0u; k < SEGMENT / WIDTH; k++) {
+        uint i = lane + k * WIDTH;
+        uint j = first + min(i, count - 1u);
+        uint at = block_tables[table + j / p.block_tokens] * p.slot_words
+            + (j % p.block_tokens) * p.token_words + head_words;
+        place[i] = at;
+        float score = dot_key(qo, at + p.key_base) * p.scale;
+        weight[i] = score;
+        if (i < count) {
+            m = max(m, score);
+        }
+    }
+    lane_max[lane] = m;
+    barrier();
+    for (uint k = 0u; k < WIDTH; k++) {
+        m = max(m, lane_max[k]);
+    }
+
+    // 2. Weights, and their sum.
+    float s = 0.0;
+    for (uint k = 0u; k < SEGMENT / WIDTH; k++) {
+        uint i = lane + k * WIDTH;
+        float wgt = i < count ? exp(weight[i] - m) : 0.0;
+        weight[i] = wgt;
+        s += wgt;
+    }
+    lane_sum[lane] = s;
+    barrier();
+
+    uint dst = ((gl_WorkGroupID.z * p.heads + head) * p.segs + seg) * (p.head_dim + 2u);
+    if (lane == 0u) {
+        float total = 0.0;
+        for (uint k = 0u; k < WIDTH; k++) {
+            total += lane_sum[k];
+        }
+        partial[dst] = m;
+        partial[dst + 1u] = total;
+    }
+    // 3. Values, in the order of the positions.
+    for (uint pair = lane; pair < p.head_dim / 2u; pair += WIDTH) {
+        vec2 acc = vec2(0.0);
+        for (uint i = 0u; i < SEGMENT; i++) {
+            acc += weight[i] * kv_pair(place[i] + p.value_base, pair);
+        }
+        partial[dst + 2u + 2u * pair] = acc.x;
+        partial[dst + 3u + 2u * pair] = acc.y;
+    }
+}

@@ -1,0 +1,858 @@
+{
+  "timed0": {
+    "residency": false,
+    "guard": [
+      "start swap 32249.19M 16:04:42",
+      "end swap 32249.19M peak 32249.19M rc 0 16:04:52"
+    ],
+    "setup_s": 0.106349,
+    "prompt_s": 4.926139,
+    "batches": [
+      {
+        "commit_us": 11.0,
+        "wait_us": 1802614.0,
+        "gpu_us": 1256214.417,
+        "tokens": 511.0,
+        "state_us": 320.0,
+        "hints_us": 5551.0,
+        "gather_us": 2864.0,
+        "encode_us": 1544.0,
+        "finish_us": 1802836.0,
+        "wait_minus_gpu_us": 546399.5830000001
+      },
+      {
+        "commit_us": 28.0,
+        "wait_us": 56557.0,
+        "gpu_us": 56316.25,
+        "tokens": 1.0,
+        "state_us": 1.0,
+        "hints_us": 49.0,
+        "gather_us": 13.0,
+        "encode_us": 1782.0,
+        "finish_us": 56737.0,
+        "wait_minus_gpu_us": 240.75
+      },
+      {
+        "commit_us": 8.0,
+        "wait_us": 879007.0,
+        "gpu_us": 878880.667,
+        "tokens": 511.0,
+        "state_us": 18.0,
+        "hints_us": 6594.0,
+        "gather_us": 3304.0,
+        "encode_us": 921.0,
+        "finish_us": 879087.0,
+        "wait_minus_gpu_us": 126.33299999998417
+      },
+      {
+        "commit_us": 6.0,
+        "wait_us": 41949.0,
+        "gpu_us": 41800.25,
+        "tokens": 1.0,
+        "state_us": 1.0,
+        "hints_us": 22.0,
+        "gather_us": 4.0,
+        "encode_us": 625.0,
+        "finish_us": 42031.0,
+        "wait_minus_gpu_us": 148.75
+      },
+      {
+        "commit_us": 7.0,
+        "wait_us": 992929.0,
+        "gpu_us": 992772.916,
+        "tokens": 511.0,
+        "state_us": 9.0,
+        "hints_us": 5098.0,
+        "gather_us": 3094.0,
+        "encode_us": 604.0,
+        "finish_us": 993039.0,
+        "wait_minus_gpu_us": 156.08400000003166
+      },
+      {
+        "commit_us": 8.0,
+        "wait_us": 42049.0,
+        "gpu_us": 41885.625,
+        "tokens": 1.0,
+        "state_us": 0.0,
+        "hints_us": 17.0,
+        "gather_us": 5.0,
+        "encode_us": 630.0,
+        "finish_us": 42135.0,
+        "wait_minus_gpu_us": 163.375
+      },
+      {
+        "commit_us": 8.0,
+        "wait_us": 1023967.0,
+        "gpu_us": 1023824.25,
+        "tokens": 463.0,
+        "state_us": 9.0,
+        "hints_us": 4559.0,
+        "gather_us": 2733.0,
+        "encode_us": 609.0,
+        "finish_us": 1024081.0,
+        "wait_minus_gpu_us": 142.75
+      },
+      {
+        "commit_us": 8.0,
+        "wait_us": 42702.0,
+        "gpu_us": 42554.167,
+        "tokens": 1.0,
+        "state_us": 0.0,
+        "hints_us": 28.0,
+        "gather_us": 7.0,
+        "encode_us": 631.0,
+        "finish_us": 42808.0,
+        "wait_minus_gpu_us": 147.83299999999872
+      }
+    ]
+  },
+  "repeat0": {
+    "residency": false,
+    "guard": [
+      "start swap 32249.19M 16:04:52",
+      "end swap 32249.19M peak 32249.19M rc 0 16:05:02"
+    ],
+    "setup_s": 0.101382,
+    "prompt_s": 4.831767,
+    "batches": [
+      {
+        "commit_us": 11.0,
+        "wait_us": 2058066.0,
+        "gpu_us": 1510215.917,
+        "tokens": 511.0,
+        "state_us": 333.0,
+        "hints_us": 5779.0,
+        "gather_us": 2842.0,
+        "encode_us": 1641.0,
+        "finish_us": 2058189.0,
+        "wait_minus_gpu_us": 547850.0830000001
+      },
+      {
+        "commit_us": 8.0,
+        "wait_us": 53336.0,
+        "gpu_us": 52699.375,
+        "tokens": 1.0,
+        "state_us": 2.0,
+        "hints_us": 26.0,
+        "gather_us": 7.0,
+        "encode_us": 940.0,
+        "finish_us": 53439.0,
+        "wait_minus_gpu_us": 636.625
+      },
+      {
+        "commit_us": 6.0,
+        "wait_us": 864607.0,
+        "gpu_us": 864465.375,
+        "tokens": 511.0,
+        "state_us": 10.0,
+        "hints_us": 4267.0,
+        "gather_us": 2398.0,
+        "encode_us": 591.0,
+        "finish_us": 864826.0,
+        "wait_minus_gpu_us": 141.625
+      },
+      {
+        "commit_us": 15.0,
+        "wait_us": 40040.0,
+        "gpu_us": 39851.75,
+        "tokens": 1.0,
+        "state_us": 1.0,
+        "hints_us": 46.0,
+        "gather_us": 13.0,
+        "encode_us": 1583.0,
+        "finish_us": 40196.0,
+        "wait_minus_gpu_us": 188.25
+      },
+      {
+        "commit_us": 10.0,
+        "wait_us": 862483.0,
+        "gpu_us": 862296.958,
+        "tokens": 511.0,
+        "state_us": 48.0,
+        "hints_us": 8820.0,
+        "gather_us": 4192.0,
+        "encode_us": 981.0,
+        "finish_us": 862618.0,
+        "wait_minus_gpu_us": 186.04200000001583
+      },
+      {
+        "commit_us": 7.0,
+        "wait_us": 39668.0,
+        "gpu_us": 39507.917,
+        "tokens": 1.0,
+        "state_us": 1.0,
+        "hints_us": 23.0,
+        "gather_us": 8.0,
+        "encode_us": 806.0,
+        "finish_us": 39805.0,
+        "wait_minus_gpu_us": 160.08299999999872
+      },
+      {
+        "commit_us": 9.0,
+        "wait_us": 824143.0,
+        "gpu_us": 823971.958,
+        "tokens": 463.0,
+        "state_us": 16.0,
+        "hints_us": 6582.0,
+        "gather_us": 3298.0,
+        "encode_us": 888.0,
+        "finish_us": 824347.0,
+        "wait_minus_gpu_us": 171.04200000001583
+      },
+      {
+        "commit_us": 15.0,
+        "wait_us": 37327.0,
+        "gpu_us": 37095.459,
+        "tokens": 1.0,
+        "state_us": 1.0,
+        "hints_us": 62.0,
+        "gather_us": 13.0,
+        "encode_us": 1888.0,
+        "finish_us": 37667.0,
+        "wait_minus_gpu_us": 231.54099999999744
+      }
+    ]
+  },
+  "timed1": {
+    "residency": true,
+    "guard": [
+      "start swap 32273.19M 16:04:31",
+      "end swap 32249.19M peak 32273.19M rc 0 16:04:41"
+    ],
+    "setup_s": 2.168281,
+    "prompt_s": 3.613827,
+    "batches": [
+      {
+        "commit_us": 13.0,
+        "wait_us": 622000.0,
+        "gpu_us": 616662.625,
+        "tokens": 511.0,
+        "state_us": 299.0,
+        "hints_us": 71247.0,
+        "gather_us": 5503.0,
+        "encode_us": 1533.0,
+        "finish_us": 622101.0,
+        "wait_minus_gpu_us": 5337.375
+      },
+      {
+        "commit_us": 4.0,
+        "wait_us": 40432.0,
+        "gpu_us": 40293.75,
+        "tokens": 1.0,
+        "state_us": 1.0,
+        "hints_us": 266.0,
+        "gather_us": 681.0,
+        "encode_us": 648.0,
+        "finish_us": 40495.0,
+        "wait_minus_gpu_us": 138.25
+      },
+      {
+        "commit_us": 5.0,
+        "wait_us": 780803.0,
+        "gpu_us": 780602.875,
+        "tokens": 511.0,
+        "state_us": 10.0,
+        "hints_us": 44513.0,
+        "gather_us": 5511.0,
+        "encode_us": 575.0,
+        "finish_us": 780926.0,
+        "wait_minus_gpu_us": 200.125
+      },
+      {
+        "commit_us": 4.0,
+        "wait_us": 39948.0,
+        "gpu_us": 39826.166,
+        "tokens": 1.0,
+        "state_us": 0.0,
+        "hints_us": 238.0,
+        "gather_us": 325.0,
+        "encode_us": 602.0,
+        "finish_us": 40062.0,
+        "wait_minus_gpu_us": 121.83400000000256
+      },
+      {
+        "commit_us": 7.0,
+        "wait_us": 890425.0,
+        "gpu_us": 890219.083,
+        "tokens": 511.0,
+        "state_us": 10.0,
+        "hints_us": 59953.0,
+        "gather_us": 6999.0,
+        "encode_us": 577.0,
+        "finish_us": 890599.0,
+        "wait_minus_gpu_us": 205.91700000001583
+      },
+      {
+        "commit_us": 3.0,
+        "wait_us": 44969.0,
+        "gpu_us": 44840.75,
+        "tokens": 1.0,
+        "state_us": 2.0,
+        "hints_us": 214.0,
+        "gather_us": 374.0,
+        "encode_us": 570.0,
+        "finish_us": 45058.0,
+        "wait_minus_gpu_us": 128.25
+      },
+      {
+        "commit_us": 7.0,
+        "wait_us": 894125.0,
+        "gpu_us": 893938.875,
+        "tokens": 463.0,
+        "state_us": 9.0,
+        "hints_us": 47697.0,
+        "gather_us": 5941.0,
+        "encode_us": 563.0,
+        "finish_us": 894272.0,
+        "wait_minus_gpu_us": 186.125
+      },
+      {
+        "commit_us": 5.0,
+        "wait_us": 42261.0,
+        "gpu_us": 42132.583,
+        "tokens": 1.0,
+        "state_us": 1.0,
+        "hints_us": 270.0,
+        "gather_us": 683.0,
+        "encode_us": 600.0,
+        "finish_us": 42369.0,
+        "wait_minus_gpu_us": 128.41700000000128
+      }
+    ]
+  },
+  "repeat1": {
+    "residency": true,
+    "guard": [
+      "start swap 32249.19M 16:05:02",
+      "end swap 32241.19M peak 32249.19M rc 0 16:05:12"
+    ],
+    "setup_s": 0.499354,
+    "prompt_s": 3.127793,
+    "batches": [
+      {
+        "commit_us": 11.0,
+        "wait_us": 614898.0,
+        "gpu_us": 610987.625,
+        "tokens": 511.0,
+        "state_us": 290.0,
+        "hints_us": 5532.0,
+        "gather_us": 2274.0,
+        "encode_us": 1596.0,
+        "finish_us": 615100.0,
+        "wait_minus_gpu_us": 3910.375
+      },
+      {
+        "commit_us": 14.0,
+        "wait_us": 37010.0,
+        "gpu_us": 36836.542,
+        "tokens": 1.0,
+        "state_us": 2.0,
+        "hints_us": 43.0,
+        "gather_us": 13.0,
+        "encode_us": 1935.0,
+        "finish_us": 37206.0,
+        "wait_minus_gpu_us": 173.45799999999872
+      },
+      {
+        "commit_us": 10.0,
+        "wait_us": 717983.0,
+        "gpu_us": 717829.417,
+        "tokens": 511.0,
+        "state_us": 68.0,
+        "hints_us": 8260.0,
+        "gather_us": 3713.0,
+        "encode_us": 1121.0,
+        "finish_us": 718167.0,
+        "wait_minus_gpu_us": 153.58299999998417
+      },
+      {
+        "commit_us": 20.0,
+        "wait_us": 32917.0,
+        "gpu_us": 32713.708,
+        "tokens": 1.0,
+        "state_us": 1.0,
+        "hints_us": 52.0,
+        "gather_us": 15.0,
+        "encode_us": 2496.0,
+        "finish_us": 33186.0,
+        "wait_minus_gpu_us": 203.29200000000128
+      },
+      {
+        "commit_us": 9.0,
+        "wait_us": 800680.0,
+        "gpu_us": 800442.875,
+        "tokens": 511.0,
+        "state_us": 115.0,
+        "hints_us": 10389.0,
+        "gather_us": 4510.0,
+        "encode_us": 1106.0,
+        "finish_us": 800787.0,
+        "wait_minus_gpu_us": 237.125
+      },
+      {
+        "commit_us": 4.0,
+        "wait_us": 39082.0,
+        "gpu_us": 38905.125,
+        "tokens": 1.0,
+        "state_us": 0.0,
+        "hints_us": 15.0,
+        "gather_us": 7.0,
+        "encode_us": 579.0,
+        "finish_us": 39176.0,
+        "wait_minus_gpu_us": 176.875
+      },
+      {
+        "commit_us": 6.0,
+        "wait_us": 792383.0,
+        "gpu_us": 792245.042,
+        "tokens": 463.0,
+        "state_us": 7.0,
+        "hints_us": 4299.0,
+        "gather_us": 2639.0,
+        "encode_us": 577.0,
+        "finish_us": 792481.0,
+        "wait_minus_gpu_us": 137.95799999998417
+      },
+      {
+        "commit_us": 6.0,
+        "wait_us": 35996.0,
+        "gpu_us": 35827.25,
+        "tokens": 1.0,
+        "state_us": 1.0,
+        "hints_us": 32.0,
+        "gather_us": 8.0,
+        "encode_us": 927.0,
+        "finish_us": 36075.0,
+        "wait_minus_gpu_us": 168.75
+      }
+    ]
+  },
+  "trace00": {
+    "residency": false,
+    "guard": [
+      "start swap 32201.19M 16:05:52",
+      "end swap 32482.38M peak 32482.38M rc 0 16:06:07"
+    ],
+    "setup_s": 0.150785,
+    "prompt_s": 12.723038,
+    "batches": [
+      {
+        "commit_us": 12.0,
+        "wait_us": 9531766.0,
+        "gpu_us": 462565.042,
+        "tokens": 511.0,
+        "state_us": 2269.0,
+        "hints_us": 75873.0,
+        "gather_us": 8567.0,
+        "encode_us": 1693.0,
+        "finish_us": 9532000.0,
+        "wait_minus_gpu_us": 9069200.958
+      },
+      {
+        "commit_us": 17.0,
+        "wait_us": 190152.0,
+        "gpu_us": 189947.0,
+        "tokens": 1.0,
+        "state_us": 5.0,
+        "hints_us": 374.0,
+        "gather_us": 486.0,
+        "encode_us": 2139.0,
+        "finish_us": 190257.0,
+        "wait_minus_gpu_us": 205.0
+      },
+      {
+        "commit_us": 9.0,
+        "wait_us": 1343047.0,
+        "gpu_us": 1342871.0,
+        "tokens": 511.0,
+        "state_us": 18.0,
+        "hints_us": 48198.0,
+        "gather_us": 8216.0,
+        "encode_us": 715.0,
+        "finish_us": 1343155.0,
+        "wait_minus_gpu_us": 176.0
+      },
+      {
+        "commit_us": 5.0,
+        "wait_us": 42847.0,
+        "gpu_us": 42307.375,
+        "tokens": 1.0,
+        "state_us": 1.0,
+        "hints_us": 265.0,
+        "gather_us": 338.0,
+        "encode_us": 565.0,
+        "finish_us": 42964.0,
+        "wait_minus_gpu_us": 539.625
+      },
+      {
+        "commit_us": 5.0,
+        "wait_us": 633200.0,
+        "gpu_us": 633042.375,
+        "tokens": 511.0,
+        "state_us": 11.0,
+        "hints_us": 63675.0,
+        "gather_us": 7023.0,
+        "encode_us": 596.0,
+        "finish_us": 633313.0,
+        "wait_minus_gpu_us": 157.625
+      },
+      {
+        "commit_us": 4.0,
+        "wait_us": 39269.0,
+        "gpu_us": 39117.0,
+        "tokens": 1.0,
+        "state_us": 1.0,
+        "hints_us": 213.0,
+        "gather_us": 658.0,
+        "encode_us": 616.0,
+        "finish_us": 39386.0,
+        "wait_minus_gpu_us": 152.0
+      },
+      {
+        "commit_us": 7.0,
+        "wait_us": 618532.0,
+        "gpu_us": 618400.125,
+        "tokens": 463.0,
+        "state_us": 8.0,
+        "hints_us": 51045.0,
+        "gather_us": 9412.0,
+        "encode_us": 579.0,
+        "finish_us": 618681.0,
+        "wait_minus_gpu_us": 131.875
+      },
+      {
+        "commit_us": 9.0,
+        "wait_us": 35441.0,
+        "gpu_us": 35299.083,
+        "tokens": 1.0,
+        "state_us": 1.0,
+        "hints_us": 384.0,
+        "gather_us": 271.0,
+        "encode_us": 1452.0,
+        "finish_us": 35614.0,
+        "wait_minus_gpu_us": 141.91700000000128
+      }
+    ]
+  },
+  "trace11": {
+    "residency": true,
+    "guard": [
+      "start swap 32482.38M 16:06:07",
+      "end swap 32482.38M peak 32482.38M rc 0 16:06:12"
+    ],
+    "setup_s": 0.355012,
+    "prompt_s": 1.97809,
+    "batches": [
+      {
+        "commit_us": 12.0,
+        "wait_us": 462980.0,
+        "gpu_us": 459636.958,
+        "tokens": 511.0,
+        "state_us": 767.0,
+        "hints_us": 4179.0,
+        "gather_us": 2112.0,
+        "encode_us": 1419.0,
+        "finish_us": 463070.0,
+        "wait_minus_gpu_us": 3343.042000000016
+      },
+      {
+        "commit_us": 4.0,
+        "wait_us": 17182.0,
+        "gpu_us": 17008.875,
+        "tokens": 1.0,
+        "state_us": 0.0,
+        "hints_us": 17.0,
+        "gather_us": 5.0,
+        "encode_us": 627.0,
+        "finish_us": 17250.0,
+        "wait_minus_gpu_us": 173.125
+      },
+      {
+        "commit_us": 5.0,
+        "wait_us": 459200.0,
+        "gpu_us": 458664.041,
+        "tokens": 511.0,
+        "state_us": 7.0,
+        "hints_us": 3756.0,
+        "gather_us": 1804.0,
+        "encode_us": 503.0,
+        "finish_us": 459281.0,
+        "wait_minus_gpu_us": 535.9589999999735
+      },
+      {
+        "commit_us": 5.0,
+        "wait_us": 16609.0,
+        "gpu_us": 16356.375,
+        "tokens": 1.0,
+        "state_us": 0.0,
+        "hints_us": 3903.0,
+        "gather_us": 6.0,
+        "encode_us": 614.0,
+        "finish_us": 16683.0,
+        "wait_minus_gpu_us": 252.625
+      },
+      {
+        "commit_us": 7.0,
+        "wait_us": 479678.0,
+        "gpu_us": 479079.0,
+        "tokens": 511.0,
+        "state_us": 11.0,
+        "hints_us": 5241.0,
+        "gather_us": 2211.0,
+        "encode_us": 647.0,
+        "finish_us": 479774.0,
+        "wait_minus_gpu_us": 599.0
+      },
+      {
+        "commit_us": 4.0,
+        "wait_us": 17115.0,
+        "gpu_us": 16946.834,
+        "tokens": 1.0,
+        "state_us": 0.0,
+        "hints_us": 13.0,
+        "gather_us": 4.0,
+        "encode_us": 539.0,
+        "finish_us": 17186.0,
+        "wait_minus_gpu_us": 168.16600000000108
+      },
+      {
+        "commit_us": 7.0,
+        "wait_us": 470854.0,
+        "gpu_us": 470253.167,
+        "tokens": 463.0,
+        "state_us": 7.0,
+        "hints_us": 4203.0,
+        "gather_us": 1662.0,
+        "encode_us": 503.0,
+        "finish_us": 470930.0,
+        "wait_minus_gpu_us": 600.8329999999842
+      },
+      {
+        "commit_us": 7.0,
+        "wait_us": 17158.0,
+        "gpu_us": 17020.584,
+        "tokens": 1.0,
+        "state_us": 0.0,
+        "hints_us": 18.0,
+        "gather_us": 4.0,
+        "encode_us": 535.0,
+        "finish_us": 17213.0,
+        "wait_minus_gpu_us": 137.41600000000108
+      }
+    ]
+  },
+  "trace21": {
+    "residency": true,
+    "guard": [
+      "start swap 32482.38M 16:06:13",
+      "end swap 32482.38M peak 32482.38M rc 0 16:06:18"
+    ],
+    "setup_s": 0.34688,
+    "prompt_s": 1.982675,
+    "batches": [
+      {
+        "commit_us": 14.0,
+        "wait_us": 468195.0,
+        "gpu_us": 463904.708,
+        "tokens": 511.0,
+        "state_us": 927.0,
+        "hints_us": 4241.0,
+        "gather_us": 2201.0,
+        "encode_us": 1340.0,
+        "finish_us": 468275.0,
+        "wait_minus_gpu_us": 4290.292000000016
+      },
+      {
+        "commit_us": 12.0,
+        "wait_us": 16989.0,
+        "gpu_us": 16834.708,
+        "tokens": 1.0,
+        "state_us": 0.0,
+        "hints_us": 22.0,
+        "gather_us": 6.0,
+        "encode_us": 984.0,
+        "finish_us": 17062.0,
+        "wait_minus_gpu_us": 154.29200000000128
+      },
+      {
+        "commit_us": 6.0,
+        "wait_us": 459762.0,
+        "gpu_us": 459159.917,
+        "tokens": 511.0,
+        "state_us": 9.0,
+        "hints_us": 4671.0,
+        "gather_us": 2290.0,
+        "encode_us": 525.0,
+        "finish_us": 459837.0,
+        "wait_minus_gpu_us": 602.0829999999842
+      },
+      {
+        "commit_us": 4.0,
+        "wait_us": 16465.0,
+        "gpu_us": 16291.917,
+        "tokens": 1.0,
+        "state_us": 0.0,
+        "hints_us": 17.0,
+        "gather_us": 5.0,
+        "encode_us": 594.0,
+        "finish_us": 16533.0,
+        "wait_minus_gpu_us": 173.08300000000054
+      },
+      {
+        "commit_us": 12.0,
+        "wait_us": 480507.0,
+        "gpu_us": 479833.417,
+        "tokens": 511.0,
+        "state_us": 11.0,
+        "hints_us": 5266.0,
+        "gather_us": 2139.0,
+        "encode_us": 614.0,
+        "finish_us": 480596.0,
+        "wait_minus_gpu_us": 673.5829999999842
+      },
+      {
+        "commit_us": 4.0,
+        "wait_us": 17694.0,
+        "gpu_us": 17531.375,
+        "tokens": 1.0,
+        "state_us": 0.0,
+        "hints_us": 12.0,
+        "gather_us": 4.0,
+        "encode_us": 523.0,
+        "finish_us": 17771.0,
+        "wait_minus_gpu_us": 162.625
+      },
+      {
+        "commit_us": 10.0,
+        "wait_us": 470382.0,
+        "gpu_us": 469811.5,
+        "tokens": 463.0,
+        "state_us": 7.0,
+        "hints_us": 4122.0,
+        "gather_us": 1718.0,
+        "encode_us": 510.0,
+        "finish_us": 470471.0,
+        "wait_minus_gpu_us": 570.5
+      },
+      {
+        "commit_us": 4.0,
+        "wait_us": 17281.0,
+        "gpu_us": 17148.625,
+        "tokens": 1.0,
+        "state_us": 0.0,
+        "hints_us": 19.0,
+        "gather_us": 4.0,
+        "encode_us": 521.0,
+        "finish_us": 17345.0,
+        "wait_minus_gpu_us": 132.375
+      }
+    ]
+  },
+  "trace30": {
+    "residency": false,
+    "guard": [
+      "start swap 32482.38M 16:06:18",
+      "end swap 32482.38M peak 32482.38M rc 0 16:06:23"
+    ],
+    "setup_s": 0.105267,
+    "prompt_s": 2.88982,
+    "batches": [
+      {
+        "commit_us": 12.0,
+        "wait_us": 738337.0,
+        "gpu_us": 458759.792,
+        "tokens": 511.0,
+        "state_us": 309.0,
+        "hints_us": 6403.0,
+        "gather_us": 2172.0,
+        "encode_us": 1430.0,
+        "finish_us": 738433.0,
+        "wait_minus_gpu_us": 279577.208
+      },
+      {
+        "commit_us": 4.0,
+        "wait_us": 23625.0,
+        "gpu_us": 23437.167,
+        "tokens": 1.0,
+        "state_us": 3.0,
+        "hints_us": 20.0,
+        "gather_us": 9.0,
+        "encode_us": 649.0,
+        "finish_us": 23717.0,
+        "wait_minus_gpu_us": 187.83299999999872
+      },
+      {
+        "commit_us": 7.0,
+        "wait_us": 459948.0,
+        "gpu_us": 459282.625,
+        "tokens": 511.0,
+        "state_us": 9.0,
+        "hints_us": 3538.0,
+        "gather_us": 2522.0,
+        "encode_us": 528.0,
+        "finish_us": 460038.0,
+        "wait_minus_gpu_us": 665.375
+      },
+      {
+        "commit_us": 6.0,
+        "wait_us": 16348.0,
+        "gpu_us": 16179.0,
+        "tokens": 1.0,
+        "state_us": 0.0,
+        "hints_us": 22.0,
+        "gather_us": 4.0,
+        "encode_us": 561.0,
+        "finish_us": 16425.0,
+        "wait_minus_gpu_us": 169.0
+      },
+      {
+        "commit_us": 7.0,
+        "wait_us": 514461.0,
+        "gpu_us": 513843.0,
+        "tokens": 511.0,
+        "state_us": 8.0,
+        "hints_us": 4504.0,
+        "gather_us": 2060.0,
+        "encode_us": 545.0,
+        "finish_us": 514553.0,
+        "wait_minus_gpu_us": 618.0
+      },
+      {
+        "commit_us": 5.0,
+        "wait_us": 19130.0,
+        "gpu_us": 18950.75,
+        "tokens": 1.0,
+        "state_us": 0.0,
+        "hints_us": 13.0,
+        "gather_us": 4.0,
+        "encode_us": 520.0,
+        "finish_us": 19208.0,
+        "wait_minus_gpu_us": 179.25
+      },
+      {
+        "commit_us": 5.0,
+        "wait_us": 813358.0,
+        "gpu_us": 813009.5,
+        "tokens": 463.0,
+        "state_us": 6.0,
+        "hints_us": 3632.0,
+        "gather_us": 1678.0,
+        "encode_us": 552.0,
+        "finish_us": 813445.0,
+        "wait_minus_gpu_us": 348.5
+      },
+      {
+        "commit_us": 6.0,
+        "wait_us": 270370.0,
+        "gpu_us": 270165.375,
+        "tokens": 1.0,
+        "state_us": 0.0,
+        "hints_us": 27.0,
+        "gather_us": 5.0,
+        "encode_us": 517.0,
+        "finish_us": 270475.0,
+        "wait_minus_gpu_us": 204.625
+      }
+    ]
+  }
+}

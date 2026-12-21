@@ -1,0 +1,66 @@
+#version 450
+// fused_rmsnorm_residual: `x += delta` (when there is one), then
+// `n = x / sqrt(mean(x^2) + eps) * weight`.
+//
+// One work group of THREADS invocations per token. Invocation i takes the elements i,
+// i + THREADS, ...; its sum of squares goes to shared memory, where the first invocations add
+// 32 of them each and then every invocation adds those. The order of that sum depends on the
+// hidden size and the device and on nothing else in the batch.
+
+// Invocations of one work group: set by the backend for the device, a multiple of 32 and at
+// most NORM_MOST.
+layout(constant_id = 0) const uint THREADS = 128u;
+layout(local_size_x_id = 0) in;
+
+#define NORM_MOST 1024u
+
+layout(push_constant) uniform Params {
+    uint hidden;
+    uint src_first;      // first token row of x (and delta) to read
+    uint dst_first;      // first token row of n to write
+    uint has_delta;
+    uint weight_offset;  // in floats, into the vectors buffer
+    float eps;
+} p;
+
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer Delta { float delta[]; };
+layout(set = 0, binding = 2) writeonly buffer N { float n[]; };
+layout(set = 0, binding = 3) readonly buffer Vectors { float vectors[]; };
+
+shared float sums[NORM_MOST];
+shared float sums32[NORM_MOST / 32u];
+
+void main() {
+    uint thread = gl_LocalInvocationID.x;
+    uint token = gl_WorkGroupID.x;
+    uint src = (p.src_first + token) * p.hidden;
+    float sum = 0.0;
+    for (uint i = thread; i < p.hidden; i += THREADS) {
+        float v = x[src + i];
+        if (p.has_delta != 0u) {
+            v += delta[src + i];
+            x[src + i] = v;
+        }
+        sum += v * v;
+    }
+    sums[thread] = sum;
+    barrier();
+    if (thread < THREADS / 32u) {
+        float s = 0.0;
+        for (uint k = 0u; k < 32u; k++) {
+            s += sums[thread * 32u + k];
+        }
+        sums32[thread] = s;
+    }
+    barrier();
+    float total = 0.0;
+    for (uint g = 0u; g < THREADS / 32u; g++) {
+        total += sums32[g];
+    }
+    float scale = 1.0 / sqrt(total / float(p.hidden) + p.eps);
+    uint dst = (p.dst_first + token) * p.hidden;
+    for (uint i = thread; i < p.hidden; i += THREADS) {
+        n[dst + i] = x[src + i] * scale * vectors[p.weight_offset + i];
+    }
+}

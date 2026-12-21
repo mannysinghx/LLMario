@@ -1,0 +1,480 @@
+{
+  "8B.13": {
+    "guard": [
+      "start swap 31910.31M 18:33:10",
+      "end swap 31910.31M peak 31910.31M rc 0 18:33:26"
+    ],
+    "kernels": [
+      {
+        "phase": "prefill",
+        "kernel": "large_q8",
+        "calls": 280,
+        "seconds": 0.4537018737755716
+      },
+      {
+        "phase": "prefill",
+        "kernel": "paired_q4_k",
+        "calls": 96,
+        "seconds": 0.2666887892410159
+      },
+      {
+        "phase": "prefill",
+        "kernel": "wide_q8",
+        "calls": 1040,
+        "seconds": 0.2567342510446906
+      },
+      {
+        "phase": "prefill",
+        "kernel": "paired_q5_k",
+        "calls": 64,
+        "seconds": 0.21529149962589145
+      },
+      {
+        "phase": "prefill",
+        "kernel": "paged_attention_v2",
+        "calls": 140,
+        "seconds": 0.19374795630574226
+      },
+      {
+        "phase": "prefill",
+        "kernel": "adaptive_q6_k",
+        "calls": 96,
+        "seconds": 0.18479279056191444
+      },
+      {
+        "phase": "prefill",
+        "kernel": "adaptive_q5_k",
+        "calls": 64,
+        "seconds": 0.12337254034355283
+      },
+      {
+        "phase": "prefill",
+        "kernel": "narrow_q8",
+        "calls": 320,
+        "seconds": 0.11940866662189364
+      },
+      {
+        "phase": "prefill",
+        "kernel": "delta_rows128",
+        "calls": 120,
+        "seconds": 0.08276049885898829
+      },
+      {
+        "phase": "prefill",
+        "kernel": "hc_combine",
+        "calls": 640,
+        "seconds": 0.0768324164673686
+      },
+      {
+        "phase": "prefill",
+        "kernel": "fused_dequant_gemm_f32",
+        "calls": 160,
+        "seconds": 0.047852454241365194
+      },
+      {
+        "phase": "prefill",
+        "kernel": "split_columns",
+        "calls": 480,
+        "seconds": 0.04633120959624648
+      },
+      {
+        "phase": "prefill",
+        "kernel": "fused_dequant_gemv_q8_0",
+        "calls": 1648,
+        "seconds": 0.04581937054172158
+      },
+      {
+        "phase": "prefill",
+        "kernel": "delta_conv",
+        "calls": 240,
+        "seconds": 0.04365479340776801
+      },
+      {
+        "phase": "prefill",
+        "kernel": "fused_rmsnorm_residual",
+        "calls": 828,
+        "seconds": 0.028606410138309002
+      },
+      {
+        "phase": "prefill",
+        "kernel": "hc_mixed",
+        "calls": 644,
+        "seconds": 0.025666160974651575
+      },
+      {
+        "phase": "prefill",
+        "kernel": "moe_shared_gate",
+        "calls": 320,
+        "seconds": 0.018520125187933445
+      },
+      {
+        "phase": "prefill",
+        "kernel": "fused_dequant_gemm_bf16",
+        "calls": 8,
+        "seconds": 0.018338792026042938
+      },
+      {
+        "phase": "prefill",
+        "kernel": "moe_combine",
+        "calls": 320,
+        "seconds": 0.0140466233715415
+      },
+      {
+        "phase": "prefill",
+        "kernel": "moe_route",
+        "calls": 320,
+        "seconds": 0.012367707211524248
+      },
+      {
+        "phase": "prefill",
+        "kernel": "paged_attention_combine",
+        "calls": 140,
+        "seconds": 0.012280667200684547
+      },
+      {
+        "phase": "prefill",
+        "kernel": "fused_dequant_gemv_q6_k",
+        "calls": 100,
+        "seconds": 0.01062904205173254
+      },
+      {
+        "phase": "prefill",
+        "kernel": "fused_dequant_gemv_q4_k",
+        "calls": 192,
+        "seconds": 0.009230419062077999
+      },
+      {
+        "phase": "prefill",
+        "kernel": "fused_dequant_gemv_q5_k",
+        "calls": 192,
+        "seconds": 0.007958204951137304
+      },
+      {
+        "phase": "prefill",
+        "kernel": "delta_l2",
+        "calls": 240,
+        "seconds": 0.007630749139934778
+      },
+      {
+        "phase": "prefill",
+        "kernel": "delta_rule",
+        "calls": 120,
+        "seconds": 0.007461545988917351
+      },
+      {
+        "phase": "prefill",
+        "kernel": "split_query_gate",
+        "calls": 80,
+        "seconds": 0.005190874915570021
+      },
+      {
+        "phase": "prefill",
+        "kernel": "moe_group",
+        "calls": 160,
+        "seconds": 0.005163417663425207
+      },
+      {
+        "phase": "prefill",
+        "kernel": "hc_down_finish",
+        "calls": 644,
+        "seconds": 0.005146335810422897
+      },
+      {
+        "phase": "prefill",
+        "kernel": "delta_gate128",
+        "calls": 120,
+        "seconds": 0.005062037613242865
+      },
+      {
+        "phase": "prefill",
+        "kernel": "fused_dequant_gemv_f32",
+        "calls": 160,
+        "seconds": 0.004234127700328827
+      },
+      {
+        "phase": "prefill",
+        "kernel": "swiglu",
+        "calls": 480,
+        "seconds": 0.004120114259421825
+      },
+      {
+        "phase": "prefill",
+        "kernel": "output_gate",
+        "calls": 80,
+        "seconds": 0.00402737595140934
+      },
+      {
+        "phase": "prefill",
+        "kernel": "ple_conv",
+        "calls": 8,
+        "seconds": 0.002842374611645937
+      },
+      {
+        "phase": "prefill",
+        "kernel": "rope_inplace",
+        "calls": 160,
+        "seconds": 0.001431796234101057
+      },
+      {
+        "phase": "prefill",
+        "kernel": "kv_store",
+        "calls": 80,
+        "seconds": 0.0009235385805368423
+      },
+      {
+        "phase": "prefill",
+        "kernel": "fused_dequant_gemv_bf16",
+        "calls": 8,
+        "seconds": 0.0008431244641542435
+      },
+      {
+        "phase": "prefill",
+        "kernel": "ple_gate",
+        "calls": 8,
+        "seconds": 0.00035120826214551926
+      }
+    ]
+  },
+  "8B.14": {
+    "guard": [
+      "start swap 31910.31M 18:32:41",
+      "end swap 31910.31M peak 31910.31M rc 0 18:33:06"
+    ],
+    "kernels": [
+      {
+        "phase": "prefill",
+        "kernel": "split_q8",
+        "calls": 120,
+        "seconds": 0.27363454597070813
+      },
+      {
+        "phase": "prefill",
+        "kernel": "paired_q4_k",
+        "calls": 96,
+        "seconds": 0.24577579135075212
+      },
+      {
+        "phase": "prefill",
+        "kernel": "wide_q8",
+        "calls": 1040,
+        "seconds": 0.23310597194358706
+      },
+      {
+        "phase": "prefill",
+        "kernel": "paired_q5_k",
+        "calls": 64,
+        "seconds": 0.1963283335790038
+      },
+      {
+        "phase": "prefill",
+        "kernel": "paged_attention_v2",
+        "calls": 140,
+        "seconds": 0.17789850197732449
+      },
+      {
+        "phase": "prefill",
+        "kernel": "adaptive_q6_k",
+        "calls": 96,
+        "seconds": 0.16990687232464552
+      },
+      {
+        "phase": "prefill",
+        "kernel": "large_q8",
+        "calls": 160,
+        "seconds": 0.13006395986303687
+      },
+      {
+        "phase": "prefill",
+        "kernel": "narrow_q8",
+        "calls": 320,
+        "seconds": 0.10826845560222864
+      },
+      {
+        "phase": "prefill",
+        "kernel": "adaptive_q5_k",
+        "calls": 64,
+        "seconds": 0.10632891673594713
+      },
+      {
+        "phase": "prefill",
+        "kernel": "delta_rows128",
+        "calls": 120,
+        "seconds": 0.07539558503776789
+      },
+      {
+        "phase": "prefill",
+        "kernel": "hc_combine",
+        "calls": 640,
+        "seconds": 0.07319586863741279
+      },
+      {
+        "phase": "prefill",
+        "kernel": "fused_dequant_gemm_f32",
+        "calls": 160,
+        "seconds": 0.04426266485825181
+      },
+      {
+        "phase": "prefill",
+        "kernel": "delta_conv",
+        "calls": 240,
+        "seconds": 0.04144305270165205
+      },
+      {
+        "phase": "prefill",
+        "kernel": "fused_dequant_gemv_q8_0",
+        "calls": 1648,
+        "seconds": 0.03955862345173955
+      },
+      {
+        "phase": "prefill",
+        "kernel": "fused_rmsnorm_residual",
+        "calls": 828,
+        "seconds": 0.02611513528972864
+      },
+      {
+        "phase": "prefill",
+        "kernel": "hc_mixed",
+        "calls": 644,
+        "seconds": 0.0244165793992579
+      },
+      {
+        "phase": "prefill",
+        "kernel": "fused_dequant_gemm_bf16",
+        "calls": 8,
+        "seconds": 0.01777441706508398
+      },
+      {
+        "phase": "prefill",
+        "kernel": "moe_shared_gate",
+        "calls": 320,
+        "seconds": 0.016926046926528215
+      },
+      {
+        "phase": "prefill",
+        "kernel": "moe_combine",
+        "calls": 320,
+        "seconds": 0.013861208688467741
+      },
+      {
+        "phase": "prefill",
+        "kernel": "paged_attention_combine",
+        "calls": 140,
+        "seconds": 0.012592375744134188
+      },
+      {
+        "phase": "prefill",
+        "kernel": "moe_route",
+        "calls": 320,
+        "seconds": 0.011118625290691853
+      },
+      {
+        "phase": "prefill",
+        "kernel": "fused_dequant_gemv_q6_k",
+        "calls": 100,
+        "seconds": 0.009943081997334957
+      },
+      {
+        "phase": "prefill",
+        "kernel": "fused_dequant_gemv_q4_k",
+        "calls": 192,
+        "seconds": 0.008484375663101673
+      },
+      {
+        "phase": "prefill",
+        "kernel": "fused_dequant_gemv_q5_k",
+        "calls": 192,
+        "seconds": 0.007088834419846535
+      },
+      {
+        "phase": "prefill",
+        "kernel": "delta_l2",
+        "calls": 240,
+        "seconds": 0.006924626417458057
+      },
+      {
+        "phase": "prefill",
+        "kernel": "delta_rule",
+        "calls": 120,
+        "seconds": 0.006671542301774025
+      },
+      {
+        "phase": "prefill",
+        "kernel": "split_query_gate",
+        "calls": 80,
+        "seconds": 0.005116124637424946
+      },
+      {
+        "phase": "prefill",
+        "kernel": "hc_down_finish",
+        "calls": 644,
+        "seconds": 0.004810207057744265
+      },
+      {
+        "phase": "prefill",
+        "kernel": "delta_gate128",
+        "calls": 120,
+        "seconds": 0.004737917799502611
+      },
+      {
+        "phase": "prefill",
+        "kernel": "moe_group",
+        "calls": 160,
+        "seconds": 0.004713833332061768
+      },
+      {
+        "phase": "prefill",
+        "kernel": "fused_dequant_gemv_f32",
+        "calls": 160,
+        "seconds": 0.003826288040727377
+      },
+      {
+        "phase": "prefill",
+        "kernel": "swiglu",
+        "calls": 480,
+        "seconds": 0.003799370490014553
+      },
+      {
+        "phase": "prefill",
+        "kernel": "output_gate",
+        "calls": 80,
+        "seconds": 0.0036156270653009415
+      },
+      {
+        "phase": "prefill",
+        "kernel": "ple_conv",
+        "calls": 8,
+        "seconds": 0.0025802915915846825
+      },
+      {
+        "phase": "prefill",
+        "kernel": "split_columns",
+        "calls": 360,
+        "seconds": 0.001440419815480709
+      },
+      {
+        "phase": "prefill",
+        "kernel": "rope_inplace",
+        "calls": 160,
+        "seconds": 0.001358747947961092
+      },
+      {
+        "phase": "prefill",
+        "kernel": "fused_dequant_gemv_bf16",
+        "calls": 8,
+        "seconds": 0.001092209480702877
+      },
+      {
+        "phase": "prefill",
+        "kernel": "kv_store",
+        "calls": 80,
+        "seconds": 0.0008889148011803627
+      },
+      {
+        "phase": "prefill",
+        "kernel": "ple_gate",
+        "calls": 8,
+        "seconds": 0.0003427080810070038
+      }
+    ]
+  }
+}

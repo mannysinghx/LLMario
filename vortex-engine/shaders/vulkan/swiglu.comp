@@ -1,0 +1,22 @@
+#version 450
+// swiglu: gate = silu(gate) * up. One invocation per (element, token).
+
+layout(local_size_x = 64) in;
+
+layout(push_constant) uniform Params {
+    uint width;   // elements per token
+    uint tokens;
+} p;
+
+layout(set = 0, binding = 0) buffer Gate { float gate[]; };
+layout(set = 0, binding = 1) readonly buffer Up { float up[]; };
+
+void main() {
+    uvec3 id = gl_GlobalInvocationID;
+    if (id.x >= p.width || id.y >= p.tokens) {
+        return;
+    }
+    uint i = id.y * p.width + id.x;
+    float g = gate[i];
+    gate[i] = g / (1.0 + exp(-g)) * up[i];
+}
