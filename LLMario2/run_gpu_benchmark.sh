@@ -26,10 +26,22 @@ case "$1" in
   cpu) backend=cpu ;;
   *) exit 2 ;;
 esac
-python3 -Bu benchmark_linux_gpu.py "$backend"
+export BENCH_MODEL="${2:-0.8b}"
+python3 -Bu - "$backend" <<'PY'
+import os
+import benchmark_linux_gpu as runner
+if os.environ["BENCH_MODEL"]=="9b":
+    runner.bench.MODEL="Qwen3.5-9B-Q4_K_M.gguf"
+    runner.bench.ASSETS[runner.bench.MODEL]=(
+        "https://huggingface.co/unsloth/Qwen3.5-9B-GGUF/resolve/3885219b6810b007914f3a7950a8d1b469d598a5/"+runner.bench.MODEL,
+        "03b74727a860a56338e042c4420bb3f04b2fec5734175f4cb9fa853daf52b7e8")
+print("MODEL",runner.bench.MODEL)
+runner.main()
+PY
 python3 - "$backend" <<'PY'
 import sys,json
 d=json.load(open("benchmark-data/"+sys.argv[1]+"/results.json"))
+print("HOST",d["cpu"],d["model"],d["inventory"]["devices"])
 for arm, launches in d["runs"].items():
     for run in launches:
         print("SAMPLES",arm,run["threads"],run["layers"],round(run["launch_s"],4),[[s["prompt"],round(s["first_ms"],3),round(s["total_ms"],3),round(s["decode_tps"],4)] for s in run["samples"]])
