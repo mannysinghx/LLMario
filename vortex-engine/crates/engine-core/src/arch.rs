@@ -34,6 +34,7 @@ pub enum ModelArch {
     /// hyper-connections, experts with a shared expert, n-gram embeddings. GGUF only; its own
     /// settings are in [`ModelConfig::qwen4`].
     Qwen4Exp,
+    KimiLinear,
 }
 
 impl ModelArch {
@@ -44,6 +45,7 @@ impl ModelArch {
             ModelArch::Qwen25 => "qwen2",
             ModelArch::Qwen3 => "qwen3",
             ModelArch::Qwen3Moe => "qwen3moe",
+            ModelArch::KimiLinear => "kimi-linear",
             ModelArch::Qwen4Exp => crate::qwen4::QWEN4_ARCH,
         }
     }
@@ -51,6 +53,7 @@ impl ModelArch {
     pub fn from_id(id: &str) -> Option<ModelArch> {
         match id {
             "llama" => Some(ModelArch::Llama3),
+            "kimi-linear" => Some(ModelArch::KimiLinear),
             "qwen2" => Some(ModelArch::Qwen25),
             "qwen3" => Some(ModelArch::Qwen3),
             "qwen3moe" => Some(ModelArch::Qwen3Moe),
@@ -225,7 +228,7 @@ impl ModelConfig {
         })?;
         if matches!(
             arch,
-            ModelArch::Qwen3 | ModelArch::Qwen3Moe | ModelArch::Qwen4Exp
+            ModelArch::Qwen3 | ModelArch::Qwen3Moe | ModelArch::KimiLinear | ModelArch::Qwen4Exp
         ) {
             return Err(EngineError::Unsupported(format!(
                 "model_type `{model_type}` from config.json: this family is read from GGUF files \
@@ -244,7 +247,10 @@ impl ModelConfig {
             ModelArch::Llama3 => (attention_bias, attention_bias),
             // `Qwen2Attention` hard-codes a bias on q, k and v and none on the output projection.
             ModelArch::Qwen25 => (true, false),
-            ModelArch::Qwen3 | ModelArch::Qwen3Moe | ModelArch::Qwen4Exp => {
+            ModelArch::Qwen3
+            | ModelArch::Qwen3Moe
+            | ModelArch::KimiLinear
+            | ModelArch::Qwen4Exp => {
                 unreachable!("refused above")
             }
         };
@@ -306,7 +312,7 @@ impl ModelConfig {
         }
         let arch = ModelArch::from_id(arch_id).ok_or_else(|| {
             EngineError::Unsupported(format!(
-                "general.architecture `{arch_id}` (supported: llama, qwen2)"
+                "general.architecture `{arch_id}` (supported: llama, qwen2, qwen3, qwen3moe, qwen4exp, kimi-linear)"
             ))
         })?;
         let int = |suffix: &str| -> Result<u32> {
@@ -333,23 +339,59 @@ impl ModelConfig {
             }
         };
         let hidden_size = int("embedding_length")?;
-        let head_dim = match optional_int(&format!("{arch_id}.attention.key_length"))? {
-            Some(k) => {
-                let v_key = format!("{arch_id}.attention.value_length");
-                if let Some(v) = optional_int(&v_key)?
-                    && v != k
-                {
+        // The compressed MLA key is [latent, position]. Values are obtained
+        // from that same latent after attention, so no second head is needed.
+        let head_dim = if arch == ModelArch::KimiLinear {
+            let pattern: Vec<u64> = (1..=27).map(|i| u64::from(i % 4 == 0 || i == 27)).collect();
+            if meta.meta_u64_array(&kv_key).as_ref() != Some(&pattern) {
+                return Err(EngineError::Unsupported(
+                    "expected Kimi Linear 48B KDA/MLA layout".into(),
+                ));
+            }
+            for (key, expected) in [
+                ("block_count", 27),
+                ("embedding_length", 2304),
+                ("attention.head_count", 32),
+                ("kda.head_dim", 128),
+                ("ssm.conv_kernel", 4),
+                ("attention.kv_lora_rank", 512),
+                ("attention.key_length", 576),
+                ("attention.key_length_mla", 192),
+                ("attention.value_length_mla", 128),
+                ("leading_dense_block_count", 1),
+                ("expert_shared_count", 1),
+                ("expert_gating_func", 2),
+                ("expert_count", 256),
+                ("expert_used_count", 8),
+                ("expert_feed_forward_length", 1024),
+                ("feed_forward_length", 9216),
+            ] {
+                if int(key)? != expected {
                     return Err(EngineError::Unsupported(format!(
-                        "`{v_key}` = {v} differs from the key length {k} (value heads of \
-                         another width are not implemented)"
+                        "Kimi Linear requires {key}={expected}"
                     )));
                 }
-                k
             }
-            None => derived_head_dim(hidden_size, num_attention_heads)?,
+            576
+        } else {
+            match optional_int(&format!("{arch_id}.attention.key_length"))? {
+                Some(k) => {
+                    let v_key = format!("{arch_id}.attention.value_length");
+                    if let Some(v) = optional_int(&v_key)?
+                        && v != k
+                    {
+                        return Err(EngineError::Unsupported(format!(
+                            "`{v_key}` = {v} differs from the key length {k} (value heads of \
+                         another width are not implemented)"
+                        )));
+                    }
+                    k
+                }
+                None => derived_head_dim(hidden_size, num_attention_heads)?,
+            }
         };
         let moe = match arch {
-            ModelArch::Qwen3Moe => {
+            ModelArch::KimiLinear | ModelArch::Qwen3Moe => {
                 let experts_per_token = int("expert_used_count")?;
                 let inter = int("feed_forward_length")?;
                 let expert_intermediate_size =
@@ -386,7 +428,11 @@ impl ModelConfig {
             intermediate_size: int("feed_forward_length")?,
             num_layers: int("block_count")?,
             num_attention_heads,
-            num_kv_heads: optional_int(&kv_key)?.unwrap_or(num_attention_heads),
+            num_kv_heads: if arch == ModelArch::KimiLinear {
+                1
+            } else {
+                optional_int(&kv_key)?.unwrap_or(num_attention_heads)
+            },
             head_dim,
             qk_norm: matches!(arch, ModelArch::Qwen3 | ModelArch::Qwen3Moe),
             moe,
@@ -442,9 +488,12 @@ impl ModelConfig {
     }
 
     /// Bytes of one sequence's recurrent state, in `f32`: 0 for a model without one, which is
-    /// every model but Qwen4 so far. A model with one needs a state slot per running sequence
+    /// every model but Qwen4 and Kimi Linear so far. A model with one needs a state slot per running sequence
     /// (`BackendOptions::state_slots`).
     pub fn recurrent_state_bytes(&self) -> u64 {
+        if self.arch == ModelArch::KimiLinear {
+            return 20 * 4 * 4096 * (128 + 3 * 3);
+        }
         self.qwen4
             .as_ref()
             .map_or(0, crate::qwen4::Qwen4Config::recurrent_state_bytes)
@@ -452,6 +501,9 @@ impl ModelConfig {
 
     /// Layers that keep keys and values: every layer, or for Qwen4 its trunk's attention layers.
     pub fn kv_layers(&self) -> u32 {
+        if self.arch == ModelArch::KimiLinear {
+            return 7;
+        }
         match &self.qwen4 {
             Some(q) => q.trunk_mixers().1,
             None => self.num_layers,

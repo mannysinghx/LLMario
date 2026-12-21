@@ -46,9 +46,9 @@ class LiveTests(unittest.TestCase):
             os.kill(endpoint.pid, 0)
 
     @unittest.skipUnless(KIMI, "set LLMARIO_TEST_KIMI")
-    def test_kimi_vortex(self):
-        args = desktop.arguments().parse_args([KIMI, "--backend", "vortex"])
-        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "kimi-linear.*llama.cpp"):
+    def test_kimi_requires_cpu(self):
+        args = desktop.arguments().parse_args([KIMI, "--backend", "vortex", "--device", "metal"])
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(ValueError, "Kimi Linear.*CPU"):
             with desktop.session(args, Path(tmp)):
                 self.fail("Unexpected worker")
 
@@ -94,3 +94,4 @@ class LiveTests(unittest.TestCase):
     @unittest.skipUnless(KIMI and os.getenv("LLMARIO_LOAD_KIMI"), "opt in to loading Kimi")
     def test_kimi_studio(self):
         self.exercise_studio(KIMI, ["llamacpp"], "cpu-mmap")
+        self.exercise_studio(KIMI, ["vortex"])

@@ -34,6 +34,8 @@ impl SimdLevel {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Ops {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    pub packed_dot: bool,
     pub dot: fn(&[f32], &[f32]) -> f32,
     /// `y[i] += a * x[i]`.
     pub axpy: fn(f32, &[f32], &mut [f32]),
@@ -45,12 +47,15 @@ impl Ops {
     pub fn for_level(level: SimdLevel) -> Option<Ops> {
         match level {
             SimdLevel::Scalar => Some(Ops {
+                #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+                packed_dot: false,
                 dot: scalar::dot,
                 axpy: scalar::axpy,
                 sum_squares: scalar::sum_squares,
             }),
             #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
             SimdLevel::Neon => Some(Ops {
+                packed_dot: std::arch::is_aarch64_feature_detected!("dotprod"),
                 dot: neon::dot,
                 axpy: neon::axpy,
                 sum_squares: neon::sum_squares,

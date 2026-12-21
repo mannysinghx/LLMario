@@ -150,6 +150,8 @@ impl Drop for WaitForThreads<'_> {
 }
 
 pub(crate) struct Workers {
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    pub(super) packed: Vec<super::kimi_dot::Block>,
     shared: Arc<Shared>,
     started: Vec<JoinHandle<()>>,
 }
@@ -177,6 +179,8 @@ impl Workers {
             stop: AtomicBool::new(false),
         });
         let mut workers = Workers {
+            #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+            packed: Vec::new(),
             shared,
             started: Vec::with_capacity(threads - 1),
         };

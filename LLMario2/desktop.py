@@ -93,6 +93,7 @@ def reply(endpoint,history,prompt,model_defaults=False,emit=None,cancel=None,gua
     url,key=endpoint
     turns=history+[dict(role="user",content=prompt)]
     body=dict(model="local",messages=turns,stream=True)
+    if getattr(endpoint,"uncached",False):body["cache_prompt"]=False
     if limit is not None:body["max_tokens"]=limit
     if guard:body["max_tokens"]=guard_limit
     answer_format=getattr(endpoint,"answer_format",None)
@@ -435,6 +436,10 @@ def _session(args,state,probe=None,spare=None):
             if budget_model is not model:
                 # Match the eight-token working set charged by the GGUF reader.
                 cmd[cmd.index("--ubatch-size")+1]="8"
+            if getattr(args,"cpu_threads",None):
+                if route!="cpu":raise ValueError("Use --device cpu with --cpu-threads.")
+                for flag in ("--threads","--threads-batch"):
+                    cmd[cmd.index(flag)+1]=str(args.cpu_threads)
             plan["decode_threads"]=int(cmd[cmd.index("--threads")+1])
             plan["prompt_threads"]=int(cmd[cmd.index("--threads-batch")+1])
             plan["prompt_batch"]=int(cmd[cmd.index("--ubatch-size")+1])
@@ -579,6 +584,7 @@ def run(args,state):
 
 def arguments():
     p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--cpu-threads",type=int,choices=range(1,257),metavar="N",help="Set CPU prompt and generation threads together.")
     p.add_argument("--backend", choices=("llamacpp", "vortex"), default="llamacpp")
     p.add_argument("model",type=Path,nargs="?")
     p.add_argument("--plain-chatml",action="store_true",help="render only supplied roles on non-thinking ChatML models, omitting implicit template instructions")

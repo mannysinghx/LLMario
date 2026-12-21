@@ -14,7 +14,7 @@ from urllib.request import Request
 import personal as pc
 import portable
 
-ARCHITECTURES = {"llama", "qwen2", "qwen3", "qwen3moe", "qwen4exp"}
+ARCHITECTURES = {"llama", "qwen2", "qwen3", "qwen3moe", "qwen4exp", "kimi-linear"}
 
 
 def executable():
@@ -76,7 +76,11 @@ def session(args, state, endpoint_type, opener):
     if arch not in ARCHITECTURES:
         raise ValueError(f"Vortex does not support {arch}. Choose llama.cpp in Settings.")
     worker = executable()
-    plan = pc.plan(dict(model, on_demand_bytes=0), pc.available(), args.context)
+    kimi = arch == "kimi-linear"
+    if kimi and args.device not in ("auto", "cpu"):
+        raise ValueError("Kimi Linear currently requires Vortex CPU.")
+    budget = pc.mapped_cpu_model(model) if kimi else dict(model, on_demand_bytes=0)
+    plan = pc.plan(budget, pc.available(), args.context)
     plan.update(engine="Vortex", route=args.device, backend="vortex", fallback=False, profile="worker",
                 decode_threads=None, prompt_threads=None, prompt_batch=None)
     with tempfile.TemporaryDirectory(dir=state) as folder:
@@ -87,7 +91,17 @@ def session(args, state, endpoint_type, opener):
         key = secrets.token_hex(32)
         cmd = [str(worker), "serve", "--require-api-key", "--model", str(path), "--model-id", "local",
                "--host", "127.0.0.1", "--port", "0", "--parallel", "1", "--context", str(plan["context"]),
-               "--backend", args.device]
+               "--backend", "cpu" if kimi else args.device]
+        if kimi:
+            config = work / "engine.json"
+            config.write_text(json.dumps(dict(max_prefill_chunk=8, max_batch_tokens=8, max_batch_rows=1)))
+            cmd.extend(["--config", str(config)])
+            plan.update(profile="cpu-mmap", prompt_batch=8)
+        if getattr(args, "cpu_threads", None):
+            if args.device != "cpu":
+                raise ValueError("Use --device cpu with --cpu-threads.")
+            cmd.extend(["--threads", str(args.cpu_threads)])
+            plan.update(prompt_threads=args.cpu_threads, decode_threads=args.cpu_threads)
         start = time.monotonic()
         with address.open("w") as out, log.open("w") as err:
             child = subprocess.Popen(cmd, stdout=out, stderr=err, start_new_session=os.name == "posix",

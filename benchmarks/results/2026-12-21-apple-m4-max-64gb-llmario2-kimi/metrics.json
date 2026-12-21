@@ -1,0 +1,16 @@
+{
+  "trials_per_backend": 10,
+  "medians": {
+    "llamacpp": {
+      "first_s": 0.2488025208003819,
+      "total_s": 0.4872132500167936,
+      "decode_tps": 59.0154881446954
+    },
+    "vortex": {
+      "first_s": 0.6062828334979713,
+      "total_s": 1.1117390834260732,
+      "decode_tps": 30.662035157309504
+    }
+  },
+  "vortex_over_llamacpp_latency": 2.2818326131067925
+}

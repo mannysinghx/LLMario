@@ -44,6 +44,9 @@
 mod delta_net;
 mod gated_attention;
 mod hyper;
+mod kimi;
+#[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+mod kimi_dot;
 mod ops;
 pub(crate) mod ple;
 mod qwen4;
@@ -125,6 +128,7 @@ struct Scratch {
     moe: MoeScratch,
     /// Qwen4's recurrent state and buffers; `None` for every other model.
     rec: Option<Recurrent>,
+    kimi: Option<kimi::State>,
 }
 
 /// What the sparse-attention indexer needs (`sparse.rs`), sized for the largest batch: `t`
@@ -299,7 +303,11 @@ impl CpuBackend {
         let group = (cfg.num_attention_heads / cfg.num_kv_heads) as usize;
         let t = opts.max_batch_tokens;
         let workers = Workers::new(threads)?;
-        let rec = Recurrent::for_model(&weights, &opts)?;
+        let (rec, kimi) = if cfg.arch == engine_core::ModelArch::KimiLinear {
+            (None, Some(kimi::State::new(&weights, &opts)?))
+        } else {
+            (Recurrent::for_model(&weights, &opts)?, None)
+        };
         // Residual streams per token: several for hyper-connections.
         let streams = rec.as_ref().map_or(1, Recurrent::streams);
         // The longest row of any matrix: what one row of weights decodes to.
@@ -361,6 +369,7 @@ impl CpuBackend {
             logits: vec![0.0; opts.max_batch_rows * cfg.vocab_size as usize],
             moe,
             rec,
+            kimi,
         };
         // A table of `rope_dims` per position: the head dimension, except for Qwen4, which
         // turns part of each head with IMRoPE (a plain rotation for text).
@@ -480,6 +489,13 @@ fn matmul(
     debug_assert_eq!(xs.len(), tokens * m.cols);
     debug_assert_eq!(ys.len(), tokens * m.rows);
     let bytes = weights.matrix_bytes(m);
+    #[cfg(all(target_arch = "aarch64", target_feature = "neon"))]
+    if weights.config().arch == engine_core::ModelArch::KimiLinear
+        && ops.packed_dot
+        && kimi_dot::product(workers, m, bytes, xs, ys)
+    {
+        return Ok(());
+    }
     let rows = bytes.len() / m.row_bytes;
     assert!(rows <= m.rows && m.cols <= row_len);
     let per_part = rows
@@ -874,7 +890,7 @@ impl Pass<'_> {
     ///
     /// The tokens are grouped by expert, so that each chosen expert's matrices are read once
     /// for all the tokens that chose it.
-    fn moe(&mut self, m: &MoeBlock) -> Result<()> {
+    fn moe(&mut self, m: &MoeBlock, bias: Option<&[f32]>) -> Result<()> {
         let (weights, ops) = (self.weights, self.ops);
         let workers = &mut *self.workers;
         let s = &mut *self.s;
@@ -897,10 +913,23 @@ impl Pass<'_> {
         ms.starts.fill(0);
         for i in 0..t {
             let probs = &mut ms.probs[i * e_count..(i + 1) * e_count];
-            ops::softmax(probs);
+
             let picks = &mut ms.picks[i * k..(i + 1) * k];
             let pick_weights = &mut ms.pick_weights[i * k..(i + 1) * k];
-            choose_experts(probs, picks, pick_weights);
+            if let Some(bias) = bias {
+                let mut scores = [0.0; 256];
+                for ((p, b), score) in probs.iter_mut().zip(bias).zip(&mut scores) {
+                    *p = ops::sigmoid(*p);
+                    *score = *p + b;
+                }
+                choose_experts(&scores, picks, pick_weights);
+                for (w, id) in pick_weights.iter_mut().zip(picks.iter()) {
+                    *w = probs[*id as usize];
+                }
+            } else {
+                ops::softmax(probs);
+                choose_experts(probs, picks, pick_weights);
+            }
             if m.normalize_weights {
                 // As llama.cpp: the sum held at least 2^-14, the smallest normal half float.
                 let sum = pick_weights.iter().sum::<f32>().max(6.103_515_6e-5);
@@ -980,7 +1009,11 @@ impl Pass<'_> {
             )?;
             for i in 0..t {
                 let r = i * hidden..(i + 1) * hidden;
-                let g = qwen4::shared_gate(ops, &shared.gate, &s.n[r.clone()]);
+                let g = if bias.is_some() {
+                    1.0
+                } else {
+                    qwen4::shared_gate(ops, &shared.gate, &s.n[r.clone()])
+                };
                 (ops.axpy)(g, &ms.output[r.clone()], &mut proj[r]);
             }
         }
@@ -1162,9 +1195,19 @@ impl ComputeBackend for CpuBackend {
                 }
             }
         }
+        if let Some(k) = self.scratch.kimi.as_mut() {
+            k.start(batch)?;
+        }
         self.advice
             .advise(weights, weights.embed(), &batch.token_ids, Table::Embedding);
         let result = self.forward(batch, &pool, out);
+        if let Some(k) = self.scratch.kimi.as_mut() {
+            if result.is_ok() {
+                k.book.finish();
+            } else {
+                k.book.abandon(batch);
+            }
+        }
         if let Some(r) = self.scratch.rec.as_mut() {
             match &result {
                 Ok(()) => r.finish(),
@@ -1251,13 +1294,20 @@ impl CpuBackend {
                 pass.connect_in(&layer.mixer_in)?;
                 match &layer.mixer {
                     Mixer::Attention(a) => pass.attention(a)?,
+                    Mixer::Kimi(k) => pass.kimi(k)?,
                     Mixer::DeltaNet(d) => pass.delta_net(d)?,
                 }
                 pass.connect_out(&layer.mixer_in)?;
                 pass.connect_in(&layer.ffn_in)?;
                 match &layer.ffn {
                     FeedForward::SwiGlu(f) => pass.swiglu(f)?,
-                    FeedForward::Moe(m) => pass.moe(m)?,
+                    FeedForward::Moe(m) => pass.moe(
+                        m,
+                        match &layer.mixer {
+                            Mixer::Kimi(k) => Some(&k.bias),
+                            _ => None,
+                        },
+                    )?,
                 }
                 pass.connect_out(&layer.ffn_in)?;
             }

@@ -90,7 +90,7 @@ class Studio:
 
     def scan(self, roots, args):
         roots = [Path(p) for p in roots if Path(p).exists()]
-        mapped = args.get("device")=="cpu-mmap" and args.get("backend","llamacpp")=="llamacpp"
+        mapped = args.get("device")=="cpu-mmap" or args.get("backend")=="vortex"
         entries = library.scan(roots, args["context"], args["power"], recursive=True, mapped_cpu=mapped)[1] if roots else []
         if args.get("backend") == "vortex":
             import vortex_worker

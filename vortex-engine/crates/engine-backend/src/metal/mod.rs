@@ -896,7 +896,7 @@ impl MetalBackend {
         let indexers = || {
             weights.layers().iter().filter_map(|l| match &l.mixer {
                 Mixer::Attention(a) => a.indexer.as_ref(),
-                Mixer::DeltaNet(_) => None,
+                Mixer::DeltaNet(_) | Mixer::Kimi(_) => None,
             })
         };
         let sparse = indexers().any(|x| opts.max_context / x.pool > x.top_k / x.pool);
@@ -1108,6 +1108,9 @@ impl MetalBackend {
                             None => None,
                         },
                     }
+                }
+                Mixer::Kimi(_) => {
+                    return Err(EngineError::Unsupported("Kimi Linear requires CPU".into()));
                 }
                 Mixer::DeltaNet(d) => MixerVectors::DeltaNet {
                     conv: put(&d.conv)?,
@@ -2392,7 +2395,8 @@ impl MetalBackend {
                         norm,
                     },
                 ) => self.delta_net(pass, d, *conv, *dt_bias, *a, *norm, t)?,
-                (Mixer::DeltaNet(_), _) | (Mixer::Attention(_), MixerVectors::DeltaNet { .. }) => {
+                (Mixer::DeltaNet(_) | Mixer::Kimi(_), _)
+                | (Mixer::Attention(_), MixerVectors::DeltaNet { .. }) => {
                     return Err(fault("a layer's mixer does not match its vectors".into()));
                 }
                 (

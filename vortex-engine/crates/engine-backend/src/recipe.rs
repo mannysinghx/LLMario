@@ -449,3 +449,98 @@ pub(crate) fn qwen4(source: &Source, config: &ModelConfig) -> Result<(Vec<Layer>
     let head = Head::Hyper(hyper_mix(source, "output_hc", hc, true)?);
     Ok((layers, Residual::Hyper { streams }, head))
 }
+
+/// Kimi Linear 48B-A3B: three KDA layers per MLA, ending in an extra MLA.
+pub(crate) fn kimi(source: &Source, cfg: &ModelConfig) -> Result<(Vec<Layer>, Residual, Head)> {
+    use crate::model::{Kimi, KimiAttention};
+    let moe = cfg
+        .moe
+        .as_ref()
+        .ok_or_else(|| EngineError::Config("Kimi needs expert metadata".into()))?;
+    let mut layers = Vec::new();
+    let (mut recurrent, mut kv) = (0, 0);
+    let hidden = 2304;
+    for i in 0..27 {
+        let n = |s: &str| format!("blk.{i}.{s}.weight");
+        let m = |s: &str, r, c| matrix(source, &n(s), r, c);
+        let norm = |s: &str| vector(source, &n(s), hidden).map(Connect::Norm);
+        let attention = if (i + 1) % 4 == 0 || i == 26 {
+            kv += 1;
+            KimiAttention::Mla {
+                index: kv - 1,
+                q: m("attn_q", 6144, hidden)?,
+                kv: m("attn_kv_a_mqa", 576, hidden)?,
+                norm: vector(source, &n("attn_kv_a_norm"), 512)?,
+                key: matrices(source, &n("attn_k_b"), 32, 512, 128)?,
+                value: matrices(source, &n("attn_v_b"), 32, 128, 512)?,
+            }
+        } else {
+            recurrent += 1;
+            let conv = |s: &str| values(source, &n(s), &[&[4096, 1, 4], &[4096, 4]]);
+            KimiAttention::Kda {
+                index: recurrent - 1,
+                qkv: [
+                    m("attn_q", 4096, hidden)?,
+                    m("attn_k", 4096, hidden)?,
+                    m("attn_v", 4096, hidden)?,
+                ],
+                conv: [
+                    conv("ssm_conv1d_q")?,
+                    conv("ssm_conv1d_k")?,
+                    conv("ssm_conv1d_v")?,
+                ],
+                f: [m("ssm_f_a", 128, hidden)?, m("ssm_f_b", 4096, 128)?],
+                g: [m("ssm_g_a", 128, hidden)?, m("ssm_g_b", 4096, 128)?],
+                beta: m("ssm_beta", 32, hidden)?,
+                a: values(source, &format!("blk.{i}.ssm_a"), &[&[32, 1], &[32]])?,
+                dt: vector(source, &format!("blk.{i}.ssm_dt.bias"), 4096)?,
+                norm: vector(source, &n("ssm_norm"), 128)?,
+            }
+        };
+        let (ffn, bias) = if i == 0 {
+            (
+                FeedForward::SwiGlu(SwiGluBlock {
+                    gate: m("ffn_gate", 9216, hidden)?,
+                    up: m("ffn_up", 9216, hidden)?,
+                    down: m("ffn_down", hidden, 9216)?,
+                }),
+                vec![],
+            )
+        } else {
+            (
+                FeedForward::Moe(MoeBlock {
+                    router: m("ffn_gate_inp", 256, hidden)?,
+                    experts: experts(source, i, 256, 1024, hidden)?,
+                    experts_per_token: 8,
+                    normalize_weights: true,
+                    weights_scale: moe.weights_scale,
+                    shared: Some(SharedExpert {
+                        gate: vec![],
+                        ffn: SwiGluBlock {
+                            gate: m("ffn_gate_shexp", 1024, hidden)?,
+                            up: m("ffn_up_shexp", 1024, hidden)?,
+                            down: m("ffn_down_shexp", hidden, 1024)?,
+                        },
+                    }),
+                }),
+                vector(source, &format!("blk.{i}.exp_probs_b.bias"), 256)?,
+            )
+        };
+        layers.push(Layer {
+            ple: None,
+            mixer_in: norm("attn_norm")?,
+            ffn_in: norm("ffn_norm")?,
+            ffn,
+            mixer: Mixer::Kimi(Box::new(Kimi {
+                attention,
+                out: m("attn_output", hidden, 4096)?,
+                bias,
+            })),
+        });
+    }
+    Ok((
+        layers,
+        Residual::Single,
+        Head::Norm(vector(source, "output_norm.weight", hidden)?),
+    ))
+}

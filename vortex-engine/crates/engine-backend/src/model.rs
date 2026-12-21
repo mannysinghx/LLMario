@@ -173,6 +173,38 @@ pub enum Mixer {
     Attention(AttentionBlock),
     /// Qwen4's linear attention, with a recurrent state per sequence.
     DeltaNet(DeltaNetBlock),
+    Kimi(Box<Kimi>),
+}
+
+#[derive(Debug, Clone)]
+pub struct Kimi {
+    pub attention: KimiAttention,
+    pub out: Matrix,
+    pub bias: Vec<f32>,
+}
+
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum KimiAttention {
+    Kda {
+        index: usize,
+        qkv: [Matrix; 3],
+        conv: [Vec<f32>; 3],
+        f: [Matrix; 2],
+        g: [Matrix; 2],
+        beta: Matrix,
+        a: Vec<f32>,
+        dt: Vec<f32>,
+        norm: Vec<f32>,
+    },
+    Mla {
+        index: usize,
+        q: Matrix,
+        kv: Matrix,
+        norm: Vec<f32>,
+        key: Vec<Matrix>,
+        value: Vec<Matrix>,
+    },
 }
 
 /// Two products of the same input: one matrix whose rows are the first's then the second's, or
@@ -348,6 +380,14 @@ impl Layer {
                     .into_iter()
                     .chain(a.indexer.iter().flat_map(|x| [&x.q, &x.k])),
             ),
+            Mixer::Kimi(k) => match &k.attention {
+                KimiAttention::Kda {
+                    qkv, f, g, beta, ..
+                } => Box::new(qkv.iter().chain(f).chain(g).chain([beta, &k.out])),
+                KimiAttention::Mla {
+                    q, kv, key, value, ..
+                } => Box::new([q, kv].into_iter().chain(key).chain(value).chain([&k.out])),
+            },
             Mixer::DeltaNet(d) => Box::new(
                 d.qkvz
                     .matrices()
@@ -510,7 +550,10 @@ impl ModelWeights {
         // Qwen4 turns part of each head (`Qwen4Attention::rope_dims`), which its recipe passes
         // on to the attention blocks.
         let dim_key = format!("{arch}.rope.dimension_count");
-        if let Some(dim) = file.meta_u64(&dim_key).filter(|_| config.qwen4.is_none()) {
+        if let Some(dim) = file
+            .meta_u64(&dim_key)
+            .filter(|_| config.qwen4.is_none() && config.arch != ModelArch::KimiLinear)
+        {
             if dim != u64::from(config.head_dim()) {
                 return Err(EngineError::Unsupported(format!(
                     "`{dim_key}` = {dim}, but the head dimension is {}; partial rotary \
@@ -522,9 +565,11 @@ impl ModelWeights {
         let rope = match config.arch {
             ModelArch::Llama3 => RopePairing::Adjacent,
             // Qwen4's IMRoPE turns pairs half a turned width apart, as NEOX does.
-            ModelArch::Qwen25 | ModelArch::Qwen3 | ModelArch::Qwen3Moe | ModelArch::Qwen4Exp => {
-                RopePairing::HalfSplit
-            }
+            ModelArch::Qwen25
+            | ModelArch::Qwen3
+            | ModelArch::Qwen3Moe
+            | ModelArch::KimiLinear
+            | ModelArch::Qwen4Exp => RopePairing::HalfSplit,
         };
         Self::resolve(Source::Gguf(file), config, rope)
     }
@@ -556,6 +601,7 @@ impl ModelWeights {
                 let head = Head::Norm(vector(&source, norm_name, hidden)?);
                 (layers, residual, head)
             }
+            ModelArch::KimiLinear => recipe::kimi(&source, &config)?,
             ModelArch::Qwen4Exp => recipe::qwen4(&source, &config)?,
         };
         // The KV cache has one layer for each attention layer (`KvLayout`).
@@ -569,7 +615,7 @@ impl ModelWeights {
                         config.kv_layers()
                     )));
                 }
-                Mixer::Attention(_) | Mixer::DeltaNet(_) => {}
+                Mixer::Attention(_) | Mixer::Kimi(_) | Mixer::DeltaNet(_) => {}
             }
         }
         // A tied output projection is the embedding matrix. GGUF says so by leaving the tensor
@@ -703,6 +749,7 @@ impl ModelWeights {
                 return Some("n-gram embeddings (PLE)");
             }
             match &layer.mixer {
+                Mixer::Kimi(_) => return Some("Kimi Linear attention"),
                 Mixer::DeltaNet(_) if !metal => return Some("gated delta-net layers"),
                 Mixer::DeltaNet(_) => {}
                 Mixer::Attention(a) if !metal && a.output_gate => {

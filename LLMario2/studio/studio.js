@@ -565,7 +565,7 @@ function runTest(op) {
     btn("Start",run,"btn primary"));
 }
 function settings(){
-  const body=modal("Settings",el("p","muted","Changing engines or devices reloads the current model. For Kimi Linear, select llama.cpp and CPU (memory mapped). Vortex uses automatic performance and supports selected GGUF architectures."));
+  const body=modal("Settings",el("p","muted","Changing engines or devices reloads the current model. Kimi Linear runs on CPU with Vortex. For llama.cpp, choose CPU (memory mapped). Vortex uses automatic performance and supports selected GGUF architectures."));
   const devices=["auto","cpu","cpu-mmap",...(setup?.hardware.devices||[]).map(d=>d.id)];
   const inputs={};
   for(const [name,title,choices] of [

@@ -15,12 +15,11 @@ In **Settings → Inference engine**, select **llama.cpp** (default) or **Vortex
 (experimental). Studio remembers the selection. The session label shows the
 active engine and device. Switching reloads the weights and retains the chat.
 Vortex runs on loopback with a private token for each session. Its supported
-GGUF architectures are llama, qwen2, qwen3, qwen3moe and qwen4exp. Individual
+GGUF architectures are llama, qwen2, qwen3, qwen3moe, qwen4exp and kimi-linear. Individual
 tensor formats and devices can have additional restrictions. Cache qualification,
 custom performance profiles and constrained output require llama.cpp.
 
-For **Kimi Linear** use llama.cpp. If the full model exceeds available memory,
-try **Device → CPU (memory mapped)** with 2,048 context tokens on the bundled Mac
+For **Kimi Linear 48B-A3B Instruct** select Vortex with Automatic or CPU. Vortex uses CPU with memory-mapped GGUF weights and an eight-token prefill chunk. Metal and Vulkan are unavailable for this architecture. With llama.cpp, try **Device → CPU (memory mapped)** with 2,048 context tokens on the bundled Mac
 worker. For single-file Kimi Linear GGUFs this mode estimates the working set
 of mapped experts, keeps the regular memory reserve and disables repacking.
 Long prompts can touch more pages, increase disk traffic and slow responses.

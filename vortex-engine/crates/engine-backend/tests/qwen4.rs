@@ -185,6 +185,7 @@ fn the_recipe_reads_both_layouts() {
                 }
             }
             match &layer.mixer {
+                Mixer::Kimi(_) => panic!("unexpected Kimi layer"),
                 Mixer::DeltaNet(d) => {
                     states.push(d.state);
                     assert_eq!(matches!(d.qkvz, Pair::Joined(_)), spec.joined);

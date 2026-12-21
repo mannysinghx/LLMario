@@ -41,7 +41,12 @@ const QWEN35_PATTERN: &str = r"(?i:'s|'t|'re|'ve|'m|'ll|'d)|[^\r\n\p{L}\p{N}]?[\
 /// The pre-tokenizer names (`tokenizer.ggml.pre`) a GGUF vocabulary may have: the split pattern
 /// each stands for, and whether a word that is itself a token is taken whole, before any merge
 /// (llama.cpp's `ignore_merges`). As llama.cpp b13132 maps them.
-pub const GGUF_PRE_TOKENIZERS: [(&str, &str, bool); 3] = [
+pub const GGUF_PRE_TOKENIZERS: [(&str, &str, bool); 4] = [
+    (
+        "kimi-k2",
+        r"\p{Han}+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+(?i:'s|'t|'re|'ve|'m|'ll|'d)?|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]+[\p{Ll}\p{Lm}\p{Lo}\p{M}&&[^\p{Han}]]*(?i:'s|'t|'re|'ve|'m|'ll|'d)?|\p{N}{1,3}| ?[^\s\p{L}\p{N}]+[\r\n]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+        false,
+    ),
     ("qwen2", QWEN2_PATTERN, false),
     ("qwen35", QWEN35_PATTERN, false),
     ("qwen4", QWEN35_PATTERN, true),

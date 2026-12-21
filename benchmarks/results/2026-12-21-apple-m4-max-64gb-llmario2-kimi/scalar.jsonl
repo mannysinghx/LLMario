@@ -1,0 +1,4 @@
+{"backend": "vortex", "trial": 0, "answer": "1,2,3,4,5,6,7,8", "prompt_tokens": 26, "cached": 0, "completion_tokens": 15, "first_s": 1.7195853325538337, "total_s": 3.5238484577275813, "finish": "stop"}
+{"backend": "vortex", "trial": 1, "answer": "1,2,3,4,5,6,7,8", "prompt_tokens": 26, "cached": 0, "completion_tokens": 15, "first_s": 1.4768150420859456, "total_s": 3.4266163748688996, "finish": "stop"}
+{"backend": "vortex", "trial": 2, "answer": "1,2,3,4,5,6,7,8", "prompt_tokens": 26, "cached": 0, "completion_tokens": 15, "first_s": 1.6578692495822906, "total_s": 3.6363863749429584, "finish": "stop"}
+{"backend": "vortex", "trial": 3, "answer": "1,2,3,4,5,6,7,8", "prompt_tokens": 26, "cached": 0, "completion_tokens": 15, "first_s": 1.5357812917791307, "total_s": 3.5233159996569157, "finish": "stop"}

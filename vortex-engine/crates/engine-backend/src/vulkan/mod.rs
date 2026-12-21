@@ -663,7 +663,7 @@ impl VulkanBackend {
                     };
                     (mixer, FfnVectors::SwiGlu)
                 }
-                (Mixer::DeltaNet(_), _) => {
+                (Mixer::DeltaNet(_) | Mixer::Kimi(_), _) => {
                     return Err(EngineError::Unsupported(format!(
                         "{}, which the Vulkan backend does not run yet",
                         weights.cpu_only().unwrap_or("this model")
@@ -954,7 +954,7 @@ impl VulkanBackend {
                 ConnectVectors::Norm(w) => norm(0, t, pending, *w)?,
             }
             match (&layer.mixer, &lv.mixer) {
-                (Mixer::DeltaNet(_), _) => {
+                (Mixer::DeltaNet(_) | Mixer::Kimi(_), _) => {
                     return Err(EngineError::Unsupported(
                         "gated delta-net layers, which the Vulkan backend does not run yet"
                             .to_owned(),

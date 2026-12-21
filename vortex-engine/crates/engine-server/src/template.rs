@@ -35,6 +35,7 @@ pub enum ChatTemplate {
     /// reply opened with `<think>`. The model writes its reasoning, `</think>`, then the
     /// answer, and all of it is returned as the reply's text.
     Qwen4,
+    Kimi,
 }
 
 /// The system line Qwen4's template writes first: its default reasoning effort, `high`.
@@ -47,6 +48,7 @@ impl ChatTemplate {
     /// The template named `name` ("chatml" or "llama3").
     pub fn parse(name: &str) -> Option<ChatTemplate> {
         match name {
+            "kimi" => Some(ChatTemplate::Kimi),
             "chatml" => Some(ChatTemplate::ChatMl),
             "llama3" => Some(ChatTemplate::Llama3),
             "qwen4" => Some(ChatTemplate::Qwen4),
@@ -56,6 +58,7 @@ impl ChatTemplate {
 
     pub fn name(self) -> &'static str {
         match self {
+            ChatTemplate::Kimi => "kimi",
             ChatTemplate::ChatMl => "chatml",
             ChatTemplate::Llama3 => "llama3",
             ChatTemplate::Qwen4 => "qwen4",
@@ -67,6 +70,9 @@ impl ChatTemplate {
         // Qwen4's template also writes ChatML's markers, so it is recognised first.
         if template_text.contains(QWEN4_MARKER) && template_text.contains("<|im_start|>") {
             return Some(ChatTemplate::Qwen4);
+        }
+        if template_text.contains("<|im_middle|>") && template_text.contains("<|im_assistant|>") {
+            return Some(ChatTemplate::Kimi);
         }
         let chatml = template_text.contains("<|im_start|>");
         let llama3 = template_text.contains("<|start_header_id|>");
@@ -82,22 +88,22 @@ impl ChatTemplate {
         if let Some(name) = named {
             return ChatTemplate::parse(name).ok_or_else(|| {
                 EngineError::Config(format!(
-                    "no chat template `{name}`: the built-in ones are chatml, llama3 and qwen4"
+                    "no chat template `{name}`: the built-in ones are chatml, llama3, kimi and qwen4"
                 ))
             });
         }
         match model_template {
             Some(text) => ChatTemplate::detect(text).ok_or_else(|| {
                 EngineError::Unsupported(
-                    "the model's chat template is none of ChatML, Llama 3 and Qwen4; name one \
-                     of the built-in templates (chatml, llama3, qwen4) if one of them fits the \
+                    "the model's chat template is none of ChatML, Llama 3, Kimi and Qwen4; name one \
+                     of the built-in templates (chatml, llama3, kimi, qwen4) if one of them fits the \
                      model"
                         .to_owned(),
                 )
             }),
             None => Err(EngineError::Unsupported(
                 "the model file carries no chat template; name one of the built-in templates \
-                 (chatml, llama3, qwen4)"
+                 (chatml, llama3, kimi, qwen4)"
                     .to_owned(),
             )),
         }
@@ -109,6 +115,20 @@ impl ChatTemplate {
         let size: usize = messages.iter().map(|m| m.content.len() + 48).sum();
         let mut out = String::with_capacity(size + 48);
         match self {
+            ChatTemplate::Kimi => {
+                for m in messages {
+                    out.push_str(match m.role.as_str() {
+                        "user" => "<|im_user|>",
+                        "assistant" => "<|im_assistant|>",
+                        _ => "<|im_system|>",
+                    });
+                    out.push_str(&m.role);
+                    out.push_str("<|im_middle|>");
+                    out.push_str(&m.content);
+                    out.push_str("<|im_end|>");
+                }
+                out.push_str("<|im_assistant|>assistant<|im_middle|>");
+            }
             ChatTemplate::ChatMl => {
                 for m in messages {
                     out.push_str("<|im_start|>");
@@ -159,6 +179,7 @@ impl ChatTemplate {
     /// has end a sequence, besides the model's own end-of-sequence token.
     pub fn end_tokens(self) -> &'static [&'static str] {
         match self {
+            ChatTemplate::Kimi => &["<|im_end|>", "[EOT]", "[EOS]"],
             ChatTemplate::ChatMl | ChatTemplate::Qwen4 => &["<|im_end|>", "<|endoftext|>"],
             ChatTemplate::Llama3 => &["<|eot_id|>", "<|end_of_text|>"],
         }
@@ -174,6 +195,15 @@ mod tests {
             role: role.to_owned(),
             content: content.to_owned(),
         }
+    }
+
+    #[test]
+    fn kimi_renders_like_gguf_text_template() {
+        let t = ChatTemplate::detect("<|im_user|><|im_middle|><|im_assistant|>").unwrap();
+        assert_eq!(
+            t.render(&[message("system", "Short"), message("user", "Hi")]),
+            "<|im_system|>system<|im_middle|>Short<|im_end|><|im_user|>user<|im_middle|>Hi<|im_end|><|im_assistant|>assistant<|im_middle|>"
+        );
     }
 
     #[test]

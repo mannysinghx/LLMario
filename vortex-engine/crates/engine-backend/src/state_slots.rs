@@ -57,7 +57,7 @@ impl SlotBook {
         weights: &ModelWeights,
         opts: &BackendOptions,
     ) -> Result<Option<SlotBook>> {
-        let Some(q) = &weights.config().qwen4 else {
+        if weights.config().recurrent_state_bytes() == 0 {
             if opts.state_slots != 0 {
                 return Err(EngineError::Config(format!(
                     "{} state slots were asked for, but this model keeps no recurrent state",
@@ -68,13 +68,18 @@ impl SlotBook {
         };
         if opts.state_slots == 0 {
             return Err(EngineError::Config(
-                "this model keeps a recurrent state per sequence (Qwen4's delta-net layers): \
+                "this model keeps a recurrent state per sequence: \
                  BackendOptions::state_slots must be at least 1"
                     .to_owned(),
             ));
         }
         let slots = opts.state_slots;
-        let n_prev = q.ple.as_ref().map_or(0, |p| p.ngram_size as usize - 1);
+        let n_prev = weights
+            .config()
+            .qwen4
+            .as_ref()
+            .and_then(|q| q.ple.as_ref())
+            .map_or(0, |p| p.ngram_size as usize - 1);
         Ok(Some(SlotBook {
             next_pos: vec![NO_STATE; slots],
             pending: vec![NO_STATE; slots],
