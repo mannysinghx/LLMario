@@ -34,6 +34,7 @@ CONTEXT = 4096
 def fetch(root, name):
     url, expected = ASSETS[name]
     path = root / name
+    print("Downloading and verifying", name, flush=True)
     subprocess.run(["curl.exe", "-fLsS", "--retry", "3", "--max-time", "600", "-o", str(path), url], check=True)
     with path.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
@@ -134,6 +135,7 @@ def main():
             for arm in order:
                 if arm in report["errors"]:
                     continue
+                print(f"Pass {index+1}/2, testing {arm}", flush=True)
                 try:
                     row = launch(model, root/f"state-{arm}-{index}", *arms[arm], index)
                     report["runs"].setdefault(arm, []).append(row)
