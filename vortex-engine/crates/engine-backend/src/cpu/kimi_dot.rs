@@ -97,7 +97,7 @@ unsafe fn row(kind: Dtype, bytes: &[u8], x: &[Block]) -> f32 {
                 let five = kind == Dtype::Q5_K;
                 let mut sum = 0;
                 let mut correction = 0;
-                for j in 0..8 {
+                for (j, &input_sum) in b.sum.iter().enumerate() {
                     let (scale, min) = get_scale_min_k4(j, &w[4..16]);
                     let mut part = 0;
                     for k in 0..2 {
@@ -114,7 +114,7 @@ unsafe fn row(kind: Dtype, bytes: &[u8], x: &[Block]) -> f32 {
                         part += dot(vreinterpretq_s8_u8(q), input(2 * j + k));
                     }
                     sum += i32::from(scale) * part;
-                    correction += i32::from(min) * b.sum[j];
+                    correction += i32::from(min) * input_sum;
                 }
                 total += b.scale * (half(w, 0) * sum as f32 - half(w, 2) * correction as f32);
             }
