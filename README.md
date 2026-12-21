@@ -373,6 +373,26 @@ Design record: [ADR 0001](docs/adr/0001-architecture.md) · crate layout under [
 
 ## Performance
 
+### Vortex research engine · Qwen4 prefill
+
+**llama.cpp led both Vortex configurations** on an Apple M4 Max with 64 GB of memory.
+Each engine processed the same 2,000 tokens from scratch with
+`Qwen4-35B-A3B-UD-Q4_K_XL` already loaded. These direct Metal measurements cover
+prompt processing only. They exclude startup and answer generation.
+
+| Engine configuration | Median prefill | Tokens/s |
+|---|---:|---:|
+| Vortex 8B.13 | 2.012 s | 994.1 |
+| Vortex 8B.14 | 2.232 s | 896.0 |
+| llama.cpp b13132 | 1.791 s | 1,116.5 |
+
+The experimental 8B.14 kernel stays opt-in. Throughput fell 9.9% versus 8B.13
+in the three-way comparison. A separate test alternating both paths within
+one Vortex process found a 2.7% median paired gain.
+[Method, raw data and reproduction](benchmarks/results/2026-12-20-apple-m4-max-64gb-vortex-qwen4/SUMMARY.md) · [Metrics JSON](benchmarks/results/2026-12-20-apple-m4-max-64gb-vortex-qwen4/metrics.json)
+
+### LLMario gateway · Qwen3-1.7B
+
 Measured on an Apple M4 Max, 64 GB, AC power. Qwen3-1.7B 4-bit, built-in benchmark suite
 (55 / 1.8k / 4.7k-token prompts, 128 output tokens), temperature 0, 3 runs per prompt, cold prefix
 cache. Full reports with method and caveats: [benchmarks/results/2026-09-29/SUMMARY.md](benchmarks/results/2026-09-29/SUMMARY.md).
