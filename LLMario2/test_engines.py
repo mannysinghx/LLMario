@@ -58,6 +58,29 @@ class LiveTests(unittest.TestCase):
                 self.assertEqual(report["engine"],desktop.pc.ENGINES[engine])
                 self.assertEqual([turn["exact"] for turn in report["turns"]],[True,True])
 
+    @unittest.skipUnless(QWEN and sys.platform=="darwin", "requires a test GGUF and Metal")
+    def test_accelerator_startup_evidence(self):
+        # Exercise the shared b13132 offload flags and log parsing on real
+        # hardware without requiring a Windows GPU in the CI runner.
+        import devices
+        import backend
+        gpu=desktop.pc.STOCK
+        cards=devices.inspect(gpu).devices
+        self.assertTrue(cards)
+        args=desktop.arguments().parse_args([QWEN,"--context","2048"])
+        for worker,recovery in ((gpu,False),(Path("/usr/bin/false"),True)):
+            inventory=devices.Inventory(cards,True,"--n-gpu-layers","test",str(worker))
+            with tempfile.TemporaryDirectory() as tmp, patch.object(devices,"for_launch",return_value=inventory), \
+                 patch.object(backend,"detect",return_value=backend.Backend("cpu-x64",True)), \
+                 desktop.session(args,Path(tmp)) as (endpoint,_,plan,_,_):
+                self.assertEqual(plan["fallback"],recovery)
+                if recovery:
+                    self.assertEqual(plan["route"],"cpu")
+                    self.assertEqual(endpoint.worker,desktop.pc.WORKER)
+                else:
+                    self.assertGreater(plan["gpu_layers"],0)
+                    self.assertEqual(endpoint.worker,gpu)
+
     def test_selection(self):
         self.assertEqual(desktop.arguments().parse_args([]).backend,"native")
         self.assertEqual(set(desktop.pc.ENGINES),{"native","llamacpp"})

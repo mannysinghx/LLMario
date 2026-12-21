@@ -85,6 +85,7 @@ class WindowsVulkan(TestCase):
             self.assertEqual(cmd[cmd.index("--device")+1],expected)
             self.assertEqual(cmd[cmd.index("--n-gpu-layers")+1],"auto")
             self.assertEqual(cmd[cmd.index("--fit")+1],"on")
+            self.assertEqual(cmd[cmd.index("--log-verbosity")+1],"4")
             self.assertNotIn("--no-warmup",cmd)
             self.assertEqual(plan["backend"],"vulkan")
 
@@ -96,7 +97,9 @@ class WindowsVulkan(TestCase):
             devices.windows_inventory(self.root,"cpu")
             run.assert_not_called()
             self.assertEqual(devices.choose(devices.windows_inventory(self.root,"auto"),"auto",1024),"cpu")
+        stale=self.inventory("Vulkan0: Intel Arc (4096 MiB, 3000 MiB free)")
         self.worker.unlink()
+        self.assertEqual(devices.choose(stale,"auto",1024),"cpu")
         self.assertEqual(devices.choose(devices.windows_inventory(self.root,"auto"),"Vulkan0",1024),"cpu")
 
     def test_offload_evidence(self):

@@ -94,7 +94,7 @@ def choose(inventory, preference, estimate):
         if not (inventory.selector or inventory.layers):
             raise ValueError("This worker cannot enforce CPU placement.")
         return "cpu"
-    if inventory.status=="Vulkan runtime unavailable":
+    if inventory.status=="Vulkan runtime unavailable" or (inventory.vulkan_worker and not os.path.isfile(inventory.vulkan_worker)):
         return "cpu"
     if inventory.vulkan_worker:
         # Leave room for the display and driver. The worker fits the layer
@@ -134,6 +134,8 @@ def apply(cmd,plan,inventory,preference,native):
             flag(inventory.layers,"auto")
             flag("--fit","on")
             flag("--fit-target","384")
+            # b13132 suppresses the offloaded layer count at its default level (3).
+            flag("--log-verbosity","4")
             # Warm up before handing the session to the user so allocation
             # failures can still recover without replaying a prompt.
             if "--no-warmup" in cmd:cmd.remove("--no-warmup")
