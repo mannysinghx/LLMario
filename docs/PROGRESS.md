@@ -36,8 +36,11 @@ line is a local record. LLMario 0.2.6 is still the latest full release.
   tokens on returning to a chat. A physical Windows PC, Windows GPUs and the time saved are not tested.
 - **After publishing:** all five public files match the local checksums, every 2.4.0 link answers, and
   llmario.com matches `website/index.html`. `scripts/ci-local.sh` passed on ebd87ba (six jobs).
-- **Open (owner decides):** the Mac `gateway` in published 2.3.0 still holds the builder's home folder
-  path. The other earlier LLMario2 releases were not checked.
+- **Older releases cleaned:** the same `gateway` was in the Mac DMG, Mac ZIP and portable ZIP of Beta 1,
+  2.1.0, 2.2.0 and 2.3.0. Those 12 files were removed from GitHub on 2026-12-21 (owner: "Check and
+  remove"). Windows files and all of 2.4.0 are clean. Verified copies of all 22 older files are in
+  `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/llmario2-before-path-removal`. The older release notes and
+  checksum files still mention the removed files.
 
 ## LLMario2 chat speed (2026-12-21)
 
