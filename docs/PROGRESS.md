@@ -3,6 +3,41 @@
 Where the work on LLMario2 stands, so any session or person can pick it up. Side effects outside the
 working tree are in [OPS_LOG.md](OPS_LOG.md).
 
+## LLMario2 2.5.0 Beta 1: released, project finished (2026-12-21)
+
+Owner: "build and release the next version and everything remaining and finish this one so we can exit the project". Published as a
+prerelease on 2026-12-21 at 22:35 PST. `main` and llmario.com follow with the commit that has this line.
+
+- **Fixed since 2.4.0:**
+  1. The Mac ZIP's app opens straight from a download, and keeps its settings if it is moved afterwards.
+  2. Drafted replies on Metal no longer lose their last words near the context limit. The 2.4.0 engine
+     shortened 22 of 24 replies that filled a 512-token context on a 0.8B model. The new one shortened none.
+  3. The Mac engine frees its chat cache when it sleeps (408 MB to 88 MB in the same test). Ordinary writing
+     speed is unchanged: 1,015 against 1,023 tokens/s over six alternating pairs, same text.
+  4. Studio: **Unload & check** when a model shows no room, and the current chat reloads its model after Unload.
+- **Mac engine source:** `/Volumes/ARGUS5/PROJECTS/LLMario2/v2.5.0/engine`, which is `../current/engine` plus
+  `LLMario2/native/chat-limits.patch`. Rebuild with `bash engine.sh` there. `bin/runtime` is
+  `e0e2983d9dad23b5864a2a1903ff6ec804309cce8ad5b29d751ef7b399f6d5dd`. The Linux and Windows engines did not change.
+- **Built from:** 5092b72, where the tag `llmario2-v2.5.0-beta.1` is, all four packages. Windows came from GitHub run 50990583825.
+  - LLMario2-2.5.0-beta.1-Windows-x64-Native.zip `c0ecb07f24e02f37651ecdb8ca8ee23fb98abb2e3c3aa0193f96bffa68801fd1`
+  - LLMario2-2.5.0-beta.1-mac-arm64.dmg `3be1349e4cc89fb62511055b1c2b09d9dc0b7bae845e6fe8389fd1253f9c0c40`
+  - LLMario2-2.5.0-beta.1-mac-arm64.zip `276e6445fd53240283d1c6a2b36bfc670d8ebc457580d622c01493163e339ec7`
+  - LLMario2-2.5.0-beta.1-portable.zip `2cfbd62a1f8225774d1f89acaf3c356d027d186a97b1709275491083cbb15757`
+- **Checked:** local CI, and the live tests on both Mac engines. The final signed ZIP and DMG apps,
+  marked as downloads, opened from a read-only copy, loaded a 0.8B model and answered. The ZIP app moved to a
+  writable folder kept using the Library folder. `./llmario` and the portable package answered. In the DMG app a
+  chat was unloaded, reopened and continued. The packaged Windows test passed on the GitHub runner.
+  Six review agents checked the release. Every fault they confirmed was fixed before publishing.
+- **Not tested:** a physical Windows PC, Windows GPUs, and web search or image tools in the signed app.
+- **Known limits, left as they are:** a chat longer than the cache allows is reread. The launcher only enables the
+  cache when two 4,096-token chats fit. With drafting on, undrafted tokens use the ordinary sampler. Trying
+  the faster one gave no gain, so it was left out.
+- **Nothing is in flight.** Ideas nobody asked for: parallel read-ahead at load, reading a document when it is
+  attached, `draft-mtp` for models with MTP layers.
+- **Undo the release:** `gh release delete llmario2-v2.5.0-beta.1 --cleanup-tag`, then revert the website and README
+  links. The 2.4.0 files are also in `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/llmario2-2.4.0-published`.
+- **To resume:** `scripts/ci-local.sh` tests a commit. Release steps are in `LLMario2/AGENTS.md`.
+
 ## LLMario2 only (2026-12-21)
 
 Owner: "we only want to use llmario2 ... remove and cleanup everything old". Branch
@@ -64,13 +99,12 @@ ZIP and `SHA256SUMS` in the release were replaced at 21:43 PST. The tag did not 
   loads a 0.8B model, replies and quits cleanly, and the ZIP's `./llmario` answers. Before release a signed
   trial also passed both engines, CPU mode and a Hugging Face search. Speed is the same as the old app.
   Web search and image tools were not tested on the signed app.
-- **Fixed for the next version, not released** (owner: "Fix the ZIP"): in the published 2.4.0 ZIP the app closes
+- **Fixed in 2.5.0** (owner: "Fix the ZIP"): in the published 2.4.0 ZIP the app closes
   after about two seconds when a downloaded copy is opened from Finder, because macOS runs it from a read-only
   copy and it needs to save beside itself. `state_path()` in `window.py` now falls back to the DMG version's
   settings folder. A writable folder still keeps `LLMario Data` beside the app. Tested on test builds opened as
-  downloads: the published app closed, the fixed one opened, loaded a 0.8B model and answered. In such a copy
-  the app uses the Library folder while `./llmario` still saves beside the app, so their settings are separate.
-- **Next version also corrects** the `QUICKSTART.md` inside the portable ZIP, which still says the Mac app is not
+  downloads: the published app closed, the fixed one opened, loaded a 0.8B model and answered.
+- **Also corrected in 2.5.0:** the `QUICKSTART.md` inside the portable ZIP, which still said the Mac app is not
   notarized. The Mac programs in that ZIP are ad hoc signed.
 - **Undo:** the replaced files and notes are in
   `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/llmario2-2.4.0-before-signing`. Upload them with
@@ -133,7 +167,7 @@ package yet: the published 2.3.0 Beta 1 was built before it.
   ran separately from a clean checkout: Mac as above, Linux 85 run with 1 error, `PIL` missing in
   the container, the same as on cf24af0.
 - **Not tested:** Windows, Linux, Qwen4 35B (drafting is off for it), real memory pressure.
-- **Open, needs a worker rebuild** (`tools/server`, then the Mac, Linux and Windows workers):
+- **Was open, settled in 2.5.0** (see the top of this file for what was fixed and what was left):
   - `destroy()` keeps `prompt_cache` during idle sleep and `load_model()` then discards it. Up to
     about 1 GiB stays held after the one-hour sleep. Launches with the five-minute sleep get no cache
     for this reason.
@@ -141,7 +175,7 @@ package yet: the published 2.3.0 Beta 1 was built before it.
     The launcher only enables the cache when two 4,096-token chats fit.
   - With drafting on, undrafted tokens skip the direct greedy sampler (`!can_speculate()`).
   - A fully accepted draft in the last 48 context tokens can cut verified tokens from the reply.
-- **Open, Studio (owner decides):** for up to an hour after the last message, the idle model still
+- **Was open, eased in 2.5.0 with Unload & check:** for up to an hour after the last message, the idle model still
   counts as used memory. On small Macs "My models" can show "No room" until Unload, and Combine photo
   tasks can ask for more memory. Both were already possible within five minutes.
 - **Next, only if asked:** parallel read-ahead at load (2.1 s to 1.44 s measured), reading a document
