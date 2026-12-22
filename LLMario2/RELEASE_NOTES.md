@@ -4,11 +4,12 @@ Fixes for the Mac downloads, long replies and idle memory. Windows and Mac share
 
 ## What's new
 
-- **The Mac ZIP's app opens from a download.** In 2.4.0 it closed after about two seconds when started from Finder, because macOS runs a downloaded app from a read-only copy. It now saves in your Library folder in that case, as the DMG app does. The `./llmario` command still saves beside itself, so its settings are separate.
+- **The Mac ZIP's app opens from a download.** In 2.4.0 it closed after about two seconds when started from Finder, because macOS runs a downloaded app from a read-only copy. It now saves in your Library folder in that case, as the DMG app does, and keeps using that folder if you move the app.
 - **Complete replies near the context limit.** On Metal, LLMario2 Native could drop the last few words when a reply that repeats earlier text filled the context. It now keeps every word the model checked.
 - **Less memory while idle.** On Metal, LLMario2 Native now frees its saved chats, up to about 1 GB, when it releases an idle model.
 - **Unload & check.** When a model shows no room because another one is loaded, this button in **My models** unloads the current model and checks again.
-- Windows and the portable package share the Studio change. Their engines are the same as in 2.4.0.
+- **Back to a chat after unloading.** Selecting the current chat in the sidebar loads its model again.
+- The engine fixes are for Macs, in all three Mac downloads. The Windows and Linux engines are the same as in 2.4.0.
 
 ## Faster chat since 2.4.0
 
@@ -35,7 +36,7 @@ Fixes for the Mac downloads, long replies and idle memory. Windows and Mac share
 
 - **Mac DMG** for Apple silicon. Drag the app into Applications. The standalone app keeps the Beta 1 settings directory for compatibility.
 - **Windows Native ZIP** for x64 CPUs with AVX2. Extract the entire ZIP into a new folder. Open **LLMario2 2.5.0 Beta 1.exe** next to the _internal folder. The executable is unsigned.
-- **Mac ZIP** for the command line. Extract it into a writable folder and run `./llmario`. Keep the launcher beside the app. Preferences stay in the adjacent LLMario Data folder. The DMG is the simpler choice for the desktop app.
+- **Mac ZIP** for the command line. Extract it into a writable folder and run `./llmario`. Keep the launcher beside the app. Preferences stay in the adjacent LLMario Data folder, or in your Library folder if the app was first opened straight from the download. The DMG is the simpler choice for the desktop app.
 - **Portable ZIP** for Python 3.11 or later. Includes Apple silicon and Linux ARM64 workers. For Studio on Windows use the Native ZIP.
 - **SHA256SUMS** covers all four packages.
 

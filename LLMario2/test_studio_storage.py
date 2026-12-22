@@ -58,7 +58,11 @@ class SettingsFolderTests(unittest.TestCase):
             self.assertEqual(self.choose(root), beside)
             self.assertFalse(beside.exists())
             self.assertEqual(self.choose(root, blocked=[root]), shared)
+            # The app was opened from a read-only copy, then moved to a writable folder.
+            shared.mkdir(parents=True)
+            self.assertEqual(self.choose(root), shared)
             beside.mkdir()
+            self.assertEqual(self.choose(root), beside)
             # An existing folder is what counts, even when its parent is read-only.
             self.assertEqual(self.choose(root, blocked=[root]), beside)
             self.assertEqual(self.choose(root, blocked=[beside]), shared)

@@ -60,7 +60,7 @@ Local chat runs on your computer. Web tools can send queries to external service
 
 The [Python portable ZIP](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.5.0-beta.1/LLMario2-2.5.0-beta.1-portable.zip) requires Python 3.11 or later and includes Apple silicon and Linux ARM64 workers. It requires a separate worker on Windows.
 
-For the exact standalone build sources, see the [shared release tag](https://github.com/mannysinghx/LLMario/tree/llmario2-v2.5.0-beta.1/LLMario2). The Mac DMG and ZIP were rebuilt from a later commit to sign them. The app's own code is the same. The instructions below build ZIP packages from this checkout.
+For the exact standalone build sources, see the [shared release tag](https://github.com/mannysinghx/LLMario/tree/llmario2-v2.5.0-beta.1/LLMario2). The instructions below build ZIP packages from this checkout.
 
 This directory contains the app source, selected regression tests and native patches. The original Rust workspace builds separately. For a packaging build, verify and extract the portable release and copy its `bin/` and `linux/` directories here. These prebuilt binaries are distributed as release assets. The [native notes](native/README.md) describe engine development.
 

@@ -456,7 +456,7 @@ function renderChats() {
   const list=$("#chat-list");
   list.replaceChildren();
   for(const c of [...chats.values()].reverse()) {
-    const item=btn("",()=>{if(c===chat)navigate("chat");else start(c.path,c);},"chat-item"+(c===chat?" active":""));
+    const item=btn("",()=>{if(c===chat&&(loaded||busy))navigate("chat");else start(c.path,c);},"chat-item"+(c===chat?" active":""));
     const remove=el("span","del","✕");
     remove.title="Delete chat";
     remove.onclick=e=>{

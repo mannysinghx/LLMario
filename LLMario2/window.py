@@ -16,9 +16,10 @@ def state_path():
         if (app.parents[1]/"Resources"/"standalone.flag").is_file():return shared
         # The ZIP edition saves beside the app. macOS opens a downloaded app from
         # a read-only copy, where that is impossible, so use the shared folder.
+        # Keep using it if the app is moved later, or its settings seem lost.
         beside=app.parents[3]/"LLMario Data"
-        writable=os.access(beside if beside.exists() else beside.parent,os.W_OK)
-        return beside if writable else shared
+        if beside.exists():return beside if os.access(beside,os.W_OK) else shared
+        return shared if shared.is_dir() or not os.access(beside.parent,os.W_OK) else beside
     return desktop.pc.ROOT/"home/desktop"
 
 def session_label(model,plan,mode):
