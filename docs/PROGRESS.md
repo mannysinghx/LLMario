@@ -34,7 +34,12 @@ Owner: "we only want to use llmario2 ... remove and cleanup everything old". Bra
 - **Build image deleted** on 2026-12-21: `/Volumes/ARGUS5/AIPROJECTS/LLMarioBuild.sparsebundle` (168 GB). Its
   2,169 files that were not build output are in `build-image-other-files.tar` in the same backup. Six old
   checkouts have a `target` link that now points nowhere. LLMario2 does not use it.
-- **Open (owner decides), on this Mac:** old models, old checkouts and the installed 0.2.6 app.
+- **Old models kept** (owner, 2026-12-21: "if these models are resuable locally then keep them"). All ten in
+  `LLMario-models` and `LLMario-beta-models` under `/Volumes/ARGUS5/AIPROJECTS` are complete. The five GGUF
+  models in `LLMario-beta-models` loaded and answered in the LLMario2 engine. The three MLX folders need MLX,
+  since LLMario2 opens GGUF only. `LLMario-bench` is hard links to one Qwen4 copy, so deleting it frees
+  almost nothing.
+- **Open (owner decides), on this Mac:** old checkouts and the installed 0.2.6 app.
 - **Resume:** `scripts/ci-local.sh` tests the current commit on macOS and in a Linux container.
 
 ## LLMario2 2.4.0 Beta 1 packages (2026-12-21)
