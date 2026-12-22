@@ -51,6 +51,28 @@ Owner: "we only want to use llmario2 ... remove and cleanup everything old". Bra
 - **LLMario 0.2.6** is no longer in `/Applications`. Its settings (`~/.llmario`, `~/.llmario-beta`) remain.
 - **Resume:** `scripts/ci-local.sh` tests the current commit on macOS and in a Linux container.
 
+## Signed Mac packages for 2.4.0 Beta 1 (2026-12-21)
+
+macOS blocked the first Mac files because they were not notarized. Owner: "Sign and replace". The DMG, Mac
+ZIP and `SHA256SUMS` in the release were replaced at 21:43 PST. The tag did not move.
+
+- **Built from** ec60d39 with `LLMARIO_NOTARIZE=1 bash build-app.sh --dmg` in `LLMario2`, with the Mac unlocked.
+  `sign-mac.sh` signs all 107 programs with the Developer ID certificate, hardened runtime and no entitlements.
+  Apple accepted the ZIP app, the DMG app and the DMG. Without that setting builds stay ad hoc signed.
+- **Same app:** apart from signatures and `QUICKSTART.md`, the contents match the app that was replaced.
+- **Checked on copies marked as browser downloads:** macOS reports "Notarized Developer ID". The DMG app opens,
+  loads a 0.8B model, replies and quits cleanly, and the ZIP's `./llmario` answers. Before release a signed
+  trial also passed both engines, CPU mode and a Hugging Face search. Speed is the same as the old app.
+  Web search and image tools were not tested on the signed app.
+- **Open (owner decides):** the ZIP's app closes after about two seconds when a downloaded copy is opened from
+  Finder. macOS runs it from a read-only copy and `state_path()` in `window.py` needs to write beside the app.
+  The old ZIP has the same fault. The notes send desktop users to the DMG. The fix is to fall back to the
+  DMG version's settings folder. Also: the portable ZIP's own `QUICKSTART.md` still says the Mac app is not
+  notarized, and its Mac programs are ad hoc signed.
+- **Undo:** the replaced files and notes are in
+  `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/llmario2-2.4.0-before-signing`. Upload them with
+  `gh release upload llmario2-v2.4.0-beta.1 --clobber`.
+
 ## LLMario2 2.4.0 Beta 1 packages (2026-12-21)
 
 **Published as a prerelease on 2026-12-21 at 17:43 PST, and `main` and llmario.com updated at 17:44.**
@@ -59,8 +81,8 @@ portable packages were built from de03a5d, whose packaged files are the same. Th
 line is a local record. LLMario 0.2.6 was the latest full release until it was removed later that day.
 
 - **Files:** `LLMario2/dist/` in the worktree `openllm-loader-performance-38fe6f` (git-ignored). SHA-256:
-  - DMG `58c386cf0fce7dce3ce85884fab914d070c560f8ceb55501cfd5479a6292d178`
-  - Mac ZIP `6a0185365c5c417db3d72b04be90382d9ad7c00b9473b39e7fe35968adc5a711`
+  - DMG `905b4efa77c540901f8954024428f80dd8220ea5fd662fd81240281ccfae27ed`
+  - Mac ZIP `e91a26a68bc4f53f726a1b873b978bd9f74625d8da6fcc79155d16d840fcbee8`
   - portable ZIP `b1423125f649ac5765d9be331db9ff8bce49083607ceae2488311e08ebf6bf74`
   - Windows ZIP `28c3aeee75954277ee25d4ceeae3aee592c954d88487eba99476e534b675fb36` (GitHub run 50946591659)
 - **Built with:** `bash build-app.sh --dmg` and `python3.13 -B package.py` in `LLMario2`. `bin/` and
@@ -68,7 +90,7 @@ line is a local record. LLMario 0.2.6 was the latest full release until it was r
   Only the Mac `bin/gateway` differs: `scrub_paths.py` replaced the builder's home folder path in its
   crash message strings with text of the same length and signed it again. Its machine code is identical.
   Both build scripts now refuse an engine that holds that path. Releases before 2.4.0 are unchanged.
-- **Checked:** same app file list as 2.3.0, valid ad hoc signatures, no user name in any package, 89
+- **Checked before the Mac files were replaced:** same app file list as 2.3.0, valid ad hoc signatures, no user name in any package, 89
   LLMario2 tests run with 5 skipped. The app from the ZIP on Qwen3.5 9B starts the cache, the one-hour
   window and gated drafting, and gives the same text as packaged 2.3.0. The DMG app and the portable
   package both register and answer on a 0.8B model.
