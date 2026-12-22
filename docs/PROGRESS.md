@@ -10,15 +10,16 @@ section is the place to resume from. Its latest work is on branch `claude/vortex
 
 ## LLMario2 2.4.0 Beta 1 packages (2026-12-21)
 
-The owner asked to publish once Windows is built. The commit with this line is the one the Windows
-build and the tag `llmario2-v2.4.0-beta.1` use. The Mac and portable packages were built from
-de03a5d, whose packaged files are the same. **It must not reach `main` before the release is
-published:** `main` redeploys llmario.com, whose download links here already point to the 2.4.0 files.
+**Published as a prerelease on 2026-12-21 at 17:43 PST, and `main` and llmario.com updated at 17:44.**
+Tag `llmario2-v2.4.0-beta.1` and `main` are at ebd87ba, which the Windows build used. The Mac and
+portable packages were built from de03a5d, whose packaged files are the same. The commit with this
+line is a local record. LLMario 0.2.6 is still the latest full release.
 
 - **Files:** `LLMario2/dist/` in the worktree `openllm-loader-performance-38fe6f` (git-ignored). SHA-256:
   - DMG `58c386cf0fce7dce3ce85884fab914d070c560f8ceb55501cfd5479a6292d178`
   - Mac ZIP `6a0185365c5c417db3d72b04be90382d9ad7c00b9473b39e7fe35968adc5a711`
   - portable ZIP `b1423125f649ac5765d9be331db9ff8bce49083607ceae2488311e08ebf6bf74`
+  - Windows ZIP `28c3aeee75954277ee25d4ceeae3aee592c954d88487eba99476e534b675fb36` (GitHub run 50946591659)
 - **Built with:** `bash build-app.sh --dmg` and `python3.13 -B package.py` in `LLMario2`. `bin/` and
   `linux/` hold the 2.3.0 engine files, matched against the manifest in the published portable ZIP.
   Only the Mac `bin/gateway` differs: `scrub_paths.py` replaced the builder's home folder path in its
@@ -31,9 +32,12 @@ published:** `main` redeploys llmario.com, whose download links here already poi
 - **Windows test:** `windows_e2e.py` now leaves a long chat, returns, and requires that most of it came
   from the cache. In a dry run on this Mac both engines reused 689 of 715 tokens, and the check failed
   with the cache forced off.
-- **Next:** 1. push `codex/llmario2-windows-2.4.0`, which builds the Windows ZIP on GitHub with
-  `llmario2-standalone.yml`; 2. write `SHA256SUMS` for all four and publish the prerelease; 3. ask the
-  owner before updating `main` and the website.
+- **Windows result:** the packaged test passed on the GitHub runner. Both CPU engines reused 689 of 715
+  tokens on returning to a chat. A physical Windows PC, Windows GPUs and the time saved are not tested.
+- **After publishing:** all five public files match the local checksums, every 2.4.0 link answers, and
+  llmario.com matches `website/index.html`. `scripts/ci-local.sh` passed on ebd87ba (six jobs).
+- **Open (owner decides):** the Mac `gateway` in published 2.3.0 still holds the builder's home folder
+  path. The other earlier LLMario2 releases were not checked.
 
 ## LLMario2 chat speed (2026-12-21)
 
