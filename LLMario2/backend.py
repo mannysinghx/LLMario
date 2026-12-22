@@ -40,6 +40,10 @@ def environment(env,plan):
             env["LLMARIO_SINGLE_REWIND"]="1"
     if plan.get("backend")=="cpu-x64" and plan.get("selection")=="guarded" and plan.get("route")=="cpu":
         env["LLMARIO_QWEN_GREEDY"]="1"
+    for key,active in (("LLMARIO_DYNAMIC_KV",plan.get("dynamic_cache")),
+                       ("LLMARIO_ADAPTIVE_DECODE",plan.get("gated_draft"))):
+        env.pop(key,None)
+        if active:env[key]="1"
     env.pop("LLMARIO_BYTE_LANES",None)
     env.pop("LLMARIO_GROW_CHUNKS",None)
     env.pop("LLMARIO_Q6_BYTES",None)

@@ -90,7 +90,7 @@ To install this optional generator on another compatible Mac, close large models
 
 Pick a model from the top menu or open **Models** for your downloads and saved folders. Use the filter to find a filename or model name and **Fits this context** to hide entries that need a smaller context. The quick menu includes loadable local files found at startup. **Hugging Face…** opens the online browser. No network search runs at launch.
 
-Press Return to send and Shift+Return to add a line. **Stop** interrupts the response. **Copy reply** copies the most recent response. **New chat** keeps earlier conversations in the sidebar until you quit. Select one to return to it, including after unloading or changing models. **Remove chat** forgets the selected chat without touching the model file. Conversation text and attachments are held in memory only.
+Press Return to send and Shift+Return to add a line. **Stop** interrupts the response. **Copy reply** copies the most recent response. **New chat** keeps earlier conversations in the sidebar until you quit. Select one to return to it, including after unloading or changing models. **Remove chat** forgets the selected chat without touching the model file. A copy can stay in the open model's memory until you choose **Unload**. See Returning to a chat. Conversation text and attachments are held in memory only.
 
 Choose **Settings** for performance, device, context length, thinking and diagnostics. **Monitor** shows the active settings, elapsed generation time and the latest response measurements. **Unload** releases the active worker. On Mac use ⌘N for a new chat, ⌘O for a file, ⌘, for settings, and ⌘⇧M for Monitor. Use Ctrl instead of ⌘ on other platforms.
 
@@ -372,7 +372,7 @@ Choose **Settings → Check setup** in the window or run `python3 -B desktop.py 
 
 ## Tuning and limitations
 
-Select a token budget in Settings → Context length before opening a model. Smaller budgets save memory. Direct decoding is the default. Single-file first opens normally read the header only. For a full registration pass with the bundled registry, use --verify on the command line. This does not establish model provenance. Use --mode draft to request speculation, --mode auto to disable it or --mode conservative to restore worker warm-up and the smaller prefill batch. --model-defaults leaves generation settings to the backend and disables speculation. Standard chat requests greedy sampling and asks compatible templates to disable thinking. Use --context 4096 for a smaller context. The launcher may lower the requested context again when memory is limited. Close other applications or choose a smaller model if it cannot fit.
+Select a token budget in Settings → Context length before opening a model. Smaller budgets save memory. Auto adds gated drafting on Metal, described under Returning to a chat. Single-file first opens normally read the header only. For a full registration pass with the bundled registry, use --verify on the command line. This does not establish model provenance. Use --mode draft to request drafting without the gate, --mode auto for the normal behavior or --mode conservative to restore worker warm-up and the smaller prefill batch. --model-defaults leaves generation settings to the backend and disables speculation. Standard chat requests greedy sampling and asks compatible templates to disable thinking. Use --context 4096 for a smaller context. The launcher may lower the requested context again when memory is limited. Close other applications or choose a smaller model if it cannot fit.
 
 Open the first numbered part of a split GGUF v2/v3 model. Keep all standard numbered parts together in one folder. The reader checks part numbers and counts. This does not verify weight integrity. For long text the bundled worker estimates prompt tokens before sending. If there is too little room for a reply, shorten the text or reopen with more context. Interrupted and truncated answers stay out of conversation history. Memory estimates may be inaccurate for nonstandard attention and discrete GPUs. Do not rely on them to prevent all out-of-memory errors. No network service, update or model download is required.
 
@@ -388,12 +388,24 @@ On large adaptive Metal models above 4 GiB, a busy CPU reading only counts towar
 
 Choose the context and power profile before opening a model. Auto monitors supported system signals and yields scheduling priority when the device reports heat or sustained contention. Scheduling returns to normal after three clear readings. The worker stays open and keeps the conversation. The displayed profile is the startup policy. A temporary scheduling adjustment does not change its name.
 
-- **auto** uses a low-polling worker and checks battery power at launch. On battery it selects Eco. On AC, Metal uses compact settings when context is reduced or when estimated remaining memory is at most the larger of 2 GiB and the weight file size. When launched on AC, Auto checks the power source about every ten seconds. A worker launched on battery keeps Eco until reopened and skips additional battery-related priority reductions. Thermal and contention protections remain active. Unplugging lowers worker priority and reconnecting restores it after three clear samples. Unknown readings retain the previous live state. Reopen the model to change launch-time batch sizes and thread counts.
+- **auto** uses a low-polling worker and checks battery power at launch. On battery it selects Eco. On AC, Metal uses compact settings when context is reduced or when estimated remaining memory is at most the larger of 2 GiB and the weight file size. When launched on AC, Auto checks the power source about every ten seconds. A worker launched on battery keeps Eco until reopened and skips additional battery-related priority reductions. Thermal and contention protections remain active. Unplugging lowers worker priority and reconnecting restores it after three clear samples. Unknown readings retain the previous live state. Reopen the model to change launch-time batch sizes and thread counts. On Metal, Auto launches with room to spare release the model after one hour idle. Battery, tight-memory and other Mac launches that release it do so after five minutes. The next message then reloads the model and rereads the chat.
 - **eco** reduces the CPU thread budget on bundled workers, disables polling and sleeps after five minutes idle. Resuming can take longer. On Mac the adaptive profile uses up to four CPU threads. Eco uses up to two.
 - **fixed** uses the reference sampler and keeps the previous baseline, with no live governor or automatic cache compression.
 - **learn** retains P17's four-session calibration. It uses successful real responses to compare configurations. No prompts or answers are written to the timing record. Remove rates-*.json from the selection folder to reset it.
 
 CLI users can choose --power auto, --power eco, --power fixed or --power learn. Custom workers retain their offload policy. External workers missing compatible flags may have fewer options. Model-default, conservative and active draft modes bypass adaptive tuning.
+
+## Returning to a chat
+
+In Auto, Studio and the interactive command line can keep recent chats in the worker's memory, so switching back to one does not reread it. The limit is half of the memory left after the model estimate and the 20% reserve, up to 1 GiB. LLMario2 Native on Mac and Linux can briefly use up to 2 GiB during a switch, and shrinks the cache when it next runs under memory pressure. The oldest chats are dropped first, and a very long chat may still be reread.
+
+The cache is off when its limit cannot hold two chats of about 4,000 tokens, or is below 256 MiB. It is also off on battery, for Eco and fixed, for reduced-context, tight-memory and recovery launches, for the CPU device on a Mac, for **Load via disk**, for Windows GPU sessions and for external workers.
+
+LLMario never writes these copies to disk. Deleting a chat or using /new does not erase its copy at once, and neither does the idle release. Unload the model or close the app to clear them.
+
+LLMario2 Native on Metal also guesses a few tokens ahead when the reply repeats earlier text, such as an edited file. The model checks every guess and a gate pauses drafting when guesses miss. Ordinary writing gains little and can be a few percent slower on very small models. Drafting is off for Qwen4, CPU, upstream llama.cpp, Eco, battery, `--ask` and `--batch`.
+
+`--doctor` reports `chat_cache_MiB` and `gated_draft` for the planned launch.
 
 ## Optional cache check
 
@@ -412,7 +424,7 @@ With no passing local check the normal cache remains in use. The check compares 
 
 For ordinary greedy chat the included workers can select a unique highest score directly. The Mac ARM64 worker uses NEON instructions and can dispatch the Metal graph in smaller chunks. A compatible Linux ARM64 processor uses the CPU path. External installations still use their own engines. The generic source includes scalar and SSE2 implementations. The standalone Windows ZIP includes a native x64 AVX2 build.
 
-To compare with the reference sampler use --power fixed when the default direct mode is active. Changing sampling parameters, requesting probabilities, grammar constraints or using speculation can also select the original sampler. When opening a new model with --power auto the app keeps live scheduling and can use a wider prompt batch on Metal when memory allows. --power eco uses fewer CPU threads. The app never rewrites weights or requires a model-specific tuning file.
+To compare with the reference sampler use --power fixed when the default direct mode is active. Changing sampling parameters, requesting probabilities, grammar constraints or using speculation can also select the original sampler. Auto chat with gated drafting on Metal uses the original sampler too. When opening a new model with --power auto the app keeps live scheduling and can use a wider prompt batch on Metal when memory allows. --power eco uses fewer CPU threads. The app never rewrites weights or requires a model-specific tuning file.
 
 
 ## Prompt reuse

@@ -154,6 +154,12 @@ def apply(cmd,plan,inventory,preference,native):
     plan["cache_profile"]=[plan.get("profile","base"),route,plan.get("device_name","")]
     return route
 
+def lost_accelerator(native,route,preference,inventory):
+    """True when a Windows launch lands on the CPU although a GPU was wanted or listed."""
+    return (native=="cpu-x64" and preference!="cpu" and route=="cpu"
+            and (preference!="auto" or bool(inventory.devices)
+                 or inventory.status in ("Vulkan probe failed","Vulkan runtime unavailable")))
+
 def for_launch(worker,options,native,preference):
     if native=="cpu-x64" and worker is not None:
         root=worker.parent.parent if worker.parent.name=="upstream" else worker.parent

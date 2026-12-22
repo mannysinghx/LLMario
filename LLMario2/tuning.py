@@ -40,13 +40,16 @@ class Prefill(calibration.Session):
         # Separate document ingestion from editing a document already in KV.
         # A long reused prefix has different attention cost for the same new text.
         before = prompt-cached
+        if getattr(self,"switched",False) and cached>prompt//4:
+            # This wait also includes saving one chat and restoring another.
+            return
         if (getattr(self,"track_prefix",False) and stop=="stop" and cached>=4096
                 and cached>prompt*3//4 and 8<=before<128 and 0<visible<600):
             # Reused prompts have fixed costs. Compare wall seconds at like
             # prefix and suffix sizes, separately from fresh prefill rates.
             key=f"c{cached.bit_length()}-{before.bit_length()}"
             self.samples.setdefault(key,[]).append(visible)
-            if tokens>=4 and elapsed>visible:
+            if tokens>=4 and elapsed>visible and not getattr(self,"drafted",False):
                 rate=(elapsed-visible)/(tokens-1)
                 if 0<rate<600:self.samples.setdefault("r"+key[1:],[]).append(rate)
         if cached>prompt//4:
@@ -56,6 +59,10 @@ class Prefill(calibration.Session):
             rate=visible/before
             if 0<rate<600:self.samples.setdefault(key,[]).append(rate)
             return
+        if getattr(self,"drafted",False):
+            # Accepted drafts make generation speed depend on the text, not on
+            # the prompt batch. Record only the prefill rate.
+            tokens=1
         super().observe(prompt,cached,tokens,visible,elapsed,stop)
 
     def save(self):

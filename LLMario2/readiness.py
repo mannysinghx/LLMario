@@ -14,7 +14,7 @@ import personal as pc
 import portable, fast_header
 import power_source
 
-def inspect(state, model_path=None, context=8192, power="auto",device="auto",low_memory=False,foreground=False,engine="native"):
+def inspect(state, model_path=None, context=8192, power="auto",device="auto",low_memory=False,foreground=False,engine="native",chat=True):
     worker=pc.engine_worker(engine)
     if not worker.is_file() or not os.access(worker,os.X_OK):
         raise PermissionError("Worker is not executable. Extract the archive with executable permissions or set LLMARIO_LOCAL_WORKER to a trusted executable.")
@@ -64,6 +64,7 @@ def inspect(state, model_path=None, context=8192, power="auto",device="auto",low
             launch=devices.for_launch(worker,None,target,device) if target=="metal" and device=="auto" else inventory
             devices.apply(cmd,plan,launch,device,result["worker"])
             direct.finalize_loading(cmd,plan,low_memory)
+            plan["fallback"]=devices.lost_accelerator(target,plan["route"],device,launch)
             if power == "auto":
                 direct.desktop_limits(cmd, plan, model)
                 if bundled:
@@ -74,8 +75,11 @@ def inspect(state, model_path=None, context=8192, power="auto",device="auto",low
                 if bundled:
                     import decode_policy
                     decode_policy.configure(cmd,plan,model,worker,state)
+                    if chat:direct.interactive(cmd,plan,model,worker)
             if plan.get("backend")=="vulkan":result["engine"]="llama.cpp Vulkan"
             result["kernel_policy"]=backend.kernel_policy(result["worker"],plan["route"])
+            result["chat_cache_MiB"]=plan["cache_mib"]
+            result["gated_draft"]=plan.get("gated_draft",False)
             if "buffer_budget_bytes" in plan:
                 result["optional_buffer_budget_MiB"]=plan["buffer_budget_bytes"]//pc.M
             for flag in ("explicit_fit", "demand_weights", "short_tail", "early_metal"):
@@ -120,6 +124,8 @@ def exercise(args, state):
             result["foreground"]=plan.get("foreground",False)
             result["execution"]=plan.get("execution","default")
             result["workload_policy"]=plan.get("workload_policy","default")
+            result["chat_cache_MiB"]=plan["cache_mib"]
+            result["gated_draft"]=plan.get("gated_draft",False)
             result["template_controls"]=plan.get("controls",{})
             result.update(advised_MiB=plan.get("advised_bytes",0)//pc.M, model_architecture=model.get("architecture"),
                           model_parts=len(model["files"]), selection=plan.get("selection","worker"),

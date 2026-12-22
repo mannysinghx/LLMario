@@ -139,6 +139,12 @@ def reply(endpoint,history,prompt,model_defaults=False,emit=None,cancel=None,gua
         dialog.check_budget(endpoint,body,local)
     meter=getattr(endpoint,"meter",None)
     if meter and meter.path:body["stream_options"]={"include_usage":True}
+    tuner=getattr(endpoint,"tuner",None)
+    if tuner:
+        # Moving between chats adds a cache save and restore to the wait.
+        previous=getattr(endpoint,"previous",turns)
+        tuner.switched=turns[:len(previous)]!=previous
+        endpoint.previous=turns
     reasoning=False
     parser=dialog.FinalText(getattr(endpoint,"controls",{}).get("inline",False))
     req=Request(url+"/v1/chat/completions",json.dumps(body).encode(),{"Content-Type":"application/json","Authorization":"Bearer "+key})
@@ -396,9 +402,7 @@ def _session(args,state,probe=None,spare=None):
             if gpu:
                 worker=Path(cmd[0])
             direct.finalize_loading(cmd,plan,getattr(args,"low_memory",False))
-            plan["fallback"]=retry_cpu or (native=="cpu-x64" and not spare and args.device!="cpu"
-                                           and route=="cpu" and (args.device!="auto" or bool(inventory.devices)
-                                                                 or inventory.status in ("Vulkan probe failed","Vulkan runtime unavailable")))
+            plan["fallback"]=retry_cpu or (not spare and devices.lost_accelerator(native,route,args.device,inventory))
             if args.power == "auto" and (enabled or retry_cpu):
                 direct.desktop_limits(cmd, plan, model, recovery=bool(spare or retry_cpu))
             if budget_model is not model:
@@ -435,7 +439,13 @@ def _session(args,state,probe=None,spare=None):
                         if plan.get("short_tail") and not getattr(args,"batch",False):
                             plan["joined_prefill"]=True
                 import decode_policy
-                decode_policy.configure(cmd,plan,model,worker,state,getattr(args,"decode_trial",None))
+                trial=getattr(args,"decode_trial",None)
+                decode_policy.configure(cmd,plan,model,worker,state,trial)
+                # Timed trials compare plain decoding. One-shot and batch jobs
+                # never revisit a chat.
+                if not external and trial is None and not independent_jobs and not getattr(args,"ask",None):
+                    direct.interactive(cmd,plan,model,worker)
+                    if meter and plan.get("gated_draft"):meter.drafted=True
             if budget_model is not model:
                 # Match the eight-token working set charged by the GGUF reader.
                 cmd[cmd.index("--ubatch-size")+1]="8"
@@ -520,6 +530,7 @@ def _session(args,state,probe=None,spare=None):
                         endpoint.answer_format=getattr(args,"answer_format",None)
                         endpoint.thinking=thinking
                         endpoint.bundled=not external
+                        endpoint.tuner=meter if plan.get("cache_mib") else None
                         endpoint.worker=worker
                         signals.close()
                         endpoint.pid=child.pid
@@ -576,7 +587,8 @@ def run(args,state):
         return
     if args.doctor:
         import readiness
-        print(json.dumps(readiness.inspect(state,args.model,args.context,args.power,args.device,args.low_memory,args.foreground,args.backend),indent=2))
+        print(json.dumps(readiness.inspect(state,args.model,args.context,args.power,args.device,args.low_memory,args.foreground,args.backend,
+                                           chat=args.mode in (None,"auto") and not args.model_defaults),indent=2))
         return
     if args.check_kv:
         print(json.dumps(kv.qualify(args,state)))

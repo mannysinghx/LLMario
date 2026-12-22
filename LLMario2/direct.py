@@ -61,8 +61,9 @@ def prepare(home,model,port,requested=8192,limit=None,mode="auto",worker=None):
     if mode!="conservative":
         cmd+=["--no-warmup"]
         if pc.bundled(worker):
-            # The active slot keeps the prompt. Never serialize a second
-            # copy of a discarded conversation for a different session.
+            # The active slot keeps the prompt. Independent jobs, checks and
+            # retries never return to an earlier prompt, so keep no copies.
+            # interactive() restores a bounded cache for ordinary chat.
             cmd[cmd.index("--cache-ram")+1]="0"
             plan["cache_mib"]=0
             cmd[cmd.index("--ctx-checkpoints")+1]="1"
@@ -80,8 +81,9 @@ def select(requested,model_defaults,external,options,model,context):
     if model_defaults or (external and "ngram-simple" not in options):
         return "conservative" if requested=="conservative" else "auto"
     if requested is not None:return requested
-    # Conversational generation has few reliable matches. Keep drafting
-    # available as an explicit option for repetitive editing.
+    # Conversational generation has few reliable matches. "draft" stays an
+    # explicit, ungated option for repetitive editing. interactive() adds the
+    # acceptance-gated form to ordinary Auto chat.
     return "auto"
 
 def apply_profile(cmd,plan,profile,external_options=None):
@@ -370,6 +372,52 @@ def document_window(cmd, plan, model):
     plan.update(short_tail=True, rollback_points=2, adaptive_checkpoints=True)
     plan["cache_profile"].append("short-tail-v1")
     return True
+
+
+def interactive(cmd, plan, model, worker):
+    """Settings for one person moving between chats on a single slot.
+
+    Call after placement and every other planner. Several of them stand down
+    when --spec-type is present, and n-gram drafting is compatible with all
+    of them because it adds no second model context.
+    """
+    if (plan.get("selection") != "guarded" or plan.get("fallback") or plan.get("reduced")
+            or cmd[cmd.index("--parallel")+1] != "1"):
+        return
+    native = worker == pc.WORKER
+    metal = plan.get("backend") == plan.get("route") == "metal"
+    roomy = plan.get("profile") == "adaptive" or bool(plan.get("compact_fit"))
+    # Sleeping discards the open chat as well as the weights, so the next message
+    # pays for a reload and a full reread. Placement found room for these launches
+    # and macOS can reclaim mapped weights while they are idle. Repacked CPU
+    # weights cannot be reclaimed, so other routes keep five minutes.
+    if metal and roomy and "--sleep-idle-seconds" in cmd:
+        cmd[cmd.index("--sleep-idle-seconds")+1] = "3600"
+    sleeps_soon = "--sleep-idle-seconds" in cmd and cmd[cmd.index("--sleep-idle-seconds")+1] == "300"
+    # Returning to an earlier chat otherwise rereads all of it. Use at most half
+    # of the optional buffer budget, which already excludes the 20% reserve.
+    # Only the native worker shrinks its cache when the system runs short of
+    # memory, and Windows reports no pressure level to it. It also trims to
+    # 1 GiB a minute after a switch, so 2 GiB is only a short-lived peak.
+    adaptive = native and os.name != "nt"
+    ceiling = 2048 if adaptive else 1024
+    limit = min(ceiling, plan.get("buffer_budget_bytes", 0) // 2 // pc.M)
+    # The worker saves the chat being left before it restores the other one, so
+    # a cache too small for both evicts the one it needs. Require room for two
+    # chats of 4096 tokens, or half the context each when that is shorter.
+    needed = max(256, (pc.estimate(model, min(plan["context"], 8192)) - pc.estimate(model, 0)) // pc.M)
+    # A sleeping worker keeps these copies but drops them on waking. Low-memory
+    # CPU launches need the space for paging expert weights.
+    if roomy and not sleeps_soon and limit >= needed and plan.get("loading") != "cpu-unpacked":
+        cmd[cmd.index("--cache-ram")+1] = str(limit)
+        plan["cache_mib"] = limit
+        plan["dynamic_cache"] = adaptive
+    # The gate exists only in the native worker, and only Metal was measured.
+    # Qwen4 uses its own greedy and rewind paths, which are untested with drafts.
+    if (native and metal and plan.get("profile") in ("adaptive", "compact")
+            and not plan.get("qwen4_metal") and "--spec-type" not in cmd):
+        cmd.extend(["--spec-type", "ngram-simple"])
+        plan["gated_draft"] = True
 
 
 def independent_prompts(cmd, plan, model):

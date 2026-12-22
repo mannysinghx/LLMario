@@ -8,6 +8,40 @@ are in [OPS_LOG.md](OPS_LOG.md). What to build next in the engine, and why in th
 section is the place to resume from. Its latest work is on branch `claude/vortex-stage8`
 (2026-12-15), which holds every earlier vortex branch.
 
+## LLMario2 chat speed (2026-12-21)
+
+Branch `claude/openllm-loader-performance-38fe6f`, one local commit on top of cf24af0, **not pushed**
+and not in any package. The published 2.3.0 Beta 1 does not contain it.
+
+- **Done:** `direct.interactive()` applies three settings to interactive Auto chat only.
+  1. A bounded chat cache (`--cache-ram`), so returning to a chat does not reread it.
+  2. A one-hour idle window instead of five minutes on Metal launches with room to spare.
+  3. `ngram-simple` drafting behind the worker's `LLMARIO_ADAPTIVE_DECODE` gate, Native Metal only.
+- **Proved by:** Qwen3.5 9B Q4_K_M on an M4 Max 64 GB, 2.2.0 worker, order new/old/old/new, same text
+  in every arm: code edit 110.9 and 107.5 against 71.5 and 72.3 tokens/s, prose 71.0/70.5 against
+  70.8/71.1, chat switch 0.103 s against 2.95 to 3.21 s (2,131-token chat). Memory about 1.3 GB against
+  0.73 GB. A real 325 s idle on the 0.8B: 0.035 s with 2,144 tokens cached against 0.58 s with 0.
+  Sixteen chats on a 3B model levelled off about 1 GB above the start. The 0.8B hybrid writes prose
+  about 4% slower.
+- **Tests:** from `LLMario2`, `python3.13 -B -m unittest discover` gives 85 run, 5 skipped, 0 failed.
+  Five Studio tests need pyobjc (`requirements-mac-ui.txt`) on the path. The live tests in
+  `test_engines` pass with `LLMARIO_TEST_QWEN` set. `scripts/ci-local.sh` has no LLMario2 job and
+  has not been run on this commit. Run it before any push.
+- **Not tested:** Windows, Linux, Qwen4 35B (drafting is off for it), real memory pressure.
+- **Open, needs a worker rebuild** (`tools/server`, then the Mac, Linux and Windows workers):
+  - `destroy()` keeps `prompt_cache` during idle sleep and `load_model()` then discards it. Up to
+    about 1 GiB stays held after the one-hour sleep. Launches with the five-minute sleep get no cache
+    for this reason.
+  - `update_prompt_cache()` saves the outgoing chat before restoring the other, which can evict it.
+    The launcher only enables the cache when two 4,096-token chats fit.
+  - With drafting on, undrafted tokens skip the direct greedy sampler (`!can_speculate()`).
+  - A fully accepted draft in the last 48 context tokens can cut verified tokens from the reply.
+- **Open, Studio (owner decides):** for up to an hour after the last message, the idle model still
+  counts as used memory. On small Macs "My models" can show "No room" until Unload, and Combine photo
+  tasks can ask for more memory. Both were already possible within five minutes.
+- **Next, only if asked:** parallel read-ahead at load (2.1 s to 1.44 s measured), reading a document
+  when it is attached, and `draft-mtp` for models with MTP layers.
+
 ## Where it stopped (2026-12-10)
 
 - **Latest (2026-12-10, 16:00 PST): Beta 0.3.0-beta.5 is published** (owner: "update the Beta
