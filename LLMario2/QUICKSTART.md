@@ -149,7 +149,7 @@ For a bundled worker, add `--answer-format word` or `--answer-format digits` to 
 
 ## Install without administrator permissions
 
-For the Apple Silicon desktop app, use the Mac DMG. The Mac ZIP is for the command line. Extract it into a writable folder and run ./llmario from Terminal. Keep the app and its adjacent data folder together. If you open the ZIP's app from Finder after downloading it, macOS may run it from a read-only copy and it will close. This is a beta. The published Mac app is signed with an Apple Developer ID and notarized by Apple. Copies you build yourself are ad hoc signed.
+For the Apple Silicon desktop app, use the Mac DMG. The Mac ZIP is for the command line. Extract it into a writable folder and run ./llmario from Terminal. Keep the app and its adjacent data folder together. If you open the ZIP's app from Finder after downloading it, macOS may run it from a read-only copy. Version 2.4.0 Beta 1 then closes. Later versions open and save in ~/Library/Application Support/LLMario2/Beta 1, as the DMG app does. This is a beta. The published Mac app is signed with an Apple Developer ID and notarized by Apple. Copies you build yourself are ad hoc signed.
 
 For the portable ZIP, verify the archive checksum against a trusted copy of SHA256SUMS before running code. Extract the complete archive, open a terminal in the extracted LLMario folder and choose a **new** destination. The installer requires Python 3.11 or later. It checks the supplied files, copies the application only and restores Unix executable permissions. No downloads, package manager or changes to PATH are needed.
 
@@ -247,7 +247,7 @@ Portable users can list models without starting inference by running `python3 -B
 
 Unzip LLMario2-2.4.0-beta.1-mac-arm64.zip into a writable folder on an Apple Silicon Mac. Open LLMario2 2.4.0 Beta 1.app, click Open file, select a GGUF and wait for its name to appear. Type a message and press Return. Shift-Return adds a line. Stop ends generation at the next streamed event. New chat keeps your previous conversation in the sidebar for this session. Attach sends a UTF-8 text, Markdown or CSV file with the next question. Keep the document within the model's token budget. It is sent as plain text, including any instructions inside the document.
 
-The app includes a Python interpreter, Tk and local workers. It creates an adjacent LLMario Data folder for its selection and temporary files. Use a writable folder. macOS may ask you to confirm the first time you open a downloaded copy.
+The app includes a Python interpreter, Tk and local workers. The ZIP's app creates an adjacent LLMario Data folder for its selection and temporary files. Use a writable folder. macOS may ask you to confirm the first time you open a downloaded copy.
 
 ## Choosing a reasoning mode
 

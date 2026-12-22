@@ -32,6 +32,39 @@ class StorageTests(unittest.TestCase):
                         storage.destination(outside)
 
 
+class SettingsFolderTests(unittest.TestCase):
+    def choose(self, root, standalone=False, blocked=()):
+        """Return the settings folder for a packaged Mac app inside root."""
+        import window
+        app = root / "LLMario2.app/Contents"
+        (app / "MacOS").mkdir(parents=True, exist_ok=True)
+        (app / "Resources").mkdir(exist_ok=True)
+        if standalone:
+            (app / "Resources/standalone.flag").touch()
+        program = app / "MacOS/LLMario"
+        program.touch()
+        with patch.object(window.sys, "platform", "darwin"), \
+             patch.object(window.sys, "frozen", True, create=True), \
+             patch.object(window.sys, "executable", str(program)), \
+             patch.object(window.Path, "home", return_value=root / "home"), \
+             patch.object(window.os, "access", side_effect=lambda path, mode: path not in blocked):
+            return window.state_path()
+
+    def test_settings_stay_beside_the_app_or_move_to_the_library(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            beside = root / "LLMario Data"
+            shared = root / "home/Library/Application Support/LLMario2/Beta 1"
+            self.assertEqual(self.choose(root), beside)
+            self.assertFalse(beside.exists())
+            self.assertEqual(self.choose(root, blocked=[root]), shared)
+            beside.mkdir()
+            # An existing folder is what counts, even when its parent is read-only.
+            self.assertEqual(self.choose(root, blocked=[root]), beside)
+            self.assertEqual(self.choose(root, blocked=[beside]), shared)
+            self.assertEqual(self.choose(root, standalone=True), shared)
+
+
 @unittest.skipUnless(storage.sys.platform == "darwin", "Studio requires macOS")
 class DownloadFolderTests(unittest.TestCase):
     def test_picker_and_transfer_use_one_time_location(self):

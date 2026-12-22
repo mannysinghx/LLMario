@@ -64,11 +64,14 @@ ZIP and `SHA256SUMS` in the release were replaced at 21:43 PST. The tag did not 
   loads a 0.8B model, replies and quits cleanly, and the ZIP's `./llmario` answers. Before release a signed
   trial also passed both engines, CPU mode and a Hugging Face search. Speed is the same as the old app.
   Web search and image tools were not tested on the signed app.
-- **Open (owner decides):** the ZIP's app closes after about two seconds when a downloaded copy is opened from
-  Finder. macOS runs it from a read-only copy and `state_path()` in `window.py` needs to write beside the app.
-  The old ZIP has the same fault. The notes send desktop users to the DMG. The fix is to fall back to the
-  DMG version's settings folder. Also: the portable ZIP's own `QUICKSTART.md` still says the Mac app is not
-  notarized, and its Mac programs are ad hoc signed.
+- **Fixed for the next version, not released** (owner: "Fix the ZIP"): in the published 2.4.0 ZIP the app closes
+  after about two seconds when a downloaded copy is opened from Finder, because macOS runs it from a read-only
+  copy and it needs to save beside itself. `state_path()` in `window.py` now falls back to the DMG version's
+  settings folder. A writable folder still keeps `LLMario Data` beside the app. Tested on test builds opened as
+  downloads: the published app closed, the fixed one opened, loaded a 0.8B model and answered. In such a copy
+  the app uses the Library folder while `./llmario` still saves beside the app, so their settings are separate.
+- **Next version also corrects** the `QUICKSTART.md` inside the portable ZIP, which still says the Mac app is not
+  notarized. The Mac programs in that ZIP are ad hoc signed.
 - **Undo:** the replaced files and notes are in
   `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/llmario2-2.4.0-before-signing`. Upload them with
   `gh release upload llmario2-v2.4.0-beta.1 --clobber`.

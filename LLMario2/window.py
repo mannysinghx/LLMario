@@ -1,5 +1,5 @@
 """LLMario single-user desktop window."""
-import sys,queue,threading,json,time
+import os,sys,queue,threading,json,time
 from pathlib import Path
 import tkinter as tk
 from tkinter import ttk,filedialog,messagebox
@@ -8,13 +8,17 @@ from chat_ui import ChatLayout
 
 def state_path():
     if sys.platform=="win32" and getattr(sys,"frozen",False):
-        import os
         return Path(os.environ["LOCALAPPDATA"])/"LLMario2"/"Beta 1"
     if getattr(sys,"frozen",False):
         # Keep the standalone Beta 1 settings and library across upgrades.
-        if (Path(sys.executable).resolve().parents[1]/"Resources"/"standalone.flag").is_file():
-            return Path.home()/"Library/Application Support/LLMario2/Beta 1"
-        return Path(sys.executable).resolve().parents[3]/"LLMario Data"
+        app=Path(sys.executable).resolve()
+        shared=Path.home()/"Library/Application Support/LLMario2/Beta 1"
+        if (app.parents[1]/"Resources"/"standalone.flag").is_file():return shared
+        # The ZIP edition saves beside the app. macOS opens a downloaded app from
+        # a read-only copy, where that is impossible, so use the shared folder.
+        beside=app.parents[3]/"LLMario Data"
+        writable=os.access(beside if beside.exists() else beside.parent,os.W_OK)
+        return beside if writable else shared
     return desktop.pc.ROOT/"home/desktop"
 
 def session_label(model,plan,mode):
