@@ -27,8 +27,8 @@ Auto chat returns to earlier conversations faster and speeds up replies that rep
 
 - **Mac DMG** for Apple silicon. Drag the app into Applications. The standalone app keeps the Beta 1 settings directory for compatibility.
 - **Windows Native ZIP** for x64 CPUs with AVX2. Extract the entire ZIP into a new folder. Open **LLMario2 2.4.0 Beta 1.exe** next to the _internal folder. The executable is unsigned.
-- **Mac ZIP** for a writable folder with the bundled CLI. Keep the launcher beside the app. Preferences stay in the adjacent LLMario Data folder.
+- **Mac ZIP** for the command line. Extract it into a writable folder and run `./llmario`. Keep the launcher beside the app. Preferences stay in the adjacent LLMario Data folder. If you open the ZIP's app from Finder after downloading it, macOS may run it from a read-only copy and it will close. Use the DMG for the desktop app.
 - **Portable ZIP** for Python 3.11 or later. Includes Apple silicon and Linux ARM64 workers. For Studio on Windows use the Native ZIP.
 - **SHA256SUMS** covers all four packages.
 
-The Mac app is ad hoc signed and has no Apple notarization. Model weights are separate downloads.
+The app in the Mac DMG and ZIP is signed with an Apple Developer ID and notarized by Apple. The first Mac files for this version were not, so macOS blocked them. If you see that warning, download the DMG again. The app's own code did not change. The Mac programs in the portable ZIP are ad hoc signed. Model weights are separate downloads.

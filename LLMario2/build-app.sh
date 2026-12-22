@@ -16,11 +16,11 @@ plist="$app/Contents/Info.plist"
 for key in CFBundleName CFBundleDisplayName; do plutil -replace "$key" -string "$APP_NAME" "$plist"; done
 plutil -replace CFBundleShortVersionString -string "$SHORT_VERSION" "$plist"
 plutil -insert CFBundleVersion -string "$BUILD" "$plist"
-codesign --force --sign - "$app"
-codesign --verify --deep --strict "$app"
+bash sign-mac.sh sign "$app"
 stage=$(mktemp -d "$PWD/tmp/mac-package.XXXXXX")
 trap 'rm -rf "$stage"' EXIT
 ditto tmp/mac/LLMario.app "$stage/$APP_NAME.app"
+bash sign-mac.sh notarize "$stage/$APP_NAME.app"
 cp setup-web.sh setup-images.py QUICKSTART.md "$stage/"
 sed "s/@APP_NAME@/$APP_NAME/g" llmario > "$stage/llmario"
 chmod +x "$stage/llmario"

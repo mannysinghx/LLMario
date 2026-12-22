@@ -7,6 +7,7 @@ or public interfaces. Reset lower version numbers when bumping. Keep the beta
 suffix during prerelease testing and use the tag llmario2-v<VERSION>.
 
 Keep the app title, download links, quick start, website and release notes in sync.
+Build the published Mac packages with LLMARIO_NOTARIZE=1 (see sign-mac.sh).
 Verify the generated packages and SHA256SUMS before publishing. Only label a
 platform with a new version when its package has been built for that version.
 
