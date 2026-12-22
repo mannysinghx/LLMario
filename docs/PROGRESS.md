@@ -10,8 +10,9 @@ section is the place to resume from. Its latest work is on branch `claude/vortex
 
 ## LLMario2 chat speed (2026-12-21)
 
-Branch `claude/openllm-loader-performance-38fe6f`, one local commit on top of cf24af0, **not pushed**
-and not in any package. The published 2.3.0 Beta 1 does not contain it.
+Branch `claude/openllm-loader-performance-38fe6f`, commit 83e6037 on top of cf24af0. `main` was
+fast-forwarded to the commit with this line on 2026-12-21 (owner: "Merge and push"). It is in no
+package yet: the published 2.3.0 Beta 1 was built before it.
 
 - **Done:** `direct.interactive()` applies three settings to interactive Auto chat only.
   1. A bounded chat cache (`--cache-ram`), so returning to a chat does not reread it.
@@ -25,8 +26,10 @@ and not in any package. The published 2.3.0 Beta 1 does not contain it.
   about 4% slower.
 - **Tests:** from `LLMario2`, `python3.13 -B -m unittest discover` gives 85 run, 5 skipped, 0 failed.
   Five Studio tests need pyobjc (`requirements-mac-ui.txt`) on the path. The live tests in
-  `test_engines` pass with `LLMARIO_TEST_QWEN` set. `scripts/ci-local.sh` has no LLMario2 job and
-  has not been run on this commit. Run it before any push.
+  `test_engines` pass with `LLMARIO_TEST_QWEN` set. `scripts/ci-local.sh` passed on 83e6037 (493 Linux and
+  514 macOS tests, 4 + 4 engine, 32 desktop UI, cargo-deny). It has no LLMario2 job, so those tests
+  ran separately from a clean checkout: Mac as above, Linux 85 run with 1 error, `PIL` missing in
+  the container, the same as on cf24af0.
 - **Not tested:** Windows, Linux, Qwen4 35B (drafting is off for it), real memory pressure.
 - **Open, needs a worker rebuild** (`tools/server`, then the Mac, Linux and Windows workers):
   - `destroy()` keeps `prompt_cache` during idle sleep and `load_model()` then discards it. Up to
