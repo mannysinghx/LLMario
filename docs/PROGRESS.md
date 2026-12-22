@@ -26,8 +26,15 @@ Owner: "we only want to use llmario2 ... remove and cleanup everything old". Bra
   `llmario2-before-path-removal` beside it.
 - **Benchmark commits:** a merge that changes no files keeps the 10 commits of
   `codex/llmario2-hardware-benchmark` in `main`, because the GPU reports link to scripts in them.
-- **Open (owner decides), on this Mac:** the main checkout has uncommitted edits to the old app, some old
-  local branches hold unpushed commits, and old models, build files and the installed 0.2.6 app remain.
+- **Unsaved work on this Mac, backed up 2026-12-21** in
+  `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/local-before-llmario2-only`: uncommitted edits of the main
+  checkout and of one old worktree (`base-commit.txt` + `changes.patch` + `untracked.tar`), and bundles of
+  every local branch in both copies of the repository. The bundles and the main checkout were
+  test-restored. The originals are untouched.
+- **Build image, not deleted:** `/Volumes/ARGUS5/AIPROJECTS/LLMarioBuild.sparsebundle` (168 GB) also held 2,169
+  files that are not build output. They are in `build-image-other-files.tar` in the same backup, each one
+  compared with its original. Waiting for the owner's yes. Six old checkouts link their `target` to it.
+- **Open (owner decides), on this Mac:** old models, old checkouts and the installed 0.2.6 app.
 - **Resume:** `scripts/ci-local.sh` tests the current commit on macOS and in a Linux container.
 
 ## LLMario2 2.4.0 Beta 1 packages (2026-12-21)
