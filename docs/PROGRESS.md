@@ -31,9 +31,9 @@ Owner: "we only want to use llmario2 ... remove and cleanup everything old". Bra
   checkout and of one old worktree (`base-commit.txt` + `changes.patch` + `untracked.tar`), and bundles of
   every local branch in both copies of the repository. The bundles and the main checkout were
   test-restored. The originals are untouched.
-- **Build image, not deleted:** `/Volumes/ARGUS5/AIPROJECTS/LLMarioBuild.sparsebundle` (168 GB) also held 2,169
-  files that are not build output. They are in `build-image-other-files.tar` in the same backup, each one
-  compared with its original. Waiting for the owner's yes. Six old checkouts link their `target` to it.
+- **Build image deleted** on 2026-12-21: `/Volumes/ARGUS5/AIPROJECTS/LLMarioBuild.sparsebundle` (168 GB). Its
+  2,169 files that were not build output are in `build-image-other-files.tar` in the same backup. Six old
+  checkouts have a `target` link that now points nowhere. LLMario2 does not use it.
 - **Open (owner decides), on this Mac:** old models, old checkouts and the installed 0.2.6 app.
 - **Resume:** `scripts/ci-local.sh` tests the current commit on macOS and in a Linux container.
 
