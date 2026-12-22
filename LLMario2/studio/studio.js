@@ -365,6 +365,7 @@ async function checkRoom(path) {
     await new Promise(done=>setTimeout(done,500));
     await refreshMemory();
   }
+  if(busy||loaded)return;
   const current=local.get(path);
   notice(current?.context?"There’s enough RAM now. Choose a load option to start.":current?.detail||"Check that the model disk is connected.");
 }
