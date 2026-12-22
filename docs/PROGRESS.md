@@ -34,7 +34,7 @@ Owner: "we only want to use llmario2 ... remove and cleanup everything old". Bra
   `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/local-before-llmario2-only`: uncommitted edits of the main
   checkout and of one old worktree (`base-commit.txt` + `changes.patch` + `untracked.tar`), and bundles of
   every local branch in both copies of the repository. The bundles and the main checkout were
-  test-restored. The originals are untouched.
+  test-restored.
 - **Build image deleted** on 2026-12-21: `/Volumes/ARGUS5/AIPROJECTS/LLMarioBuild.sparsebundle` (168 GB). Its
   2,169 files that were not build output are in `build-image-other-files.tar` in the same backup. Six old
   checkouts have a `target` link that now points nowhere. LLMario2 does not use it.
@@ -44,7 +44,11 @@ Owner: "we only want to use llmario2 ... remove and cleanup everything old". Bra
   models in `LLMario-beta-models` loaded and answered in the LLMario2 engine. The two MLX folders need MLX,
   since LLMario2 opens GGUF only. `LLMario-bench` is hard links to one Qwen4 copy, so deleting it frees
   almost nothing.
-- **Open (owner decides), on this Mac:** old checkouts and the installed 0.2.6 app.
+- **Old checkouts removed** on 2026-12-21: ten worktrees and the copy in `~/PROJECTS/LLMario`. The main folder
+  `/Volumes/ARGUS5/PROJECTS/LLMario` stays, because it holds the Git data, and is now a clean checkout of
+  `main`. All local branches are kept. In `local-before-llmario2-only`, `old-copy-complete.tar.gz` is the whole
+  old copy and `old-checkouts-other-files.tar.gz` holds the files Git and the release backups did not cover.
+- **LLMario 0.2.6** is no longer in `/Applications`. Its settings (`~/.llmario`, `~/.llmario-beta`) remain.
 - **Resume:** `scripts/ci-local.sh` tests the current commit on macOS and in a Linux container.
 
 ## LLMario2 2.4.0 Beta 1 packages (2026-12-21)
