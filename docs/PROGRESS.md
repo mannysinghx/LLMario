@@ -17,9 +17,15 @@ Owner: "we only want to use llmario2 ... remove and cleanup everything old". Bra
 - **Gateway source:** LLMario2 packages still include `gateway`, a patched build of the original Rust
   app. The repository never held its patched source. It is in
   `/Volumes/ARGUS5/PROJECTS/LLMario2/p2-runtime` (not a Git folder), so keep that folder.
-- **Approved on GitHub, see OPS_LOG for the result:** back up, then delete the 13 original LLMario
-  releases, the 4 older LLMario2 releases, their tags and every branch except `main` and this one. The
-  backup is in `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/github-before-llmario2-only`.
+- **Removed from GitHub on 2026-12-21:** the 13 original LLMario releases, the 4 older LLMario2 releases,
+  19 tags and 24 branches. Left: `main`, this branch, and the 2.4.0 Beta 1 release and tag. That release
+  is a prerelease, so GitHub's "latest release" link has nothing to show.
+- **Backup:** `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/github-before-llmario2-only` holds all 84 release
+  files (checked against GitHub's checksums), the release notes (`releases.json`) and `repo.bundle`, which
+  was test-restored with all 46 branches and tags. The 12 LLMario2 files removed earlier that day are in
+  `llmario2-before-path-removal` beside it.
+- **Benchmark commits:** a merge that changes no files keeps the 10 commits of
+  `codex/llmario2-hardware-benchmark` in `main`, because the GPU reports link to scripts in them.
 - **Open (owner decides), on this Mac:** the main checkout has uncommitted edits to the old app, some old
   local branches hold unpushed commits, and old models, build files and the installed 0.2.6 app remain.
 - **Resume:** `scripts/ci-local.sh` tests the current commit on macOS and in a Linux container.
@@ -29,7 +35,7 @@ Owner: "we only want to use llmario2 ... remove and cleanup everything old". Bra
 **Published as a prerelease on 2026-12-21 at 17:43 PST, and `main` and llmario.com updated at 17:44.**
 Tag `llmario2-v2.4.0-beta.1` and `main` are at ebd87ba, which the Windows build used. The Mac and
 portable packages were built from de03a5d, whose packaged files are the same. The commit with this
-line is a local record. LLMario 0.2.6 is still the latest full release.
+line is a local record. LLMario 0.2.6 was the latest full release until it was removed later that day.
 
 - **Files:** `LLMario2/dist/` in the worktree `openllm-loader-performance-38fe6f` (git-ignored). SHA-256:
   - DMG `58c386cf0fce7dce3ce85884fab914d070c560f8ceb55501cfd5479a6292d178`
