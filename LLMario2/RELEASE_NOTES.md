@@ -1,8 +1,16 @@
-# LLMario2 2.3.0 Beta 1
+# LLMario2 2.4.0 Beta 1
 
-Windows and Mac now share one Studio release. Both include LLMario2 Native and upstream llama.cpp. Windows now includes Vulkan GPU acceleration. Apple silicon supports Metal and optional local image tools.
+Auto chat returns to earlier conversations faster and speeds up replies that repeat earlier text. Windows and Mac share one Studio release with LLMario2 Native and upstream llama.cpp.
 
 ## What's new
+
+- **Switch chats without the wait.** Auto can keep recent chats in the worker's memory, so returning to one does not reread it. On an M4 Max with 64 GB and Qwen3.5 9B, going back to a 2,131-token chat took 0.10 seconds instead of about 3. The cache uses only part of the spare memory and is off when room is tight, on battery and for Windows GPU sessions.
+- **A longer ready window.** On Metal with memory to spare, an idle model stays loaded for an hour instead of five minutes.
+- **Faster edits.** LLMario2 Native on Metal guesses a few tokens ahead when a reply repeats earlier text, and the model checks every guess. The same 9B model rewrote a code file at about 109 tokens per second instead of 72, with identical text. Ordinary writing was unchanged on that model and about 4% slower on a 0.8B model.
+- **Memory.** In that test the worker used about 1.3 GB instead of 0.73 GB, excluding the model file. Unload the model to release it.
+- These speeds were measured on one Mac. The chat cache is untested on Windows.
+
+## Windows GPU support
 
 - Windows Studio detects compatible NVIDIA, AMD and Intel GPUs and chooses the one with the most free memory. The bundled llama.cpp Vulkan worker fits model layers to available graphics memory. Choose an adapter or force CPU in Settings.
 - See the active GPU and offloaded layer count in the session. If GPU startup fails or no layers fit, Studio retries with your selected CPU engine. Keep your Vulkan graphics driver up to date.
@@ -18,7 +26,7 @@ Windows and Mac now share one Studio release. Both include LLMario2 Native and u
 ## Downloads
 
 - **Mac DMG** for Apple silicon. Drag the app into Applications. The standalone app keeps the Beta 1 settings directory for compatibility.
-- **Windows Native ZIP** for x64 CPUs with AVX2. Extract the entire ZIP into a new folder. Open **LLMario2 2.3.0 Beta 1.exe** next to the _internal folder. The executable is unsigned.
+- **Windows Native ZIP** for x64 CPUs with AVX2. Extract the entire ZIP into a new folder. Open **LLMario2 2.4.0 Beta 1.exe** next to the _internal folder. The executable is unsigned.
 - **Mac ZIP** for a writable folder with the bundled CLI. Keep the launcher beside the app. Preferences stay in the adjacent LLMario Data folder.
 - **Portable ZIP** for Python 3.11 or later. Includes Apple silicon and Linux ARM64 workers. For Studio on Windows use the Native ZIP.
 - **SHA256SUMS** covers all four packages.
