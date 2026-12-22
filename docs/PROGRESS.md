@@ -14,9 +14,13 @@ Owner: "we only want to use llmario2 ... remove and cleanup everything old". Bra
 - **Added:** the RTX 4090 and H100 results the website cites. They were only on
   `codex/llmario2-hardware-benchmark`, so the website now links to `main` instead of that branch's commit.
 - **Undo:** revert the commit titled "Keep only LLMario2 in the repository".
-- **Gateway source:** LLMario2 packages still include `gateway`, a patched build of the original Rust
-  app. The repository never held its patched source. It is in
-  `/Volumes/ARGUS5/PROJECTS/LLMario2/p2-runtime` (not a Git folder), so keep that folder.
+- **Gateway source:** LLMario2 packages still include `gateway`, a patched build of the original Rust app
+  whose source was never in the repository. The Mac program comes from `p2-runtime/src` and the Linux one
+  from `p2-decode/src`, both in `/Volumes/ARGUS5/PROJECTS/LLMario2` (`p13` is a later version that never
+  shipped). Rebuilding proved it: Linux is identical, Mac differs only in its build ID and signature. Both
+  sources, all libraries and build notes are in `llmario2-gateway-source.tar.gz`, saved in
+  `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/gateway-source` and on the internal disk in
+  `~/PROJECTS/LLMario2-gateway-source`. Both programs were built offline from the internal copy alone.
 - **Removed from GitHub on 2026-12-21:** the 13 original LLMario releases, the 4 older LLMario2 releases,
   19 tags and 24 branches. Left: `main`, this branch, and the 2.4.0 Beta 1 release and tag. That release
   is a prerelease, so GitHub's "latest release" link has nothing to show.
