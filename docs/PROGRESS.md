@@ -10,28 +10,30 @@ section is the place to resume from. Its latest work is on branch `claude/vortex
 
 ## LLMario2 2.4.0 Beta 1 packages (2026-12-21)
 
-**Mac DMG, Mac ZIP and portable ZIP are built and tested. Windows is not built and nothing is
-published.** The version commit is local on `claude/openllm-loader-performance-38fe6f`.
-**It must not reach `main` before release `llmario2-v2.4.0-beta.1` is published:** `main` redeploys
-llmario.com, whose download links in this commit already point to the 2.4.0 files.
+The owner asked to publish once Windows is built. The commit with this line is the one the Windows
+build and the tag `llmario2-v2.4.0-beta.1` use. The Mac and portable packages were built from
+de03a5d, whose packaged files are the same. **It must not reach `main` before the release is
+published:** `main` redeploys llmario.com, whose download links here already point to the 2.4.0 files.
 
 - **Files:** `LLMario2/dist/` in the worktree `openllm-loader-performance-38fe6f` (git-ignored). SHA-256:
-  - DMG `f97f9e3c1953354ee933d72c27f9dab336d3981e8361791b43a99f0abc8632c5`
-  - Mac ZIP `8e871f58049ec144d61dd7f2ee1bd4c44b0f04f3e9dc59bf57a0643d3b1dc451`
-  - portable ZIP `d025d523d9fd46a94efa3d00c6efec54c8596bf546ecbc2267ee00ac6b163338`
+  - DMG `58c386cf0fce7dce3ce85884fab914d070c560f8ceb55501cfd5479a6292d178`
+  - Mac ZIP `6a0185365c5c417db3d72b04be90382d9ad7c00b9473b39e7fe35968adc5a711`
+  - portable ZIP `b1423125f649ac5765d9be331db9ff8bce49083607ceae2488311e08ebf6bf74`
 - **Built with:** `bash build-app.sh --dmg` and `python3.13 -B package.py` in `LLMario2`. `bin/` and
-  `linux/` hold the seven engine files from 2.3.0, copied from the `llmario2-vortex` worktree and
-  matched against the manifest in the published 2.3.0 portable ZIP.
-- **Checked:** same 403 app files as 2.3.0, valid ad hoc signatures, engines identical, all 73 portable
-  files match the manifest, 85 LLMario2 tests run with 5 skipped. The app from the ZIP on Qwen3.5 9B starts
-  the cache, the one-hour window and gated drafting, and gives the same text as packaged 2.3.0. The
-  Studio window opens from the DMG. The portable package answers on a 0.8B model.
-- **Open, before publishing (owner decides):** `bin/gateway` (Mac) holds the builder's home folder path
-  557 times, from the Rust compiler. Published 2.3.0 has the same file. The other engines do not.
-- **Next:** 1. settle the gateway path and rebuild the Mac and portable packages if it changes;
-  2. build the Windows Native ZIP from the same commit with `llmario2-standalone.yml`, which runs on
-  GitHub (manual run, or a push to `codex/llmario2-windows-*`); 3. write `SHA256SUMS` for all four;
-  4. publish, then update `main`.
+  `linux/` hold the 2.3.0 engine files, matched against the manifest in the published portable ZIP.
+  Only the Mac `bin/gateway` differs: `scrub_paths.py` replaced the builder's home folder path in its
+  crash message strings with text of the same length and signed it again. Its machine code is identical.
+  Both build scripts now refuse an engine that holds that path. Releases before 2.4.0 are unchanged.
+- **Checked:** same app file list as 2.3.0, valid ad hoc signatures, no user name in any package, 89
+  LLMario2 tests run with 5 skipped. The app from the ZIP on Qwen3.5 9B starts the cache, the one-hour
+  window and gated drafting, and gives the same text as packaged 2.3.0. The DMG app and the portable
+  package both register and answer on a 0.8B model.
+- **Windows test:** `windows_e2e.py` now leaves a long chat, returns, and requires that most of it came
+  from the cache. In a dry run on this Mac both engines reused 689 of 715 tokens, and the check failed
+  with the cache forced off.
+- **Next:** 1. push `codex/llmario2-windows-2.4.0`, which builds the Windows ZIP on GitHub with
+  `llmario2-standalone.yml`; 2. write `SHA256SUMS` for all four and publish the prerelease; 3. ask the
+  owner before updating `main` and the website.
 
 ## LLMario2 chat speed (2026-12-21)
 

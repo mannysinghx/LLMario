@@ -8,7 +8,7 @@ Auto chat returns to earlier conversations faster and speeds up replies that rep
 - **A longer ready window.** On Metal with memory to spare, an idle model stays loaded for an hour instead of five minutes.
 - **Faster edits.** LLMario2 Native on Metal guesses a few tokens ahead when a reply repeats earlier text, and the model checks every guess. The same 9B model rewrote a code file at about 109 tokens per second instead of 72, with identical text. Ordinary writing was unchanged on that model and about 4% slower on a 0.8B model.
 - **Memory.** In that test the worker used about 1.3 GB instead of 0.73 GB, excluding the model file. Unload the model to release it.
-- These speeds were measured on one Mac. The chat cache is untested on Windows.
+- These speeds were measured on one Mac. On Windows the packaged test confirms that returning to a chat reuses the cache, but the time saved was not measured there.
 
 ## Windows GPU support
 
