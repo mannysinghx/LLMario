@@ -6,21 +6,22 @@ working tree are in [OPS_LOG.md](OPS_LOG.md).
 ## LLMario2 only (2026-12-21)
 
 Owner: "we only want to use llmario2 ... remove and cleanup everything old". Branch
-`claude/openllm-loader-performance-38fe6f`. Local only: not pushed and not merged.
+`claude/openllm-loader-performance-38fe6f`, pushed to `main` (owner: "Push, back up, delete").
 
 - **Done:** removed 723 files: the original app (`apps`, `crates`), `vortex-engine`, their docs, scripts,
   three GitHub workflows and all benchmark results from before LLMario2. The README, contributing guide,
   notice and `scripts/ci-local.sh` now cover LLMario2 only.
 - **Added:** the RTX 4090 and H100 results the website cites. They were only on
   `codex/llmario2-hardware-benchmark`, so the website now links to `main` instead of that branch's commit.
-  Push `main` before or together with the website, or those links do not open.
 - **Undo:** revert the commit titled "Keep only LLMario2 in the repository".
 - **Gateway source:** LLMario2 packages still include `gateway`, a patched build of the original Rust
   app. The repository never held its patched source. It is in
   `/Volumes/ARGUS5/PROJECTS/LLMario2/p2-runtime` (not a Git folder), so keep that folder.
-- **Open (owner decides):** the permanent removals. That is the original app's GitHub releases and tags,
-  the empty 2.1.0 release, old branches and worktrees (some hold unpushed commits, and the main checkout
-  has uncommitted edits), and old local folders.
+- **Approved on GitHub, see OPS_LOG for the result:** back up, then delete the 13 original LLMario
+  releases, the 4 older LLMario2 releases, their tags and every branch except `main` and this one. The
+  backup is in `/Volumes/ARGUS5/AIPROJECTS/LLMario-releases/github-before-llmario2-only`.
+- **Open (owner decides), on this Mac:** the main checkout has uncommitted edits to the old app, some old
+  local branches hold unpushed commits, and old models, build files and the installed 0.2.6 app remain.
 - **Resume:** `scripts/ci-local.sh` tests the current commit on macOS and in a Linux container.
 
 ## LLMario2 2.4.0 Beta 1 packages (2026-12-21)
