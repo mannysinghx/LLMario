@@ -21,7 +21,7 @@ Auto chat returns to earlier conversations faster and speeds up replies that rep
 - Choose Alpine, Ember, Dusk, Midnight or Follow System in **Appearance**. Pair your theme with Classic, System, Serif or Mono.
 - Choose a one-time download location or save a new default. Change it later in **Settings**. Review model names, sizes and skipped files before moving eligible GGUF models. Existing files are never overwritten.
 - See separate RAM and disk readings. **Load via disk** lets compatible Kimi Linear and Qwen4 models use memory-mapped CPU inference. It still requires RAM and may be slower.
-- Choose between LLMario2 Native and upstream llama.cpp in Settings. The source tree also includes the Vortex Kimi CPU work from PR #24.
+- Choose between LLMario2 Native and upstream llama.cpp in Settings.
 
 ## Downloads
 

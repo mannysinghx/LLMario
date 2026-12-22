@@ -1,8 +1,8 @@
 # LLMario2 2.4.0 Beta 1
 
-[Download the prerelease](https://github.com/mannysinghx/LLMario/releases/tag/llmario2-v2.4.0-beta.1) · [Quick start](QUICKSTART.md) · [Original LLMario](../README.md)
+[Download the prerelease](https://github.com/mannysinghx/LLMario/releases/tag/llmario2-v2.4.0-beta.1) · [Quick start](QUICKSTART.md)
 
-LLMario2 is a separate desktop build with a local inference engine, model discovery, GGUF downloads, chat, optional web research and optional image tools. The original LLMario app and release line remain available. Both standalone apps offer LLMario2 Native (default) and upstream llama.cpp in Settings. See [engine setup](QUICKSTART.md#choose-the-inference-engine) for build requirements.
+LLMario2 is a desktop app with a local inference engine, model discovery, GGUF downloads, chat, optional web research and optional image tools. Both standalone apps offer LLMario2 Native (default) and upstream llama.cpp in Settings. See [engine setup](QUICKSTART.md#choose-the-inference-engine) for build requirements.
 
 ## Engine performance
 
@@ -17,7 +17,7 @@ On an Apple M4 Max with 64 GB, **LLMario2 Native** generated **6.5% more tokens 
 
 Medians from ten warm requests per engine and model on December 21, 2026, measured before 2.4.0 added drafting. Each pair used the same GGUF and prompt with zero cached prompt tokens. All 40 replies matched the expected output. The updated Mac package also passed all 16 exact-digit checks. These short tests exclude startup.
 
-[Prompts, methodology and historical Vortex results](../benchmarks/results/2026-12-21-apple-m4-max-64gb-llmario2/SUMMARY.md) · [Machine-readable metrics](../benchmarks/results/2026-12-21-apple-m4-max-64gb-llmario2/metrics.json)
+[Prompts and methodology](../benchmarks/results/2026-12-21-apple-m4-max-64gb-llmario2/SUMMARY.md) · [Machine-readable metrics](../benchmarks/results/2026-12-21-apple-m4-max-64gb-llmario2/metrics.json)
 
 ## New in 2.4.0 Beta 1
 

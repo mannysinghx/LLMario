@@ -8,7 +8,7 @@ The first pass tracks a winning 256-score block and a cross-block tie flag. The 
 
 Run `bash kernel.sh` for the differential tests and timing distributions. The scalar path handles arbitrary tails. ARM64 NEON and x86 SSE2 use separate vector reductions. Only the ARM64 workers are packaged here.
 
-[Prompt handoff](handoff.patch) adds a per-worker, mutex-protected, one-use slot. Both original paths call tokenize_mixed with the same special-token flags for strings. Media and token arrays bypass reuse. The slot compares full rendered strings after chat templating. It never stores generated answers. [Live tests](../handoff.py) check hits, misses, replacement and consumption.
+[Prompt handoff](handoff.patch) adds a per-worker, mutex-protected, one-use slot. Both original paths call tokenize_mixed with the same special-token flags for strings. Media and token arrays bypass reuse. The slot compares full rendered strings after chat templating. It never stores generated answers. Live tests check hits, misses, replacement and consumption.
 
 ## P31 native dispatch
 
