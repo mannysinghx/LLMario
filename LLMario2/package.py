@@ -1,4 +1,5 @@
 from release_version import PACKAGE
+from scrub_paths import check
 import hashlib,zipfile,json
 from install import digest
 from pathlib import Path
@@ -7,6 +8,7 @@ files=["release_version.py","chat_ui.py","brand.png","decode_policy.py","install
        "bin/runtime","bin/llama-server","bin/gateway","linux/server","linux/gateway"]
 files.extend(["model_controls.py","media_studio.py","media_cutout.py","setup-images.py","web_research.py","setup-web.sh","studio_host.py","model_storage.py","model_move.py","requirements-mac-ui.txt"])
 files.extend(str(path.relative_to(root)) for path in sorted((root/"studio").glob("*")) if path.is_file() and not path.name.startswith("."))
+check(root/name for name in files)
 target=root/"dist"/f"{PACKAGE}-portable.zip"
 with zipfile.ZipFile(target,"w",zipfile.ZIP_DEFLATED,compresslevel=2) as z:
     for f in files:z.write(root/f,f"{PACKAGE}/"+f)

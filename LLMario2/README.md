@@ -72,4 +72,6 @@ LLMARIO_STOCK_SERVER=/absolute/path/to/llama-server bash build-app.sh --dmg
 python3.13 -B package.py
 ```
 
+Both build scripts stop if an engine file contains your home folder path, which compilers store for crash messages. Clean the file with `python3.13 -B scrub_paths.py --fix bin/gateway`. This keeps its code unchanged and signs it again.
+
 See [NOTICE](NOTICE) and [licenses](docs/LICENSES.md) for third-party components.
