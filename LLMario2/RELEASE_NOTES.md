@@ -1,8 +1,16 @@
-# LLMario2 2.4.0 Beta 1
+# LLMario2 2.5.0 Beta 1
 
-Auto chat returns to earlier conversations faster and speeds up replies that repeat earlier text. Windows and Mac share one Studio release with LLMario2 Native and upstream llama.cpp.
+Fixes for the Mac downloads, long replies and idle memory. Windows and Mac share one Studio release with LLMario2 Native and upstream llama.cpp.
 
 ## What's new
+
+- **The Mac ZIP's app opens from a download.** In 2.4.0 it closed after about two seconds when started from Finder, because macOS runs a downloaded app from a read-only copy. It now saves in your Library folder in that case, as the DMG app does. The `./llmario` command still saves beside itself, so its settings are separate.
+- **Complete replies near the context limit.** On Metal, LLMario2 Native could drop the last few words when a reply that repeats earlier text filled the context. It now keeps every word the model checked.
+- **Less memory while idle.** On Metal, LLMario2 Native now frees its saved chats, up to about 1 GB, when it releases an idle model.
+- **Unload & check.** When a model shows no room because another one is loaded, this button in **My models** unloads the current model and checks again.
+- Windows and the portable package share the Studio change. Their engines are the same as in 2.4.0.
+
+## Faster chat since 2.4.0
 
 - **Switch chats without the wait.** Auto can keep recent chats in the worker's memory, so returning to one does not reread it. On an M4 Max with 64 GB and Qwen3.5 9B, going back to a 2,131-token chat took 0.10 seconds instead of about 3. The cache uses only part of the spare memory and is off when room is tight, on battery and for Windows GPU sessions.
 - **A longer ready window.** On Metal with memory to spare, an idle model stays loaded for an hour instead of five minutes.
@@ -26,9 +34,9 @@ Auto chat returns to earlier conversations faster and speeds up replies that rep
 ## Downloads
 
 - **Mac DMG** for Apple silicon. Drag the app into Applications. The standalone app keeps the Beta 1 settings directory for compatibility.
-- **Windows Native ZIP** for x64 CPUs with AVX2. Extract the entire ZIP into a new folder. Open **LLMario2 2.4.0 Beta 1.exe** next to the _internal folder. The executable is unsigned.
-- **Mac ZIP** for the command line. Extract it into a writable folder and run `./llmario`. Keep the launcher beside the app. Preferences stay in the adjacent LLMario Data folder. If you open the ZIP's app from Finder after downloading it, macOS may run it from a read-only copy and it will close. Use the DMG for the desktop app.
+- **Windows Native ZIP** for x64 CPUs with AVX2. Extract the entire ZIP into a new folder. Open **LLMario2 2.5.0 Beta 1.exe** next to the _internal folder. The executable is unsigned.
+- **Mac ZIP** for the command line. Extract it into a writable folder and run `./llmario`. Keep the launcher beside the app. Preferences stay in the adjacent LLMario Data folder. The DMG is the simpler choice for the desktop app.
 - **Portable ZIP** for Python 3.11 or later. Includes Apple silicon and Linux ARM64 workers. For Studio on Windows use the Native ZIP.
 - **SHA256SUMS** covers all four packages.
 
-The app in the Mac DMG and ZIP is signed with an Apple Developer ID and notarized by Apple. The first Mac files for this version were not, so macOS blocked them. If you see that warning, download the DMG again. The app's own code did not change. The Mac programs in the portable ZIP are ad hoc signed. Model weights are separate downloads.
+The app in the Mac DMG and ZIP is signed with an Apple Developer ID and notarized by Apple. The Mac programs in the portable ZIP are ad hoc signed. Model weights are separate downloads.

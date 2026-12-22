@@ -349,14 +349,29 @@ async function refreshMemory() {
   showMemory(result.memory);
   addModels(result.models);
 }
+function unload() {
+  native("unload");
+  loaded=null;session=stats="";
+  setBusy(null);renderLocal();discover();navigate("installed");
+}
+async function checkRoom(path) {
+  if(busy)return notice("Wait for the current operation to finish or stop it first.");
+  if(dialog.open)dialog.close();
+  const release=!!loaded;
+  if(release)unload();
+  await refreshMemory();
+  // The engine needs a moment to exit before its memory is free.
+  for(let i=0;release && i<12 && !busy && !loaded && !local.get(path)?.context;i++){
+    await new Promise(done=>setTimeout(done,500));
+    await refreshMemory();
+  }
+  const current=local.get(path);
+  notice(current?.context?"There’s enough RAM now. Choose a load option to start.":current?.detail||"Check that the model disk is connected.");
+}
 function loadButton(m) {
   if(!m.context && m.path!==loaded){
-    if(m.status==="No room")return btn("Check RAM",async()=>{
-      await refreshMemory();
-      const current=local.get(m.path);
-      if(dialog.open)dialog.close();
-      notice(current?.context?"There’s enough RAM now. Choose a load option to start.":current?.detail||"Check that the model disk is connected.");
-    },"btn small");
+    // The loaded model counts as used memory even while it is idle.
+    if(m.status==="No room")return btn(loaded?"Unload & check":"Check RAM",()=>checkRoom(m.path),"btn small");
     return btn("Details",()=>modal(m.title,el("p",null,m.detail),el("p","muted",m.path)),"btn small");
   }
   const label=loaded===m.path?"Chat":m.mapped?"Load via disk":"Load & chat";
@@ -852,11 +867,7 @@ async function init(){
     } else settings();
   };
   $("#model-select").onchange=e=>e.target.value?start(e.target.value):navigate("installed");
-  $("#unload").onclick=()=>{
-    native("unload");
-    loaded=null;session=stats="";
-    setBusy(null);renderLocal();discover();navigate("installed");
-  };
+  $("#unload").onclick=unload;
   $("#attach").onclick=async()=>{
     attachment=attachment?null:await native("attach");
     $("#attach").textContent=attachment?"Remove "+attachment.name.slice(0,15):"Attach";

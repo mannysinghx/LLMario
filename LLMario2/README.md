@@ -1,6 +1,6 @@
-# LLMario2 2.4.0 Beta 1
+# LLMario2 2.5.0 Beta 1
 
-[Download the prerelease](https://github.com/mannysinghx/LLMario/releases/tag/llmario2-v2.4.0-beta.1) · [Quick start](QUICKSTART.md)
+[Download the prerelease](https://github.com/mannysinghx/LLMario/releases/tag/llmario2-v2.5.0-beta.1) · [Quick start](QUICKSTART.md)
 
 LLMario2 is a desktop app with a local inference engine, model discovery, GGUF downloads, chat, optional web research and optional image tools. Both standalone apps offer LLMario2 Native (default) and upstream llama.cpp in Settings. See [engine setup](QUICKSTART.md#choose-the-inference-engine) for build requirements.
 
@@ -19,7 +19,11 @@ Medians from ten warm requests per engine and model on December 21, 2026, measur
 
 [Prompts and methodology](../benchmarks/results/2026-12-21-apple-m4-max-64gb-llmario2/SUMMARY.md) · [Machine-readable metrics](../benchmarks/results/2026-12-21-apple-m4-max-64gb-llmario2/metrics.json)
 
-## New in 2.4.0 Beta 1
+## New in 2.5.0 Beta 1
+
+The app in the Mac ZIP now opens when you start it straight from a download. On Mac, LLMario2 Native frees its saved chats when it releases an idle model and no longer cuts off the end of a reply near the context limit. When a model shows no room while another is loaded, **Unload & check** in **My models** frees the memory and checks again.
+
+## Faster chat since 2.4.0
 
 **Auto** chat is faster in three ways. Studio can keep recent chats in memory so switching back does not reread them. On Macs with memory to spare, an idle model stays ready for an hour instead of five minutes. LLMario2 Native on Metal drafts ahead when a reply repeats earlier text, such as an edited file. See [Returning to a chat](QUICKSTART.md#returning-to-a-chat) for the limits and memory use.
 
@@ -35,12 +39,12 @@ Medians from ten warm requests per engine and model on December 21, 2026, measur
 
 | Platform | Download | SHA-256 |
 | --- | --- | --- |
-| Apple silicon Mac | [Mac DMG](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.4.0-beta.1/LLMario2-2.4.0-beta.1-mac-arm64.dmg) | [Mac checksums](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.4.0-beta.1/SHA256SUMS) |
-| Windows x64 with AVX2 | [Windows Native ZIP](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.4.0-beta.1/LLMario2-2.4.0-beta.1-Windows-x64-Native.zip) | [Native ZIP checksum](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.4.0-beta.1/SHA256SUMS) |
+| Apple silicon Mac | [Mac DMG](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.5.0-beta.1/LLMario2-2.5.0-beta.1-mac-arm64.dmg) | [Mac checksums](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.5.0-beta.1/SHA256SUMS) |
+| Windows x64 with AVX2 | [Windows Native ZIP](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.5.0-beta.1/LLMario2-2.5.0-beta.1-Windows-x64-Native.zip) | [Native ZIP checksum](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.5.0-beta.1/SHA256SUMS) |
 
-**Mac.** Open the DMG, drag LLMario2 2.4.0 Beta 1 into Applications and eject the disk image. The app uses Metal and saves preferences in `~/Library/Application Support/LLMario2/Beta 1`. It is signed with an Apple Developer ID and notarized by Apple. macOS may ask you to confirm the first time you open a downloaded copy.
+**Mac.** Open the DMG, drag LLMario2 2.5.0 Beta 1 into Applications and eject the disk image. The app uses Metal and saves preferences in `~/Library/Application Support/LLMario2/Beta 1`. It is signed with an Apple Developer ID and notarized by Apple. macOS may ask you to confirm the first time you open a downloaded copy.
 
-**Windows.** Extract all files into a new folder. Launch **LLMario2 2.4.0 Beta 1.exe** beside the `_internal` folder. The app is unsigned. Windows may show a publisher warning. Preferences are stored in `%LOCALAPPDATA%/LLMario2/Beta 1`.
+**Windows.** Extract all files into a new folder. Launch **LLMario2 2.5.0 Beta 1.exe** beside the `_internal` folder. The app is unsigned. Windows may show a publisher warning. Preferences are stored in `%LOCALAPPDATA%/LLMario2/Beta 1`.
 
 Both standalone apps include Python and the LLMario2 engine, which builds on llama.cpp. The **Native** ZIP adds the optimized x64 CPU worker, native GGUF header reader, adaptive threading and guarded token selection. The earlier Windows ZIP used a stock worker. When a model is loaded, look for **LLMario2 Native** or **llama.cpp** in the session label. A custom `LLMARIO_LOCAL_WORKER` overrides the bundled worker.
 
@@ -54,9 +58,9 @@ Local chat runs on your computer. Web tools can send queries to external service
 
 ## Portable package and development
 
-The [Python portable ZIP](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.4.0-beta.1/LLMario2-2.4.0-beta.1-portable.zip) requires Python 3.11 or later and includes Apple silicon and Linux ARM64 workers. It requires a separate worker on Windows.
+The [Python portable ZIP](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.5.0-beta.1/LLMario2-2.5.0-beta.1-portable.zip) requires Python 3.11 or later and includes Apple silicon and Linux ARM64 workers. It requires a separate worker on Windows.
 
-For the exact standalone build sources, see the [shared release tag](https://github.com/mannysinghx/LLMario/tree/llmario2-v2.4.0-beta.1/LLMario2). The Mac DMG and ZIP were rebuilt from a later commit to sign them. The app's own code is the same. The instructions below build ZIP packages from this checkout.
+For the exact standalone build sources, see the [shared release tag](https://github.com/mannysinghx/LLMario/tree/llmario2-v2.5.0-beta.1/LLMario2). The Mac DMG and ZIP were rebuilt from a later commit to sign them. The app's own code is the same. The instructions below build ZIP packages from this checkout.
 
 This directory contains the app source, selected regression tests and native patches. The original Rust workspace builds separately. For a packaging build, verify and extract the portable release and copy its `bin/` and `linux/` directories here. These prebuilt binaries are distributed as release assets. The [native notes](native/README.md) describe engine development.
 

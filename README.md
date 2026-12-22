@@ -9,14 +9,14 @@
   A private chat app for Apple silicon Macs and Windows, with its own inference engine.
 </p>
 
-## Download LLMario2 2.4.0 Beta 1
+## Download LLMario2 2.5.0 Beta 1
 
 This is a prerelease. Both downloads include Python, LLMario2 Native and upstream llama.cpp. Windows detects NVIDIA, AMD and Intel Vulkan GPUs and falls back to CPU when needed. Customize themes and fonts in Appearance. Choose a download folder on any connected drive, save it as your default and optionally move existing models. Model weights download separately.
 
 | Platform | Download | Install |
 | --- | --- | --- |
-| Mac with Apple silicon | [Mac disk image (.dmg)](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.4.0-beta.1/LLMario2-2.4.0-beta.1-mac-arm64.dmg) | Open the disk image and drag **LLMario2 2.4.0 Beta 1** into Applications. |
-| Windows x64 with AVX2 | [Windows Native (.zip)](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.4.0-beta.1/LLMario2-2.4.0-beta.1-Windows-x64-Native.zip) | Extract the entire ZIP into a new folder. Open **LLMario2 2.4.0 Beta 1.exe** and keep the `_internal` folder beside it. |
+| Mac with Apple silicon | [Mac disk image (.dmg)](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.5.0-beta.1/LLMario2-2.5.0-beta.1-mac-arm64.dmg) | Open the disk image and drag **LLMario2 2.5.0 Beta 1** into Applications. |
+| Windows x64 with AVX2 | [Windows Native (.zip)](https://github.com/mannysinghx/LLMario/releases/download/llmario2-v2.5.0-beta.1/LLMario2-2.5.0-beta.1-Windows-x64-Native.zip) | Extract the entire ZIP into a new folder. Open **LLMario2 2.5.0 Beta 1.exe** and keep the `_internal` folder beside it. |
 
 1. Open **Discover** and search by task, model name or publisher.
 2. Review the file size and estimated memory use. Choose a folder and confirm the download.
@@ -24,7 +24,7 @@ This is a prerelease. Both downloads include Python, LLMario2 Native and upstrea
 
 Chat starts in **Local** mode. **Auto** and **Web Search** can send queries to a search provider and return answers with citations. Optional image tools start off. Local vision, image generation and editing require Apple silicon and [additional setup](LLMario2/QUICKSTART.md#optional-image-tools).
 
-[Release notes and checksums](https://github.com/mannysinghx/LLMario/releases/tag/llmario2-v2.4.0-beta.1) · [Beta setup and engine details](LLMario2/README.md) · [Website](https://llmario.com/#beta)
+[Release notes and checksums](https://github.com/mannysinghx/LLMario/releases/tag/llmario2-v2.5.0-beta.1) · [Beta setup and engine details](LLMario2/README.md) · [Website](https://llmario.com/#beta)
 
 ## LLMario2 Native and upstream llama.cpp
 

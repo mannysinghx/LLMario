@@ -1,10 +1,10 @@
-# LLMario2 2.4.0 Beta 1
+# LLMario2 2.5.0 Beta 1
 
 Use a trusted local GGUF chat model with an embedded template. No model weights are bundled. This experimental package is for one user on a private device.
 
 ## Studio for Mac and Windows
 
-Open the DMG on Apple silicon and drag the app into Applications. On Windows x64 with AVX2, extract the entire Native ZIP and run **LLMario2 2.4.0 Beta 1.exe**. Both standalone apps include their engines. See [Windows setup](WINDOWS.md) for details.
+Open the DMG on Apple silicon and drag the app into Applications. On Windows x64 with AVX2, extract the entire Native ZIP and run **LLMario2 2.5.0 Beta 1.exe**. Both standalone apps include their engines. See [Windows setup](WINDOWS.md) for details.
 
 1. Open **Discover** to search the included GGUF catalog by task, name or publisher. The size shown is for one suggested version. **Likely fits** is a preliminary estimate. Choose **Hugging Face** for live public repository search.
 2. Click **Download** to fetch the list of versions and a sample of the model header. Review the file size, available memory and checksum information. Review the full path under **Use default folder** or select **Choose another folder…** for a one-time location. Check **Use this folder by default for future downloads** to remember it after a successful transfer. You can also use **Settings → Default model download folder → Change folder…** and **Save settings**. After changing the default, review the list and choose **Move models** or **Keep in place**. You can revisit **Settings → Move models from previous folder…** to retry skipped files. The move covers detected GGUF chat models in the previous folder, including their shards. Open models, conflicts and image-tool assets stay in place. The app checks the GGUF and any published SHA-256 before offering **Load & chat**.
@@ -104,7 +104,7 @@ Search sends the query to Hugging Face. Viewing files requests a repository list
 
 ## Terminal
 
-Open Terminal in the extracted Mac folder alongside LLMario2 2.4.0 Beta 1.app and keep the llmario launcher beside it. In the portable folder use `python3 -B launch.py` instead of `./llmario`. On Windows use `python -B launch.py`. To load a local file, ask a question or start an interactive session, run any of the following.
+Open Terminal in the extracted Mac folder alongside LLMario2 2.5.0 Beta 1.app and keep the llmario launcher beside it. In the portable folder use `python3 -B launch.py` instead of `./llmario`. On Windows use `python -B launch.py`. To load a local file, ask a question or start an interactive session, run any of the following.
 
 ~~~sh
 ./llmario --discover "/path/to/models"
@@ -149,7 +149,7 @@ For a bundled worker, add `--answer-format word` or `--answer-format digits` to 
 
 ## Install without administrator permissions
 
-For the Apple Silicon desktop app, use the Mac DMG. The Mac ZIP is for the command line. Extract it into a writable folder and run ./llmario from Terminal. Keep the app and its adjacent data folder together. If you open the ZIP's app from Finder after downloading it, macOS may run it from a read-only copy. Version 2.4.0 Beta 1 then closes. Later versions open and save in ~/Library/Application Support/LLMario2/Beta 1, as the DMG app does. This is a beta. The published Mac app is signed with an Apple Developer ID and notarized by Apple. Copies you build yourself are ad hoc signed.
+For the Apple Silicon desktop app, use the Mac DMG. The Mac ZIP is for the command line. Extract it into a writable folder and run ./llmario from Terminal. Keep the app and its adjacent data folder together. If you open the ZIP's app from Finder after downloading it, macOS may run it from a read-only copy. The app then saves in ~/Library/Application Support/LLMario2/Beta 1, as the DMG app does, while ./llmario still saves beside itself. Settings and model choices in the two places are separate. This is a beta. The published Mac app is signed with an Apple Developer ID and notarized by Apple. Copies you build yourself are ad hoc signed.
 
 For the portable ZIP, verify the archive checksum against a trusted copy of SHA256SUMS before running code. Extract the complete archive, open a terminal in the extracted LLMario folder and choose a **new** destination. The installer requires Python 3.11 or later. It checks the supplied files, copies the application only and restores Unix executable permissions. No downloads, package manager or changes to PATH are needed.
 
@@ -245,7 +245,7 @@ Portable users can list models without starting inference by running `python3 -B
 
 ## Mac application
 
-Unzip LLMario2-2.4.0-beta.1-mac-arm64.zip into a writable folder on an Apple Silicon Mac. Open LLMario2 2.4.0 Beta 1.app, click Open file, select a GGUF and wait for its name to appear. Type a message and press Return. Shift-Return adds a line. Stop ends generation at the next streamed event. New chat keeps your previous conversation in the sidebar for this session. Attach sends a UTF-8 text, Markdown or CSV file with the next question. Keep the document within the model's token budget. It is sent as plain text, including any instructions inside the document.
+Unzip LLMario2-2.5.0-beta.1-mac-arm64.zip into a writable folder on an Apple Silicon Mac. Open LLMario2 2.5.0 Beta 1.app, click Open file, select a GGUF and wait for its name to appear. Type a message and press Return. Shift-Return adds a line. Stop ends generation at the next streamed event. New chat keeps your previous conversation in the sidebar for this session. Attach sends a UTF-8 text, Markdown or CSV file with the next question. Keep the document within the model's token budget. It is sent as plain text, including any instructions inside the document.
 
 The app includes a Python interpreter, Tk and local workers. The ZIP's app creates an adjacent LLMario Data folder for its selection and temporary files. Use a writable folder. macOS may ask you to confirm the first time you open a downloaded copy.
 
@@ -341,7 +341,7 @@ Tests are skipped for reduced context, low memory headroom, Eco, fallback, quali
 
 ## Portable launcher
 
-Extract LLMario2-2.4.0-beta.1-portable.zip into a writable folder. Use Python 3.11 or later with Tk for the desktop window. The command-line launcher does not need Tk. Apple Silicon and Linux ARM64 with dot product support have included workers. On Windows x64, Linux x64 and other platforms, provide a matching local llama-server using the absolute path in LLMARIO_LOCAL_WORKER. That path names executable code. Use only a trusted local installation. These additional combinations have not been hardware tested.
+Extract LLMario2-2.5.0-beta.1-portable.zip into a writable folder. Use Python 3.11 or later with Tk for the desktop window. The command-line launcher does not need Tk. Apple Silicon and Linux ARM64 with dot product support have included workers. On Windows x64, Linux x64 and other platforms, provide a matching local llama-server using the absolute path in LLMARIO_LOCAL_WORKER. That path names executable code. Use only a trusted local installation. These additional combinations have not been hardware tested.
 
 Example in PowerShell
 
@@ -401,7 +401,7 @@ In Auto, Studio and the interactive command line can keep recent chats in the wo
 
 The cache is off when its limit cannot hold two chats of about 4,000 tokens, or is below 256 MiB. It is also off on battery, for Eco and fixed, for reduced-context, tight-memory and recovery launches, for the CPU device on a Mac, for **Load via disk**, for Windows GPU sessions and for external workers.
 
-LLMario never writes these copies to disk. Deleting a chat or using /new does not erase its copy at once, and neither does the idle release. Unload the model or close the app to clear them.
+LLMario never writes these copies to disk. Deleting a chat or using /new does not erase its copy at once. LLMario2 Native on a Mac clears them when it releases an idle model. Unload the model or close the app to clear them sooner.
 
 LLMario2 Native on Metal also guesses a few tokens ahead when the reply repeats earlier text, such as an edited file. The model checks every guess and a gate pauses drafting when guesses miss. Ordinary writing gains little and can be a few percent slower on very small models. Drafting is off for Qwen4, CPU, upstream llama.cpp, Eco, battery, `--ask` and `--batch`.
 

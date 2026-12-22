@@ -1,6 +1,6 @@
-# LLMario2 2.4.0 Beta 1 native Windows x64
+# LLMario2 2.5.0 Beta 1 native Windows x64
 
-Extract the entire ZIP into a new folder. Open **LLMario2 2.4.0 Beta 1.exe** beside the _internal folder. No separate Python or model server installation is needed. Choose Discover to download a GGUF or open a trusted model under My models. The Native ZIP includes the LLMario2 x64 CPU worker built from patched llama.cpp sources. It requires an AVX2-capable processor. Choose LLMario2 Native or upstream llama.cpp as your CPU engine in Settings. A configured LLMARIO_LOCAL_WORKER explicitly selects another worker. Extract into a new folder to avoid mixing previous builds. Local vision and image generation require the Mac build. The app saves preferences under %LOCALAPPDATA%/LLMario2/Beta 1. The executable is unsigned.
+Extract the entire ZIP into a new folder. Open **LLMario2 2.5.0 Beta 1.exe** beside the _internal folder. No separate Python or model server installation is needed. Choose Discover to download a GGUF or open a trusted model under My models. The Native ZIP includes the LLMario2 x64 CPU worker built from patched llama.cpp sources. It requires an AVX2-capable processor. Choose LLMario2 Native or upstream llama.cpp as your CPU engine in Settings. A configured LLMARIO_LOCAL_WORKER explicitly selects another worker. Extract into a new folder to avoid mixing previous builds. Local vision and image generation require the Mac build. The app saves preferences under %LOCALAPPDATA%/LLMario2/Beta 1. The executable is unsigned.
 
 ## GPU acceleration
 

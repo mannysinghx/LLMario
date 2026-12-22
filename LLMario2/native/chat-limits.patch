@@ -1,0 +1,39 @@
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -1236,6 +1236,8 @@
+             }
+             SRV_INF("%s", "server is entering sleeping state\n");
+             destroy();
++            // load_model() starts an empty cache on waking, so free this one now
++            prompt_cache.reset();
+         } else {
+             SRV_INF("%s", "server is exiting sleeping state\n");
+             if (!load_model(params_base)) {
+@@ -2178,7 +2180,8 @@
+         return true;
+     }
+ 
+-    bool process_token(completion_token_output & result, server_slot & slot) {
++    // n_ahead: accepted draft tokens after this one that slot.prompt already holds
++    bool process_token(completion_token_output & result, server_slot & slot, int n_ahead = 0) {
+         // remember which tokens were sampled - used for repetition penalties during sampling
+         const std::string token_str = result.text_to_send;
+         slot.sampled = result.tok;
+@@ -2231,7 +2234,7 @@
+         }
+ 
+         // if context shifting is disabled, make sure that we don't run out of context
+-        if (!params_base.ctx_shift && slot.prompt.n_tokens() + 1 >= slot.n_ctx) {
++        if (!params_base.ctx_shift && slot.prompt.n_tokens() - n_ahead + 1 >= slot.n_ctx) {
+             slot.truncated      = true;
+             slot.stop           = STOP_TYPE_LIMIT;
+             slot.has_next_token = false;
+@@ -5179,7 +5182,7 @@
+ 
+                 slot.stats.n_gen += 1;
+ 
+-                if (!process_token(result, slot)) {
++                if (!process_token(result, slot, int(ids.size() - 1 - i))) {
+                     slot.print_timings();
+                     send_final_response(slot);
+                     slot.release();

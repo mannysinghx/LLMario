@@ -122,3 +122,9 @@ Apply `patch -p1 < ../native/qwen4-metal.patch` inside the engine tree after the
 The bundled single-slot Metal launch sets three switches for qwen4exp. LLMARIO_QWEN_GREEDY admits the model's top-k 20 under the existing greedy checks. The direct path requires a unique finite maximum. LLMARIO_Q8_SHORT skips empty SIMD groups for 256- and 512-wide dense Q8_0 rows. LLMARIO_SINGLE_REWIND avoids the extra early split with a single retained checkpoint. The worker keeps the four-token boundary. A compact launch increases the microbatch from 256 to 512 only with a full context, at least 512 MiB of unallocated budget after reserve, and the expected mapped launch parameters.
 
 For profiling, use LLMARIO_PROFILE on the worker to observe P19_SAMPLE. The final field indicates direct selection. The short-row kernel logs once per process when dispatched. Timing should be collected without profiling or graph tracing.
+
+## 2.5.0 chat limits
+
+Apply `patch -p1 < ../native/chat-limits.patch` last, inside the same engine tree, then rebuild with `bash engine.sh`. Only the Mac worker changes. The Linux and Windows workers never draft in Auto chat or combine the chat cache with idle sleep, so 2.5.0 ships the same ones as 2.4.0.
+
+Accepted draft tokens join the slot's prompt before their text is sent. The context check counted all of them at the first one and dropped the rest. It now counts only the tokens before the one being sent. A 0.8B model filled a 512-token context 24 times: 22 drafted replies were shorter than the undrafted ones before, none after. The worker also frees the chat cache when it goes to sleep, since waking starts a new one. In the same test the sleeping footprint fell from 408 MB to 88 MB.
