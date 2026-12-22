@@ -32,7 +32,7 @@ Chat starts in **Local** mode. **Auto** and **Web Search** can send queries to a
 
 ### LLMario2 Native and upstream llama.cpp
 
-On an M4 Max with 64 GB, Native generated **424.37 tokens/s** on Qwen2.5 0.5B Metal versus **398.47** for upstream llama.cpp. Kimi Linear 48B-A3B CPU reply times were nearly tied at 416 ms and 418 ms. These are medians from ten warm requests per engine and model. [See the engine comparison and trial data](LLMario2/README.md#engine-performance).
+On an M4 Max with 64 GB, Native generated **424.37 tokens/s** on Qwen2.5 0.5B Metal versus **398.47** for upstream llama.cpp. Kimi Linear 48B-A3B CPU reply times were nearly tied at 416 ms and 418 ms. These are medians from ten warm requests per engine and model, measured before 2.4.0 added drafting. [See the engine comparison and trial data](LLMario2/README.md#engine-performance).
 
 ### MacBook Pro benchmark
 

@@ -23,6 +23,12 @@ class ScrubPaths(unittest.TestCase):
             self.assertEqual(path.stat().st_mode&0o777,0o755)
             self.assertEqual(scrub_paths.fix(path,HOME),0)
 
+    def test_refuses_combined_architectures(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path=Path(folder)/"engine"; data=b"\xca\xfe\xba\xbe"+HOME+b"/a.rs"; path.write_bytes(data)
+            with self.assertRaises(SystemExit):scrub_paths.fix(path,HOME)
+            self.assertEqual(path.read_bytes(),data)
+
     @unittest.skipUnless(sys.platform=="darwin" and shutil.which("clang"),"needs a Mac compiler")
     def test_mac_program_still_runs(self):
         with tempfile.TemporaryDirectory() as folder:

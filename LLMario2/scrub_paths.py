@@ -31,6 +31,8 @@ def fix(path,folder=None):
     path=Path(path); data=path.read_bytes(); folder=folder or home(); n=count(data,folder)
     if not n:return 0
     identity=None
+    if data[:4] in (b"\xca\xfe\xba\xbe",b"\xca\xfe\xba\xbf"):
+        raise SystemExit(f"{path} holds several architectures. Clean each one before combining them.")
     if data[:4]==b"\xcf\xfa\xed\xfe":
         shown=subprocess.run(["codesign","-dv",path],capture_output=True,text=True,check=True).stderr
         identity=re.search(r"^Identifier=(.+)$",shown,re.M)[1]
@@ -38,6 +40,7 @@ def fix(path,folder=None):
     temporary=path.with_name(path.name+".scrub")
     temporary.write_bytes(scrub(data,folder)); temporary.chmod(path.stat().st_mode)
     if identity:subprocess.run(["codesign","--force","--sign","-","--identifier",identity,temporary],check=True,capture_output=True)
+    if identity:subprocess.run(["codesign","--verify","--strict",temporary],check=True,capture_output=True)
     os.replace(temporary,path)
     return n
 

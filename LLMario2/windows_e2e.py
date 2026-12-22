@@ -22,7 +22,28 @@ SCRIPT = r"""
     }
   };
   const verify = (condition, message) => {if(!condition)throw Error(message);};
-  const output={answers:[],stats:[],sessions:[]};
+  const output={answers:[],stats:[],sessions:[],switches:[]};
+  const ask = async (prompt) => {
+    $("#input").value=prompt;
+    updateComposer();
+    $("#send").click();
+    await wait(()=>!busy);
+    const last=chat.messages.at(-1);
+    verify(last && !last.failed && last.text.trim(),last?.stats || "Chat error");
+    return last;
+  };
+  // Leave a long chat for a new one, then return to it. finish() checks the reuse.
+  const switchChats = async () => {
+    const first=chat;
+    const items=Array.from({length:40},(_,i)=>`Item ${i+1}: shelf ${i*37%91} holds ${i*13%47} boxes.`).join("\n");
+    await ask(items+"\nHow many boxes does item 2 hold? Reply with digits only.");
+    $("#new-chat").click();
+    verify(chat!==first,"New chat did not open");
+    await ask("Name one color. Reply with one word.");
+    start(first.path,first);
+    verify(chat===first && !busy,"First chat did not reopen");
+    output.switches.push((await ask("And item 3? Reply with digits only.")).text.trim());
+  };
   try {
     const search=$("#lib-search");
     search.value="Qwen3.5 0.8B";
@@ -48,15 +69,11 @@ SCRIPT = r"""
       verify(loaded===model.path && session.includes(engine==="native"?"LLMario2 Native":"llama.cpp"),"Wrong session: "+session+" "+$("#toasts").textContent);
       output.sessions.push(session);
       for (const prompt of ["What is 2 + 3? Reply with the digit only.","Multiply your previous answer by 2. Reply with digits only."]){
-        $("#input").value=prompt;
-        updateComposer();
-        $("#send").click();
-        await wait(()=>!busy);
-        const last=chat.messages.at(-1);
-        verify(last && !last.failed,last?.stats || "Chat error");
+        const last=await ask(prompt);
         output.answers.push(last.text.trim());
         output.stats.push(last.stats);
       }
+      if(output.sessions.length===1 || engine==="llamacpp")await switchChats();
       $("#unload").click();
       await wait(()=>!loaded && !requests.size);
     }
@@ -88,6 +105,19 @@ class Check:
         environment = backend.environment
         backend.environment = lambda env, plan: dict(environment(env,plan), LLMARIO_PROFILE="1")
         original = desktop.session
+        reply = desktop.reply
+        def measured(endpoint, *args, **kwargs):
+            # Record how much of each prompt the worker reused from its cache.
+            meter = getattr(endpoint,"meter",None)
+            if meter and not hasattr(meter,"reused"):
+                observe = meter.observe
+                meter.reused = self.sessions[-1]["prompts"]
+                def note(prompt, cached, *rest):
+                    meter.reused.append([prompt,cached])
+                    return observe(prompt,cached,*rest)
+                meter.observe = note
+            return reply(endpoint,*args,**kwargs)
+        desktop.reply = measured
         probe = devices.windows_inventory
         def inventory(root, preference):
             real = probe(root, preference)
@@ -106,7 +136,8 @@ class Check:
                 endpoint, _, plan, _, _ = result
                 info = {k:plan.get(k) for k in ("backend","route","profile","selection","execution",
                         "decode_threads","prompt_threads","prompt_batch","inline_budget","explicit_fit",
-                        "adaptive_checkpoints","fallback","open_seconds","probe_status","gpu_layers")}
+                        "adaptive_checkpoints","fallback","open_seconds","probe_status","gpu_layers","cache_mib")}
+                info["prompts"] = []
                 info["worker"] = endpoint.worker.name
                 self.sessions.append(info)
                 try:
@@ -142,6 +173,13 @@ class Check:
         elif self.tries < 20:
             QTimer.singleShot(100,self.choose)
 
+    @staticmethod
+    def returned(session):
+        # Two short turns, the long one, the other chat, then the return.
+        prompts = session["prompts"]
+        return (bool(session["cache_mib"]) and len(prompts)==5 and all(type(n) is int for pair in prompts for n in pair)
+                and prompts[3][1]<prompts[4][0]//4 and prompts[4][1]>prompts[4][0]//2)
+
     def finish(self, results, studio):
         studio.close()
         studio.worker.join(30)
@@ -153,6 +191,8 @@ class Check:
                       and s["worker"]=="runtime.exe" and s.get("samples") for s in self.sessions[:2])
               and self.sessions[0]["inline_budget"] and self.sessions[0]["fast"]>0
               and self.sessions[1]["selection"]=="reference" and self.sessions[1]["fast"]==0)
+        results["chatsReturned"]=[self.returned(s) for s in self.sessions[:3:2]]
+        ok = ok and results["chatsReturned"]==[True,True]
         results["nativeArrays"]=self.arrays
         ok = ok and self.arrays>0
         results["enginePassed"]=bool(ok)

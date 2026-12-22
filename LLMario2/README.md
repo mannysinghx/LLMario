@@ -15,7 +15,7 @@ On an Apple M4 Max with 64 GB, **LLMario2 Native** generated **6.5% more tokens 
 | Kimi Linear 48B-A3B Q4_K_M · CPU | LLMario2 Native | 205.6 ms | 416.2 ms | **72.75** |
 | | llama.cpp | 207.9 ms | 418.5 ms | 71.83 |
 
-Medians from ten warm requests per engine and model on December 21, 2026. Each pair used the same GGUF and prompt with zero cached prompt tokens. All 40 replies matched the expected output. The updated Mac package also passed all 16 exact-digit checks. These short tests exclude startup.
+Medians from ten warm requests per engine and model on December 21, 2026, measured before 2.4.0 added drafting. Each pair used the same GGUF and prompt with zero cached prompt tokens. All 40 replies matched the expected output. The updated Mac package also passed all 16 exact-digit checks. These short tests exclude startup.
 
 [Prompts, methodology and historical Vortex results](../benchmarks/results/2026-12-21-apple-m4-max-64gb-llmario2/SUMMARY.md) · [Machine-readable metrics](../benchmarks/results/2026-12-21-apple-m4-max-64gb-llmario2/metrics.json)
 
@@ -23,10 +23,9 @@ Medians from ten warm requests per engine and model on December 21, 2026. Each p
 
 **Auto** chat is faster in three ways. Studio can keep recent chats in memory so switching back does not reread them. On Macs with memory to spare, an idle model stays ready for an hour instead of five minutes. LLMario2 Native on Metal drafts ahead when a reply repeats earlier text, such as an edited file. See [Returning to a chat](QUICKSTART.md#returning-to-a-chat) for the limits and memory use.
 
-Windows Studio automatically detects compatible NVIDIA, AMD and Intel GPUs with the bundled llama.cpp Vulkan worker. Choose a device or CPU engine in **Settings**. If GPU loading fails, Studio falls back to CPU. See [Windows setup](WINDOWS.md#gpu-acceleration).
-
 ## Studio features
 
+- Windows Studio automatically detects compatible NVIDIA, AMD and Intel GPUs with the bundled llama.cpp Vulkan worker. Choose a device or CPU engine in **Settings**. If GPU loading fails, Studio falls back to CPU. See [Windows setup](WINDOWS.md#gpu-acceleration).
 - Choose a landscape theme and interface font in **Appearance**.
 - Set a default model folder in **Settings** or at download time. Review eligible files before moving them. Open files and destination conflicts stay in place.
 - Check available RAM and free disk space separately. **Load via disk** offers memory-mapped CPU inference for compatible Kimi Linear and Qwen4 models.
